@@ -525,10 +525,35 @@ fun EventRowCardSkeleton(modifier: Modifier = Modifier) {
 
 @Composable
 fun EventsListSkeleton(modifier: Modifier = Modifier) {
+    val p = LocalAppPalette.current
     SkeletonContainer(announcementAr = "جاري تحميل سجل الأحداث", modifier = modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 1:1 mirror of scrollable EventsCompactTodaySummaryStrip (first item inside LazyColumn)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                shadowElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    repeat(4) {
+                        SkeletonBox(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+                }
+            }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -580,14 +605,14 @@ fun RecordingsGridSkeleton(modifier: Modifier = Modifier) {
     SkeletonContainer(announcementAr = "جاري تحميل مكتبة التسجيلات", modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 SkeletonTextLine(width = 128.dp, height = 12.dp)
                 SkeletonPill(width = 30.dp, height = 18.dp)
             }
-            repeat(3) {
+            repeat(4) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -760,12 +785,13 @@ fun SettingsFieldsSkeleton(fieldCount: Int = 5, modifier: Modifier = Modifier) {
             shape = RoundedCornerShape(18.dp),
             color = p.surface,
             border = BorderStroke(1.dp, p.border),
-            shadowElevation = 0.dp
+            shadowElevation = 0.dp,
+            modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SkeletonTextLine(width = 140.dp, height = 13.5.dp)
+                SkeletonTextLine(width = 136.dp, height = 13.5.dp)
                 repeat(fieldCount) {
-                    SkeletonBox(modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(12.dp))
+                    SkeletonBox(modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp))
                 }
                 SkeletonBox(modifier = Modifier.fillMaxWidth().height(44.dp), shape = RoundedCornerShape(12.dp))
             }
@@ -833,14 +859,14 @@ fun EventCardSkeleton(modifier: Modifier = Modifier) {
     EventRowCardSkeleton(modifier = modifier)
 }
 
-/** Full RTL Shimmer skeleton for FacesPage list hydration & refresh. */
+/** Full RTL Shimmer skeleton for FacesPage list hydration & refresh (mirrors headerless compact layout 1:1). */
 @Composable
 fun FacesListSkeleton(
-    rowCount: Int = 4,
+    rowCount: Int = 5,
     modifier: Modifier = Modifier
 ) {
     SkeletonContainer(announcementAr = "جاري تحميل قائمة الوجوه", modifier = modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             repeat(rowCount.coerceIn(1, 8)) {
                 FaceRowCardSkeleton()
             }

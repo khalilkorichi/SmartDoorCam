@@ -33,14 +33,20 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -101,6 +107,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -132,6 +139,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.EnumMap
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -632,6 +640,7 @@ fun SmartDoorCamRoot(
     var initialLocalLoaded by remember { mutableStateOf(false) }
     var initialHealthLoaded by remember { mutableStateOf(false) }
     var isManualRefreshing by remember { mutableStateOf(false) }
+    var headerRefreshRunning by remember { mutableStateOf(false) }
     val loadingState = AppLoadingState(
         runtimeReady = runtimeReady,
         initialLocalLoaded = initialLocalLoaded,
@@ -682,6 +691,35 @@ fun SmartDoorCamRoot(
     val netKind by NetworkStateMonitor.networkKind.collectAsState()
     val aiOverlay by OnDeviceVisionEngine.overlayState.collectAsState()
     val isStandalone = DoorRepository.usesDirectCloud(serverCfg)
+    val faceSyncing by remember {
+        FaceSyncManager.status.map { it.syncing }.distinctUntilChanged()
+    }.collectAsState(initial = FaceSyncManager.status.value.syncing)
+    val updateHeaderMeta by remember {
+        AppUpdateDownloader.state
+            .map { it.hasAvailableUpdate to it.release?.tagName }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = AppUpdateDownloader.state.value.hasAvailableUpdate to AppUpdateDownloader.state.value.release?.tagName
+    )
+    val eventsHeaderStats = remember(events) {
+        var media = 0
+        var sus = 0
+        for (ev in events) {
+            if (EventsEngine.hasMedia(ev)) media++
+            if (EventsEngine.matchesCategory(ev, "suspicious")) sus++
+        }
+        Triple(events.size, media, sus)
+    }
+    val recordingsHeaderStats = remember(recordings) {
+        var photos = 0
+        var videos = 0
+        var bytes = 0L
+        for (rec in recordings) {
+            if (rec.kind == "video") videos++ else photos++
+            bytes += rec.sizeBytes.coerceAtLeast(0L)
+        }
+        Triple(photos, videos, bytes)
+    }
 
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -2602,14 +2640,118 @@ fun SmartDoorCamRoot(
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
             ) {
-                    // Extracted top header isolates recompositions from playerState / pager / scroll churn!
+                    // Contextual unified top header: full camera header on LIVE, sleek page-contextual header on all other tabs!
+                    val headerActivePage = AppPage.entries.getOrElse(pagerState.currentPage) { activePage }
+                    val susNowHeader = aiOverlay.suspiciousActive || health?.suspiciousActive == true
+                    val isLiveLoadingHeader = health == null && !loadingState.initialHealthLoaded
+                    val liveStatusAccent = when {
+                        susNowHeader -> p.dangerRed
+                        isCameraSessionActive -> p.accentEmerald
+                        isLiveLoadingHeader -> p.accentEmerald
+                        health?.deviceOnline == true -> p.accentEmerald
+                        else -> p.dangerRed
+                    }
+                    val topHeaderContext = when (headerActivePage) {
+                        AppPage.LIVE -> TopHeaderContext(
+                            page = AppPage.LIVE,
+                            title = "كاميرا الباب الذكية",
+                            subtitle = "",
+                            icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.Video,
+                            accent = liveStatusAccent,
+                            showLiveCameraMeta = true,
+                            showAlertDot = susNowHeader,
+                            isLoading = isLiveLoadingHeader,
+                            refreshContentDesc = "تحديث"
+                        )
+                        AppPage.EVENTS -> {
+                            val evLoading = !loadingState.initialLocalLoaded && events.isEmpty()
+                            TopHeaderContext(
+                                page = AppPage.EVENTS,
+                                title = "الأحداث والتنبيهات",
+                                subtitle = HeaderContextPolicy.buildEventsSubtitle(
+                                    totalCount = eventsHeaderStats.first,
+                                    mediaCount = eventsHeaderStats.second,
+                                    suspiciousCount = eventsHeaderStats.third,
+                                    isLoading = evLoading
+                                ),
+                                icon = AppIcons.Bell,
+                                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
+                                showLiveCameraMeta = false,
+                                showAlertDot = susNowHeader,
+                                isLoading = evLoading,
+                                refreshContentDesc = "تحديث الأحداث"
+                            )
+                        }
+                        AppPage.RECORDINGS -> {
+                            val recLoading = !loadingState.initialLocalLoaded && recordings.isEmpty()
+                            TopHeaderContext(
+                                page = AppPage.RECORDINGS,
+                                title = "مكتبة التسجيلات",
+                                subtitle = HeaderContextPolicy.buildRecordingsSubtitle(
+                                    totalCount = recordings.size,
+                                    photoCount = recordingsHeaderStats.first,
+                                    videoCount = recordingsHeaderStats.second,
+                                    totalBytes = recordingsHeaderStats.third,
+                                    isLoading = recLoading
+                                ),
+                                icon = AppIcons.Film,
+                                accent = p.accentBlue,
+                                showLiveCameraMeta = false,
+                                showAlertDot = false,
+                                isLoading = recLoading,
+                                refreshContentDesc = "تحديث التسجيلات"
+                            )
+                        }
+                        AppPage.SECURITY_HUB -> {
+                            val secLoading = !loadingState.initialLocalLoaded && faces.isEmpty() && schedules.isEmpty()
+                            TopHeaderContext(
+                                page = AppPage.SECURITY_HUB,
+                                title = "مركز الأمان",
+                                subtitle = HeaderContextPolicy.buildSecuritySubtitle(
+                                    tabKey = activeSecurityTab.name,
+                                    facesCount = faces.size,
+                                    schedulesCount = schedules.size,
+                                    suspiciousActive = susNowHeader,
+                                    isLoading = secLoading
+                                ),
+                                icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.ShieldCheck,
+                                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
+                                showLiveCameraMeta = false,
+                                showAlertDot = susNowHeader && activeSecurityTab == SecurityHubTab.SUSPICIOUS,
+                                isLoading = secLoading,
+                                refreshContentDesc = if (activeSecurityTab == SecurityHubTab.FACES) "مزامنة الوجوه والتحديث" else "تحديث الأمان"
+                            )
+                        }
+                        AppPage.SETTINGS -> TopHeaderContext(
+                            page = AppPage.SETTINGS,
+                            title = "الإعدادات",
+                            subtitle = HeaderContextPolicy.buildSettingsSubtitle(
+                                versionName = BuildConfig.VERSION_NAME,
+                                hasAvailableUpdate = updateHeaderMeta.first,
+                                latestTag = updateHeaderMeta.second,
+                                isConnected = health?.ok == true,
+                                isDirectCloud = isStandalone
+                            ),
+                            icon = AppIcons.Settings,
+                            accent = if (updateHeaderMeta.first) p.accentEmerald else p.textMain,
+                            showLiveCameraMeta = false,
+                            showAlertDot = updateHeaderMeta.first,
+                            isLoading = false,
+                            refreshContentDesc = "تحديث البيانات"
+                        )
+                    }
+                    val headerRefreshing = loadingState.isManualRefreshing ||
+                        headerRefreshRunning ||
+                        (headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES && faceSyncing)
+
                     TopAppHeaderCard(
+                        headerContext = topHeaderContext,
                         health = health,
                         aiOverlay = aiOverlay,
                         netKind = netKind,
                         darkMode = serverCfg.darkMode,
-                        isHealthLoading = health == null && !loadingState.initialHealthLoaded,
-                        isRefreshing = loadingState.isManualRefreshing,
+                        isHealthLoading = isLiveLoadingHeader,
+                        isRefreshing = headerRefreshing,
                         isSessionActive = isCameraSessionActive,
                         isTerminatingSession = terminatingSession,
                         onTerminateSession = {
@@ -2625,7 +2767,23 @@ fun SmartDoorCamRoot(
                             onUpdateConfig(serverCfg.copy(darkMode = !serverCfg.darkMode))
                         },
                         onRefreshAll = {
-                            scope.launch { refreshAll(manual = true); toast("تم تحديث البيانات") }
+                            if (headerRefreshRunning) return@TopAppHeaderCard
+                            val syncFacesNow = headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES
+                            headerRefreshRunning = true
+                            scope.launch {
+                                try {
+                                    if (syncFacesNow) {
+                                        val (_, msg) = FaceSyncManager.syncWithPcOnLan(context, serverCfg, manual = true)
+                                        refreshAll(manual = true)
+                                        toast(msg.ifBlank { "تم تحديث بيانات الوجوه" })
+                                    } else {
+                                        refreshAll(manual = true)
+                                        toast("تم تحديث البيانات")
+                                    }
+                                } finally {
+                                    headerRefreshRunning = false
+                                }
+                            }
                         }
                     )
 
@@ -4702,8 +4860,22 @@ fun SmartDoorCamRoot(
 
 // ==================== TOP HEADER CARD, FLOATING NAVIGATION DOCK & COMPACT UI HELPERS ====================
 
+@Immutable
+private data class TopHeaderContext(
+    val page: AppPage,
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val accent: Color,
+    val showLiveCameraMeta: Boolean = false,
+    val showAlertDot: Boolean = false,
+    val isLoading: Boolean = false,
+    val refreshContentDesc: String = "تحديث"
+)
+
 @Composable
 private fun TopAppHeaderCard(
+    headerContext: TopHeaderContext,
     health: HealthStatus?,
     aiOverlay: LiveAiOverlayState,
     netKind: NetworkKind,
@@ -4717,170 +4889,238 @@ private fun TopAppHeaderCard(
     onRefreshAll: () -> Unit
 ) {
     val p = LocalAppPalette.current
+    val isLive = headerContext.showLiveCameraMeta
     val isOnline = health?.deviceOnline == true
     val susNow = aiOverlay.suspiciousActive || health?.suspiciousActive == true
     val susMsg = aiOverlay.suspiciousReason.ifBlank { health?.suspiciousReason ?: "سلوك مشبوه" }
-    val statusAccent = when {
-        susNow -> p.dangerRed
-        isSessionActive -> p.accentEmerald
-        isHealthLoading -> p.accentEmerald
-        isOnline -> p.accentEmerald
-        else -> p.dangerRed
-    }
     val netColor = if (netKind == NetworkKind.CELLULAR) p.accentBlue else p.accentEmerald
+    val cardBorderColor by animateColorAsState(
+        targetValue = when {
+            susNow -> p.dangerRed.copy(alpha = 0.55f)
+            isSessionActive -> p.accentEmerald.copy(alpha = 0.48f)
+            else -> p.border
+        },
+        animationSpec = AppMotion.fastEffects(),
+        label = "headerBorderColor"
+    )
+    val motionScheme = MaterialTheme.motionScheme
 
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(if (isLive) 22.dp else 20.dp),
         color = p.surface,
         border = BorderStroke(
             width = if (susNow || isSessionActive) 1.2.dp else 1.dp,
-            color = when {
-                susNow -> p.dangerRed.copy(alpha = 0.55f)
-                isSessionActive -> p.accentEmerald.copy(alpha = 0.48f)
-                else -> p.border
-            }
+            color = cardBorderColor
         ),
-        shadowElevation = if (p.isDark) 2.dp else 4.dp,
+        shadowElevation = if (p.isDark) 2.dp else 3.5.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp)
+            .padding(
+                start = 12.dp,
+                end = 12.dp,
+                top = if (isLive) 6.dp else 4.dp,
+                bottom = 2.dp
+            )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(
+                    horizontal = 12.dp,
+                    vertical = if (isLive) 8.dp else 6.dp
+                ),
+            verticalArrangement = Arrangement.spacedBy(if (isLive) 6.dp else 4.dp)
         ) {
-            // Row 1: App Brand, Network Badge, Theme Toggle & Refresh
+            // Row 1: Contextual Page Identity (LIVE camera header OR active tab identity/stats) + Theme & Unified Refresh
+            val headerSnapshots = remember { EnumMap<AppPage, TopHeaderContext>(AppPage::class.java) }
+            headerSnapshots[headerContext.page] = headerContext
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(modifier = Modifier.size(38.dp)) {
-                    if (isHealthLoading && !susNow) {
-                        SkeletonBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(13.dp))
-                    } else {
-                        Surface(
-                            shape = RoundedCornerShape(13.dp),
-                            color = statusAccent.copy(alpha = if (p.isDark) 0.16f else 0.11f),
-                            border = BorderStroke(1.dp, statusAccent.copy(alpha = 0.28f)),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (susNow) AppIcons.ShieldAlert else AppIcons.Video,
-                                    contentDescription = null,
-                                    tint = statusAccent,
-                                    modifier = Modifier.size(19.dp)
+                // Keyed strictly on AppPage so same-page stat/health updates recompose smoothly in-place without re-fading from blank!
+                AnimatedContent(
+                    targetState = headerContext.page,
+                    transitionSpec = {
+                        (fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)) +
+                            slideInVertically(animationSpec = AppMotion.fastSpatial(motionScheme)) { it / 5 })
+                            .togetherWith(fadeOut(animationSpec = AppMotion.fastEffects(motionScheme)))
+                            .using(
+                                SizeTransform(
+                                    clip = false,
+                                    sizeAnimationSpec = { _, _ -> AppMotion.fastSpatial(motionScheme) }
                                 )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .align(Alignment.BottomEnd)
-                                .clip(CircleShape)
-                                .background(statusAccent)
-                                .border(1.5.dp, p.surface, CircleShape)
-                        )
-                    }
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "كاميرا الباب الذكية",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.5.sp,
-                            color = p.textMain,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = netColor.copy(alpha = if (p.isDark) 0.16f else 0.12f),
-                            border = BorderStroke(0.75.dp, netColor.copy(alpha = 0.26f))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.Wifi,
-                                    contentDescription = null,
-                                    tint = netColor,
-                                    modifier = Modifier.size(10.5.dp)
-                                )
-                                Text(
-                                    text = netKind.arabicLabel,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = netColor,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-
-                    // Cloud connectivity & storage subtitle (calm skeleton while loading)
-                    when {
-                        susNow -> {
-                            Text(
-                                text = susMsg,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = p.dangerRed,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        health == null -> {
-                            SkeletonContainer(announcementAr = "جاري فحص حالة الكاميرا") {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.padding(vertical = 2.dp)
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = "topHeaderIdentity"
+                ) { targetPage ->
+                    val ctxState = if (targetPage == headerContext.page) {
+                        headerContext
+                    } else {
+                        headerSnapshots[targetPage] ?: headerContext
+                    }
+                    val accentColor = ctxState.accent
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(modifier = Modifier.size(if (ctxState.showLiveCameraMeta) 38.dp else 34.dp)) {
+                            if (ctxState.showLiveCameraMeta && isHealthLoading && !susNow) {
+                                SkeletonBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(13.dp))
+                            } else {
+                                val iconCorner = if (ctxState.showLiveCameraMeta) 13.dp else 11.dp
+                                Surface(
+                                    shape = RoundedCornerShape(iconCorner),
+                                    color = accentColor.copy(alpha = if (p.isDark) 0.16f else 0.11f),
+                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.26f)),
+                                    modifier = Modifier.fillMaxSize()
                                 ) {
-                                    SkeletonPill(width = 44.dp, height = 10.dp)
-                                    SkeletonTextLine(width = 88.dp, height = 10.dp)
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = ctxState.icon,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                            modifier = Modifier.size(if (ctxState.showLiveCameraMeta) 19.dp else 17.dp)
+                                        )
+                                    }
+                                }
+                                if (ctxState.showLiveCameraMeta || ctxState.showAlertDot) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(if (ctxState.showLiveCameraMeta) 10.dp else 8.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .clip(CircleShape)
+                                            .background(accentColor)
+                                            .border(1.5.dp, p.surface, CircleShape)
+                                    )
                                 }
                             }
                         }
-                        health.ok != true -> {
-                            Text(
-                                text = health.error ?: "تحقق من الإنترنت أو الإعدادات",
-                                fontSize = 11.sp,
-                                color = p.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        else -> {
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.5.dp)
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = if (isOnline) "الكاميرا جاهزة" else "غير متصلة",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isOnline) p.accentEmerald else p.dangerRed,
-                                    maxLines = 1
+                                    text = ctxState.title,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.5.sp,
+                                    color = p.textMain,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
-                                Text("•", fontSize = 11.sp, color = p.borderStrong)
+                                if (ctxState.showLiveCameraMeta) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = netColor.copy(alpha = if (p.isDark) 0.16f else 0.12f),
+                                        border = BorderStroke(0.75.dp, netColor.copy(alpha = 0.26f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = AppIcons.Wifi,
+                                                contentDescription = null,
+                                                tint = netColor,
+                                                modifier = Modifier.size(10.5.dp)
+                                            )
+                                            Text(
+                                                text = netKind.arabicLabel,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = netColor,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (ctxState.showLiveCameraMeta) {
+                                // LIVE page: cloud connectivity & storage subtitle (calm skeleton while loading)
+                                when {
+                                    susNow -> {
+                                        Text(
+                                            text = susMsg,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = p.dangerRed,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    health == null -> {
+                                        SkeletonContainer(announcementAr = "جاري فحص حالة الكاميرا") {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.padding(vertical = 2.dp)
+                                            ) {
+                                                SkeletonPill(width = 44.dp, height = 10.dp)
+                                                SkeletonTextLine(width = 88.dp, height = 10.dp)
+                                            }
+                                        }
+                                    }
+                                    health.ok != true -> {
+                                        Text(
+                                            text = health.error ?: "تحقق من الإنترنت أو الإعدادات",
+                                            fontSize = 11.sp,
+                                            color = p.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    else -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isOnline) "الكاميرا جاهزة" else "غير متصلة",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isOnline) p.accentEmerald else p.dangerRed,
+                                                maxLines = 1
+                                            )
+                                            Text("•", fontSize = 11.sp, color = p.borderStrong)
+                                            Text(
+                                                text = "الذاكرة ${health.sdFreeGb} GB",
+                                                fontSize = 10.5.sp,
+                                                color = p.textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (ctxState.isLoading) {
+                                // Zero raw loading text per AGENTS.md §1 — calm RTL shimmer placeholder until hydrated
+                                SkeletonContainer(announcementAr = ctxState.subtitle) {
+                                    Box(modifier = Modifier.padding(vertical = 2.dp)) {
+                                        SkeletonTextLine(width = 136.dp, height = 10.dp)
+                                    }
+                                }
+                            } else {
+                                // Contextual page stats subtitle (Events / Recordings / Security / Settings)
                                 Text(
-                                    text = "الذاكرة ${health.sdFreeGb} GB",
-                                    fontSize = 10.5.sp,
-                                    color = p.textMuted,
+                                    text = ctxState.subtitle,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (ctxState.showAlertDot) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = when {
+                                        ctxState.showAlertDot && ctxState.page == AppPage.SETTINGS -> p.accentEmerald
+                                        ctxState.showAlertDot -> p.dangerRed
+                                        else -> p.textMuted
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -4889,6 +5129,7 @@ private fun TopAppHeaderCard(
                     }
                 }
 
+                // Unified Theme + Refresh capsule (always available, zero duplicate refresh icons inside pages)
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = p.surface2,
@@ -4900,9 +5141,9 @@ private fun TopAppHeaderCard(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
-                                .clickable(onClick = onToggleDarkMode),
+                                .clickable(role = Role.Button, onClick = onToggleDarkMode),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -4920,15 +5161,15 @@ private fun TopAppHeaderCard(
                         )
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
                                 .rtlButtonShimmer(isRefreshing, shape = CircleShape)
-                                .clickable(onClick = onRefreshAll),
+                                .clickable(enabled = !isRefreshing, role = Role.Button, onClick = onRefreshAll),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = AppIcons.Refresh,
-                                contentDescription = "تحديث",
+                                contentDescription = headerContext.refreshContentDesc,
                                 tint = p.textMain,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -4937,7 +5178,7 @@ private fun TopAppHeaderCard(
                 }
             }
 
-            // Row 2: Dedicated Camera Hardware Safety Bar (Live Status Pill + Prominent Accessible Top Bar End Session Button)
+            // Row 2: Dedicated Camera Hardware Safety Bar (Always visible across all tabs for immediate hardware safety)
             HorizontalDivider(thickness = 0.6.dp, color = p.border.copy(alpha = 0.7f))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -4958,19 +5199,19 @@ private fun TopAppHeaderCard(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isLive) 5.dp else 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
+                                .size(7.5.dp)
                                 .clip(CircleShape)
                                 .background(if (isSessionActive) p.accentEmerald else p.textSubtle)
                         )
                         Text(
                             text = if (isSessionActive) "جلسة الكاميرا نشطة" else "الكاميرا متوقفة بأمان",
-                            fontSize = 11.sp,
+                            fontSize = if (isLive) 11.sp else 10.5.sp,
                             fontWeight = if (isSessionActive) FontWeight.Bold else FontWeight.SemiBold,
                             color = sessionChipColor,
                             maxLines = 1
@@ -4978,7 +5219,7 @@ private fun TopAppHeaderCard(
                     }
                 }
 
-                // Prominent, accessible Top Bar End Session safety switch (>= 34dp height, clear Arabic label)
+                // Prominent, accessible Top Bar End Session safety switch (>= 36dp height, clear Arabic label)
                 Surface(
                     onClick = onTerminateSession,
                     enabled = !isTerminatingSession,
@@ -4993,7 +5234,7 @@ private fun TopAppHeaderCard(
                         color = if (isSessionActive) Color.Transparent else p.dangerRed.copy(alpha = 0.35f)
                     ),
                     modifier = Modifier
-                        .heightIn(min = 34.dp)
+                        .heightIn(min = 36.dp)
                         .rtlButtonShimmer(
                             busy = isTerminatingSession,
                             shape = RoundedCornerShape(999.dp),
@@ -5001,7 +5242,7 @@ private fun TopAppHeaderCard(
                         )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = if (isLive) 6.dp else 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {

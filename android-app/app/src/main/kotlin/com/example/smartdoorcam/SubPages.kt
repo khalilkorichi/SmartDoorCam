@@ -23,9 +23,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -52,6 +57,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -61,9 +68,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -71,9 +80,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -1339,87 +1353,578 @@ private fun FloatingSelectionDock(
     }
 }
 
-// ==================== SHARED CLEAN SEARCH & CALENDAR BAR ====================
+// ==================== SHARED COMPACT SEARCH, TOOLS & EXPANDABLE CONCENTRIC FILTER TRAY ====================
+private val EVENTS_SORT_OPTIONS: List<Pair<EventsSort, String>> = EventsSort.entries.map { it to it.label }
+private val RECORDINGS_SORT_OPTIONS: List<Pair<RecordingsSort, String>> = RecordingsSort.entries.map { it to it.label }
+
 @Composable
-private fun LibrarySearchAndCalendarBar(
+private fun LibraryCompactToolbar(
     query: String,
     onQueryChange: (String) -> Unit,
     placeholder: String,
+    filtersExpanded: Boolean,
+    advancedFilterCount: Int,
+    onToggleFilters: () -> Unit,
     calendarActive: Boolean,
     calendarBadge: String,
     onOpenCalendar: () -> Unit,
-    onClearCalendar: () -> Unit
+    showSelectionToggle: Boolean,
+    selectionMode: Boolean,
+    onToggleSelection: () -> Unit
 ) {
     val p = LocalAppPalette.current
+    val focusManager = LocalFocusManager.current
+    var searchFocused by remember { mutableStateOf(false) }
+    val searchBorderColor by animateColorAsState(
+        targetValue = if (searchFocused || query.isNotBlank()) p.accentEmerald else p.border,
+        animationSpec = AppMotion.fastEffects(),
+        label = "searchBorderColor"
+    )
+    val filterActive = filtersExpanded || advancedFilterCount > 0
+    val filterBgColor by animateColorAsState(
+        targetValue = if (filterActive) p.accentEmerald.copy(alpha = if (p.isDark) 0.20f else 0.13f) else p.surface,
+        animationSpec = AppMotion.fastEffects(),
+        label = "filterBtnBg"
+    )
+    val filterBorderColor by animateColorAsState(
+        targetValue = if (filterActive) p.accentEmerald.copy(alpha = 0.65f) else p.border,
+        animationSpec = AppMotion.fastEffects(),
+        label = "filterBtnBorder"
+    )
+    val calendarBgColor by animateColorAsState(
+        targetValue = if (calendarActive) p.accentEmerald else p.surface,
+        animationSpec = AppMotion.fastEffects(),
+        label = "calendarBtnBg"
+    )
+    val selectBgColor by animateColorAsState(
+        targetValue = if (selectionMode) p.accentEmerald else p.surface,
+        animationSpec = AppMotion.fastEffects(),
+        label = "selectBtnBg"
+    )
+
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        OutlinedTextField(
+        // 1) Full-surface 48.dp BasicTextField with decorationBox (entire 48dp box focuses keyboard + IME Search action!)
+        BasicTextField(
             value = query,
             onValueChange = onQueryChange,
-            placeholder = { Text(placeholder, fontSize = 12.sp, color = p.textSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp)) },
-            trailingIcon = if (query.isNotEmpty()) {
-                {
-                    IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(28.dp)) {
-                        Icon(AppIcons.Close, contentDescription = "مسح البحث", tint = p.textMuted, modifier = Modifier.size(14.dp))
+            singleLine = true,
+            textStyle = LocalTextStyle.current.copy(
+                fontSize = 12.5.sp,
+                color = p.textMain
+            ),
+            cursorBrush = SolidColor(p.accentEmerald),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+            modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .onFocusChanged { searchFocused = it.isFocused }
+                .semantics { contentDescription = placeholder },
+            decorationBox = { innerTextField ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = p.surface,
+                    border = BorderStroke(if (searchFocused) 1.25.dp else 1.dp, searchBorderColor),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Search,
+                            contentDescription = null,
+                            tint = if (searchFocused) p.accentEmerald else p.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    fontSize = 12.sp,
+                                    color = p.textSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            innerTextField()
+                        }
+                        if (query.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button, onClick = { onQueryChange("") }),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.Close,
+                                    contentDescription = "مسح البحث",
+                                    tint = p.textMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
                     }
                 }
-            } else null,
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            textStyle = LocalTextStyle.current.copy(fontSize = 12.5.sp, color = p.textMain),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = p.surface,
-                unfocusedContainerColor = p.surface,
-                focusedBorderColor = p.accentEmerald,
-                unfocusedBorderColor = p.border
-            ),
-            modifier = Modifier.weight(1f).heightIn(min = 46.dp)
+            }
         )
 
-        Surface(
-            onClick = onOpenCalendar,
-            shape = RoundedCornerShape(14.dp),
-            color = if (calendarActive) p.accentEmerald else p.surface,
-            border = BorderStroke(1.dp, if (calendarActive) Color.Transparent else p.border),
-            modifier = Modifier.height(48.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+        // 2) Advanced Filters & Sort button (48x48 touch target + numeric active count badge)
+        val filterDesc = if (advancedFilterCount > 0) {
+            "الفلاتر المتقدمة والترتيب ($advancedFilterCount نشط)"
+        } else {
+            "الفلاتر المتقدمة والترتيب"
+        }
+        Box(modifier = Modifier.size(48.dp)) {
+            Surface(
+                onClick = onToggleFilters,
+                shape = RoundedCornerShape(14.dp),
+                color = filterBgColor,
+                border = BorderStroke(1.dp, filterBorderColor),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = filterDesc }
             ) {
-                Icon(
-                    AppIcons.Calendar,
-                    contentDescription = "التقويم",
-                    tint = if (calendarActive) Color.White else p.textMain,
-                    modifier = Modifier.size(16.dp)
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = AppIcons.Sliders,
+                        contentDescription = null,
+                        tint = if (filterActive) p.accentEmerald else p.textMain,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (advancedFilterCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 3.dp, y = (-3).dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(p.accentEmerald)
+                        .border(1.5.dp, p.bg, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$advancedFilterCount",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // 3) Compact Calendar button (48x48 touch target + active indicator dot when a specific day is picked)
+        val calDesc = if (calendarActive) "التقويم: $calendarBadge" else "التقويم"
+        Box(modifier = Modifier.size(48.dp)) {
+            Surface(
+                onClick = onOpenCalendar,
+                shape = RoundedCornerShape(14.dp),
+                color = calendarBgColor,
+                border = BorderStroke(1.dp, if (calendarActive) Color.Transparent else p.border),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = calDesc }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = AppIcons.Calendar,
+                        contentDescription = null,
+                        tint = if (calendarActive) Color.White else p.textMain,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            if (calendarActive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-2).dp)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(p.warnAmber)
+                        .border(1.5.dp, p.bg, CircleShape)
                 )
-                Text(
-                    text = if (calendarActive) calendarBadge else "التقويم",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (calendarActive) Color.White else p.textMain,
-                    maxLines = 1
-                )
-                if (calendarActive) {
-                    Surface(
-                        onClick = onClearCalendar,
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.22f),
-                        modifier = Modifier.size(28.dp)
+            }
+        }
+
+        // 4) Unified Multi-Select Toggle inside the same compact row (eliminates duplicate page header action!)
+        if (showSelectionToggle) {
+            Surface(
+                onClick = onToggleSelection,
+                shape = RoundedCornerShape(14.dp),
+                color = selectBgColor,
+                border = BorderStroke(1.dp, if (selectionMode) Color.Transparent else p.border),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (selectionMode) AppIcons.Check else AppIcons.CheckSquare,
+                        contentDescription = null,
+                        tint = if (selectionMode) Color.White else p.textMain,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (selectionMode) "إنهاء" else "تحديد",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (selectionMode) Color.White else p.textMain,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryActiveSecondaryChip(
+    chip: ActiveSecondaryFilterChip,
+    onDismiss: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val accent = when (chip.kind) {
+        SecondaryFilterKind.TIME_OF_DAY -> p.accentBlue
+        SecondaryFilterKind.FLAT_LIST -> p.textMain
+        else -> p.accentEmerald
+    }
+    Surface(
+        onClick = onDismiss,
+        shape = RoundedCornerShape(999.dp),
+        color = accent.copy(alpha = if (p.isDark) 0.18f else 0.12f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier.heightIn(min = 32.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = chip.label,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1
+            )
+            Icon(
+                imageVector = AppIcons.Close,
+                contentDescription = "إزالة فلتر ${chip.label}",
+                tint = accent,
+                modifier = Modifier.size(12.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun <S> LibraryAdvancedFilterTray(
+    expanded: Boolean,
+    sortOptions: List<Pair<S, String>>,
+    selectedSort: S,
+    onSelectSort: (S) -> Unit,
+    dateRange: DateRangeFilter,
+    onSelectDateRange: (DateRangeFilter) -> Unit,
+    timeOfDay: TimeOfDayFilter,
+    onSelectTimeOfDay: (TimeOfDayFilter) -> Unit,
+    groupByDay: Boolean,
+    onToggleGroupByDay: (Boolean) -> Unit,
+    hasAnyActiveFilter: Boolean,
+    onResetAll: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val motionScheme = MaterialTheme.motionScheme
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(animationSpec = AppMotion.defaultSpatial(motionScheme)) +
+            fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)),
+        exit = shrinkVertically(animationSpec = AppMotion.fastSpatial(motionScheme)) +
+            fadeOut(animationSpec = AppMotion.fastEffects(motionScheme))
+    ) {
+        // Concentric 20/8/12 expandable card (outer 20.dp, inset 8.dp, inner controls 12.dp)
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = p.surface,
+            border = BorderStroke(1.dp, p.border),
+            shadowElevation = if (p.isDark) 0.dp else 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Row 1: Sort options
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "الترتيب",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.textMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        sortOptions.forEach { (opt, lbl) ->
+                            val selected = selectedSort == opt
+                            Surface(
+                                onClick = { onSelectSort(opt) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) p.activePill else p.surface2,
+                                border = BorderStroke(1.dp, if (selected) Color.Transparent else p.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp)) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) p.activePillText else p.textMain,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Row 2: Date Range
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "الفترة الزمنية",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.textMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            DateRangeFilter.ALL to "الكل",
+                            DateRangeFilter.TODAY to "اليوم",
+                            DateRangeFilter.YESTERDAY to "أمس",
+                            DateRangeFilter.LAST_7_DAYS to "آخر 7 أيام"
+                        ).forEach { (range, lbl) ->
+                            val selected = dateRange == range
+                            Surface(
+                                onClick = { onSelectDateRange(range) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) p.accentEmerald.copy(alpha = if (p.isDark) 0.22f else 0.14f) else p.surface2,
+                                border = BorderStroke(1.dp, if (selected) p.accentEmerald.copy(alpha = 0.65f) else p.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp)) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) p.accentEmerald else p.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Row 3: Time of Day & Day Grouping Display Mode
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "الوقت وطريقة العرض",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.textMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(
+                            Triple(TimeOfDayFilter.ALL, "الكل", AppIcons.Clock),
+                            Triple(TimeOfDayFilter.DAY, "نهاراً", AppIcons.Sun),
+                            Triple(TimeOfDayFilter.NIGHT, "ليلاً", AppIcons.Moon)
+                        ).forEach { (tod, lbl, ic) ->
+                            val selected = timeOfDay == tod
+                            Surface(
+                                onClick = { onSelectTimeOfDay(tod) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) p.accentBlue.copy(alpha = if (p.isDark) 0.22f else 0.14f) else p.surface2,
+                                border = BorderStroke(1.dp, if (selected) p.accentBlue.copy(alpha = 0.6f) else p.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                                ) {
+                                    Icon(
+                                        imageVector = ic,
+                                        contentDescription = null,
+                                        tint = if (selected) p.accentBlue else p.textMuted,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) p.accentBlue else p.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            onClick = { onToggleGroupByDay(!groupByDay) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (groupByDay) p.surface2 else p.accentEmerald.copy(alpha = if (p.isDark) 0.18f else 0.12f),
+                            border = BorderStroke(1.dp, if (groupByDay) p.borderStrong else p.accentEmerald.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp)) {
+                                Text(
+                                    text = if (groupByDay) "بالأيام" else "قائمة متصلة",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (groupByDay) p.textMain else p.accentEmerald,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Optional Reset All Filters Button (only when any filter/sort/grouping is non-default)
+                if (hasAnyActiveFilter) {
+                    Surface(
+                        onClick = onResetAll,
+                        shape = RoundedCornerShape(12.dp),
+                        color = p.dangerRed.copy(alpha = if (p.isDark) 0.16f else 0.09f),
+                        border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.38f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 38.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                        ) {
                             Icon(
-                                AppIcons.Close,
-                                contentDescription = "إلغاء التاريخ",
-                                tint = Color.White,
+                                imageVector = AppIcons.RotateCcw,
+                                contentDescription = null,
+                                tint = p.dangerRed,
                                 modifier = Modifier.size(14.dp)
                             )
+                            Text(
+                                text = "إعادة ضبط الفلاتر",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = p.dangerRed
+                            )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventsCompactTodaySummaryStrip(
+    todaySus: Int,
+    todayUnk: Int,
+    todayKnw: Int,
+    todayDoor: Int,
+    categoryFilter: String,
+    dateRange: DateRangeFilter,
+    onToggleMetric: (String) -> Unit
+) {
+    val p = LocalAppPalette.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val metrics = listOf(
+                Triple("suspicious", "مشبوه اليوم", todaySus to p.dangerRed),
+                Triple("face_unknown", "مجهول اليوم", todayUnk to p.warnAmber),
+                Triple("face_known", "معروف اليوم", todayKnw to p.accentEmerald),
+                Triple("door", "الباب اليوم", todayDoor to p.accentBlue)
+            )
+            metrics.forEach { (catKey, label, countAndColor) ->
+                val (cnt, accent) = countAndColor
+                val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
+                val tint = if (cnt > 0 || isSelectedToday) accent else p.textMuted
+                Surface(
+                    onClick = { onToggleMetric(catKey) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelectedToday) accent.copy(alpha = 0.14f) else p.surface2,
+                    border = BorderStroke(1.dp, if (isSelectedToday) accent.copy(alpha = 0.45f) else Color.Transparent),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 4.dp, horizontal = 3.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "$cnt",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = tint,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = label,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isSelectedToday) tint else p.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -1482,7 +1987,7 @@ fun EventsPage(
     var groupByDay by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var showCalendarDialog by remember { mutableStateOf(false) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    var filtersExpanded by remember { mutableStateOf(false) }
 
     // True incremental Lazy Loading: loads 12 events at a time and auto-expands with bottom RTL Shimmer!
     var visibleLimit by remember { mutableIntStateOf(EventsEngine.DEFAULT_PAGE_SIZE) }
@@ -1567,9 +2072,6 @@ fun EventsPage(
         }
     }
     val dayCounts = summarySnap.dayCounts
-    val todayStats = remember(summarySnap) {
-        intArrayOf(summarySnap.todaySus, summarySnap.todayUnk, summarySnap.todayKnw, summarySnap.todayDoor)
-    }
     val suspiciousCount = summarySnap.suspiciousCount
     val unknownFaceCount = summarySnap.unknownFaceCount
     val knownFaceCount = summarySnap.knownFaceCount
@@ -1648,8 +2150,43 @@ fun EventsPage(
     }
 
     val showJumpTop by remember { derivedStateOf { listState.firstVisibleItemIndex >= 4 } }
-    val hasActiveFilters = categoryFilter != "all" || dateRange != DateRangeFilter.ALL ||
-        timeOfDay != TimeOfDayFilter.ALL || searchQuery.isNotBlank() || sortMode != EventsSort.NEWEST
+    val advancedFilterCount = LibraryFilterPolicy.countEventsAdvancedFilters(
+        dateRange = dateRange,
+        timeOfDay = timeOfDay,
+        sortMode = sortMode,
+        groupByDay = groupByDay
+    )
+    val hasActiveFilters = LibraryFilterPolicy.hasAnyEventsFilter(
+        categoryFilter = categoryFilter,
+        knownRoleFilter = knownRoleFilter,
+        dateRange = dateRange,
+        selectedDayKey = selectedDayKey,
+        timeOfDay = timeOfDay,
+        searchQuery = searchQuery,
+        sortMode = sortMode,
+        groupByDay = groupByDay
+    )
+    val activeSecondaryChips = remember(dateRange, selectedDayKey, timeOfDay, sortMode, groupByDay, filterTimeKey) {
+        LibraryFilterPolicy.buildEventsActiveSecondaryChips(
+            dateRange = dateRange,
+            selectedDayKey = selectedDayKey,
+            timeOfDay = timeOfDay,
+            sortMode = sortMode,
+            groupByDay = groupByDay,
+            nowEpochSec = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        )
+    }
+
+    fun resetAllEventsFilters() {
+        categoryFilter = "all"
+        knownRoleFilter = "الكل"
+        dateRange = DateRangeFilter.ALL
+        selectedDayKey = null
+        timeOfDay = TimeOfDayFilter.ALL
+        searchQuery = ""
+        sortMode = EventsSort.NEWEST
+        groupByDay = true
+    }
 
     val selectedEventsList = remember(events, selectedIds) {
         val byId = events.associateBy { it.id }
@@ -1734,57 +2271,10 @@ fun EventsPage(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 14.dp, end = 14.dp, top = topPad),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(start = 14.dp, end = 14.dp, top = (topPad - 2.dp).coerceAtLeast(4.dp)),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // 1) CLEAN HEADER WITH MULTI-SELECT TOGGLE + REFRESH
             val showEventsSkeleton = !eventsViewState.ready || eventsIsFiltering || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && events.isEmpty())
-            PageHeader(
-                icon = AppIcons.Bell,
-                title = "الأحداث والتنبيهات",
-                subtitle = if (showEventsSkeleton) "جاري تحميل السجل..." else "${filteredEvents.size} حدث • $mediaCount بوسائط${if (suspiciousCount > 0) " • $suspiciousCount تنبيه مهم" else ""}",
-                action = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (filteredEvents.isNotEmpty() || selectionMode) {
-                            Surface(
-                                onClick = {
-                                    if (selectionMode) exitSelectionMode() else selectionMode = true
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selectionMode) p.accentEmerald else p.surface,
-                                border = BorderStroke(1.dp, if (selectionMode) Color.Transparent else p.border)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        if (selectionMode) AppIcons.Check else AppIcons.CheckSquare,
-                                        contentDescription = "تحديد متعدد",
-                                        tint = if (selectionMode) Color.White else p.textMain,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        if (selectionMode) "إنهاء" else "تحديد",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (selectionMode) Color.White else p.textMain
-                                    )
-                                }
-                            }
-                        }
-                        IconButton(
-                            onClick = onRefresh,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
-                        ) {
-                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            )
 
             // Busy progress banner (batch export / share / delete — RTL shimmer sweep, zero spinner)
             if (busyActionText != null) {
@@ -1807,89 +2297,26 @@ fun EventsPage(
                 }
             }
 
-            // 1B) COMPACT DAILY SECURITY SUMMARY STRIP (tap any metric to filter Today + Category)
-            if (!showEventsSkeleton && events.isNotEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = p.surface,
-                    border = BorderStroke(1.dp, p.border),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val metrics = listOf(
-                            Triple("suspicious", "مشبوه", todayStats[0] to p.dangerRed),
-                            Triple("face_unknown", "مجهول", todayStats[1] to p.warnAmber),
-                            Triple("face_known", "معروف", todayStats[2] to p.accentEmerald),
-                            Triple("door", "الباب", todayStats[3] to p.accentBlue)
-                        )
-                        metrics.forEach { (catKey, label, countAndColor) ->
-                            val (cnt, accent) = countAndColor
-                            val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
-                            val tint = if (cnt > 0 || isSelectedToday) accent else p.textMuted
-                            Surface(
-                                onClick = {
-                                    if (isSelectedToday) {
-                                        categoryFilter = "all"
-                                        dateRange = DateRangeFilter.ALL
-                                    } else {
-                                        categoryFilter = catKey
-                                        dateRange = DateRangeFilter.TODAY
-                                        selectedDayKey = null
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isSelectedToday) accent.copy(alpha = 0.14f) else p.surface2,
-                                border = BorderStroke(1.dp, if (isSelectedToday) accent.copy(alpha = 0.45f) else Color.Transparent),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(vertical = 5.dp, horizontal = 4.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Text(
-                                        text = "$cnt",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = tint,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = "$label اليوم",
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isSelectedToday) tint else p.textMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2) CLEAN SEARCH + CALENDAR BAR
+            // 1) UNIFIED COMPACT SEARCH + ADVANCED FILTERS + CALENDAR + MULTI-SELECT BAR (48.dp single row)
             val calendarActive = dateRange == DateRangeFilter.SPECIFIC_DAY && !selectedDayKey.isNullOrBlank()
-            LibrarySearchAndCalendarBar(
+            LibraryCompactToolbar(
                 query = searchQuery,
                 onQueryChange = { searchQuery = it },
-                placeholder = "ابحث في الأحداث أو التاريخ أو الوقت...",
+                placeholder = "بحث في الأحداث...",
+                filtersExpanded = filtersExpanded,
+                advancedFilterCount = advancedFilterCount,
+                onToggleFilters = { filtersExpanded = !filtersExpanded },
                 calendarActive = calendarActive,
                 calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
                 onOpenCalendar = { showCalendarDialog = true },
-                onClearCalendar = {
-                    selectedDayKey = null
-                    dateRange = DateRangeFilter.ALL
+                showSelectionToggle = filteredEvents.isNotEmpty() || selectionMode,
+                selectionMode = selectionMode,
+                onToggleSelection = {
+                    if (selectionMode) exitSelectionMode() else selectionMode = true
                 }
             )
 
-            // 3) CATEGORY PILLS (SINGLE CLEAN SCROLLABLE ROW WITH COUNTS)
+            // 2) SINGLE PRIMARY QUICK FILTER ROW (+ inline dismissible badges surfaced first when active — zero 2nd row!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1897,6 +2324,28 @@ fun EventsPage(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Active secondary filter indicators surfaced first so they are immediately visible & 1-tap dismissible!
+                activeSecondaryChips.forEach { chip ->
+                    LibraryActiveSecondaryChip(
+                        chip = chip,
+                        onDismiss = {
+                            when (chip.kind) {
+                                SecondaryFilterKind.SPECIFIC_DAY -> {
+                                    selectedDayKey = null
+                                    dateRange = DateRangeFilter.ALL
+                                }
+                                SecondaryFilterKind.DATE_RANGE -> {
+                                    dateRange = DateRangeFilter.ALL
+                                    selectedDayKey = null
+                                }
+                                SecondaryFilterKind.TIME_OF_DAY -> timeOfDay = TimeOfDayFilter.ALL
+                                SecondaryFilterKind.SORT -> sortMode = EventsSort.NEWEST
+                                SecondaryFilterKind.FLAT_LIST -> groupByDay = true
+                            }
+                        }
+                    )
+                }
+
                 listOf(
                     Triple("all", "الكل (${events.size})", null),
                     Triple("suspicious", "مشبوه ($suspiciousCount)", AppIcons.ShieldAlert),
@@ -1910,10 +2359,11 @@ fun EventsPage(
                         onClick = { categoryFilter = key },
                         shape = RoundedCornerShape(999.dp),
                         color = if (active) p.activePill else p.surface,
-                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border)
+                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                        modifier = Modifier.heightIn(min = 32.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -1935,7 +2385,8 @@ fun EventsPage(
                                 text = lbl,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (active) p.activePillText else p.textMuted
+                                color = if (active) p.activePillText else p.textMuted,
+                                maxLines = 1
                             )
                         }
                     }
@@ -1970,176 +2421,26 @@ fun EventsPage(
                 }
             }
 
-            // 4) SIMPLIFIED SINGLE-ROW SORT + DATE + DAY/NIGHT + GROUPING BAR
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Clean 1-tap Sort Dropdown Pill
-                Box {
-                    val sortActive = sortMode != EventsSort.NEWEST
-                    Surface(
-                        onClick = { showSortMenu = true },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (sortActive) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
-                        border = BorderStroke(1.dp, if (sortActive) p.accentEmerald.copy(alpha = 0.6f) else p.border)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(AppIcons.Sliders, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.5.dp))
-                            Text(
-                                text = sortMode.label,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (sortActive) p.accentEmerald else p.textMain
-                            )
-                            Icon(AppIcons.ChevronDown, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = showSortMenu,
-                        onDismissRequest = { showSortMenu = false },
-                        containerColor = p.surface
-                    ) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                            Column {
-                                EventsSort.entries.forEach { sm ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                sm.label,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = if (sortMode == sm) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (sortMode == sm) p.accentEmerald else p.textMain
-                                            )
-                                        },
-                                        trailingIcon = if (sortMode == sm) {
-                                            { Icon(AppIcons.Check, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(15.dp)) }
-                                        } else null,
-                                        onClick = {
-                                            sortMode = sm
-                                            showSortMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+            // 3) EXPANDABLE CONCENTRIC FILTER & SORT TRAY (Collapsed by default -> frees ~64dp vertically!)
+            LibraryAdvancedFilterTray(
+                expanded = filtersExpanded,
+                sortOptions = EVENTS_SORT_OPTIONS,
+                selectedSort = sortMode,
+                onSelectSort = { sortMode = it },
+                dateRange = dateRange,
+                onSelectDateRange = { range ->
+                    dateRange = range
+                    selectedDayKey = null
+                },
+                timeOfDay = timeOfDay,
+                onSelectTimeOfDay = { timeOfDay = it },
+                groupByDay = groupByDay,
+                onToggleGroupByDay = { groupByDay = it },
+                hasAnyActiveFilter = hasActiveFilters,
+                onResetAll = ::resetAllEventsFilters
+            )
 
-                // Quick date range pills (tap active chip to clear back to All)
-                listOf(
-                    DateRangeFilter.TODAY,
-                    DateRangeFilter.YESTERDAY,
-                    DateRangeFilter.LAST_7_DAYS
-                ).forEach { range ->
-                    val active = dateRange == range
-                    Surface(
-                        onClick = {
-                            if (active) {
-                                dateRange = DateRangeFilter.ALL
-                                selectedDayKey = null
-                            } else {
-                                dateRange = range
-                                selectedDayKey = null
-                            }
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (active) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
-                        border = BorderStroke(1.dp, if (active) p.accentEmerald.copy(alpha = 0.6f) else p.border)
-                    ) {
-                        Text(
-                            text = range.label,
-                            fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) p.accentEmerald else p.textMuted,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                        )
-                    }
-                }
-
-                // Day/Night quick filter cycler
-                val todIcon = when (timeOfDay) {
-                    TimeOfDayFilter.DAY -> AppIcons.Sun
-                    TimeOfDayFilter.NIGHT -> AppIcons.Moon
-                    TimeOfDayFilter.ALL -> AppIcons.Clock
-                }
-                val todActive = timeOfDay != TimeOfDayFilter.ALL
-                Surface(
-                    onClick = {
-                        timeOfDay = when (timeOfDay) {
-                            TimeOfDayFilter.ALL -> TimeOfDayFilter.DAY
-                            TimeOfDayFilter.DAY -> TimeOfDayFilter.NIGHT
-                            TimeOfDayFilter.NIGHT -> TimeOfDayFilter.ALL
-                        }
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (todActive) p.accentBlue.copy(alpha = 0.14f) else p.surface,
-                    border = BorderStroke(1.dp, if (todActive) p.accentBlue.copy(alpha = 0.55f) else p.border)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(todIcon, contentDescription = null, tint = if (todActive) p.accentBlue else p.textMuted, modifier = Modifier.size(12.5.dp))
-                        Text(
-                            text = if (todActive) timeOfDay.label else "الوقت",
-                            fontSize = 11.sp,
-                            fontWeight = if (todActive) FontWeight.Bold else FontWeight.Medium,
-                            color = if (todActive) p.accentBlue else p.textMuted
-                        )
-                    }
-                }
-
-                // Group by Day toggle
-                Surface(
-                    onClick = { groupByDay = !groupByDay },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (groupByDay) p.surface2 else Color.Transparent,
-                    border = BorderStroke(1.dp, if (groupByDay) p.borderStrong else p.border)
-                ) {
-                    Text(
-                        text = "بالأيام",
-                        fontSize = 11.sp,
-                        fontWeight = if (groupByDay) FontWeight.Bold else FontWeight.Medium,
-                        color = if (groupByDay) p.textMain else p.textMuted,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                    )
-                }
-
-                if (hasActiveFilters) {
-                    Surface(
-                        onClick = {
-                            categoryFilter = "all"
-                            dateRange = DateRangeFilter.ALL
-                            selectedDayKey = null
-                            timeOfDay = TimeOfDayFilter.ALL
-                            searchQuery = ""
-                            sortMode = EventsSort.NEWEST
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = p.dangerRed.copy(alpha = 0.10f),
-                        border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = "مسح",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = p.dangerRed,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                        )
-                    }
-                }
-            }
-
-            // 5) LAZY LOADING EVENTS LIST (FRAME-0 RTL SHIMMER -> CROSSFADE -> INFINITE SCROLL)
+            // 4) LAZY LOADING EVENTS LIST (FRAME-0 RTL SHIMMER -> CROSSFADE -> INFINITE SCROLL; Summary stays usable even on 0-match filter!)
             SkeletonTransition(
                 isLoading = showEventsSkeleton,
                 modifier = Modifier.weight(1f),
@@ -2151,35 +2452,58 @@ fun EventsPage(
                     )
                 }
             ) {
+                val onToggleTodayMetric: (String) -> Unit = { catKey ->
+                    val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
+                    if (isSelectedToday) {
+                        categoryFilter = "all"
+                        dateRange = DateRangeFilter.ALL
+                    } else {
+                        categoryFilter = catKey
+                        dateRange = DateRangeFilter.TODAY
+                        selectedDayKey = null
+                    }
+                }
                 if (filteredEvents.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize().padding(bottom = effectiveListBottomPad),
-                        contentAlignment = Alignment.Center
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = 2.dp, bottom = effectiveListBottomPad)
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(AppIcons.Bell, contentDescription = null, tint = p.textSubtle, modifier = Modifier.size(34.dp))
-                            Text(
-                                text = if (hasActiveFilters) "لا توجد أحداث مطابقة لخيارات البحث أو التصفية" else "لا توجد أحداث مسجلة بعد",
-                                color = p.textMuted,
-                                fontSize = 13.sp,
-                                textAlign = TextAlign.Center
+                        if (events.isNotEmpty()) {
+                            EventsCompactTodaySummaryStrip(
+                                todaySus = summarySnap.todaySus,
+                                todayUnk = summarySnap.todayUnk,
+                                todayKnw = summarySnap.todayKnw,
+                                todayDoor = summarySnap.todayDoor,
+                                categoryFilter = categoryFilter,
+                                dateRange = dateRange,
+                                onToggleMetric = onToggleTodayMetric
                             )
-                            if (hasActiveFilters) {
-                                OutlinedButton(
-                                    onClick = {
-                                        categoryFilter = "all"
-                                        dateRange = DateRangeFilter.ALL
-                                        selectedDayKey = null
-                                        timeOfDay = TimeOfDayFilter.ALL
-                                        searchQuery = ""
-                                        sortMode = EventsSort.NEWEST
-                                    },
-                                    shape = RoundedCornerShape(999.dp)
-                                ) {
-                                    Text("عرض كل الأحداث", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(AppIcons.Bell, contentDescription = null, tint = p.textSubtle, modifier = Modifier.size(34.dp))
+                                Text(
+                                    text = if (hasActiveFilters) "لا توجد أحداث مطابقة لخيارات البحث أو التصفية" else "لا توجد أحداث مسجلة بعد",
+                                    color = p.textMuted,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (hasActiveFilters) {
+                                    OutlinedButton(
+                                        onClick = ::resetAllEventsFilters,
+                                        shape = RoundedCornerShape(999.dp)
+                                    ) {
+                                        Text("عرض كل الأحداث", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                                    }
                                 }
                             }
                         }
@@ -2192,6 +2516,19 @@ fun EventsPage(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize().imePadding()
                         ) {
+                            if (events.isNotEmpty()) {
+                                item(key = "ev_today_summary", contentType = "ev_summary_strip") {
+                                    EventsCompactTodaySummaryStrip(
+                                        todaySus = summarySnap.todaySus,
+                                        todayUnk = summarySnap.todayUnk,
+                                        todayKnw = summarySnap.todayKnw,
+                                        todayDoor = summarySnap.todayDoor,
+                                        categoryFilter = categoryFilter,
+                                        dateRange = dateRange,
+                                        onToggleMetric = onToggleTodayMetric
+                                    )
+                                }
+                            }
                             if (groupByDay) {
                                 daySections.forEach { section ->
                                     item(key = "ev_day_${section.dayKey}", contentType = "ev_day_header") {
@@ -3494,10 +3831,7 @@ private data class RecordingsViewSnapshot(
     val lastFilterKey: String = "",
     val filteredItems: List<RecordingItem> = emptyList(),
     val pagedItems: List<RecordingItem> = emptyList(),
-    val daySections: List<DayRecordingSection> = emptyList(),
-    val filteredPhotos: Int = 0,
-    val filteredVideos: Int = 0,
-    val filteredBytes: Long = 0L
+    val daySections: List<DayRecordingSection> = emptyList()
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -3533,7 +3867,7 @@ fun RecordingsPage(
     var groupByDay by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var showCalendarDialog by remember { mutableStateOf(false) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    var filtersExpanded by remember { mutableStateOf(false) }
 
     // Progressive lazy window: renders 12 items initially (6 rows) and loads +12 seamlessly with bottom Shimmer
     var visibleLimit by remember { mutableIntStateOf(12) }
@@ -3602,17 +3936,11 @@ fun RecordingsPage(
             val filtered = RecordingsEngine.filterAndSort(
                 recordings, kindFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, snapNow
             )
-            val fPhotos = filtered.count { it.kind != "video" }
-            val fVideos = filtered.size - fPhotos
-            val fBytes = filtered.sumOf { it.sizeBytes }
             RecordingsViewSnapshot(
                 ready = true,
                 isFiltering = false,
                 lastFilterKey = nextKey,
-                filteredItems = filtered,
-                filteredPhotos = fPhotos,
-                filteredVideos = fVideos,
-                filteredBytes = fBytes
+                filteredItems = filtered
             )
         }
         recFilteredBundle = bundle
@@ -3640,9 +3968,6 @@ fun RecordingsPage(
     }
 
     val filteredItems = recViewState.filteredItems
-    val filteredPhotos = recViewState.filteredPhotos
-    val filteredVideos = recViewState.filteredVideos
-    val filteredBytes = recViewState.filteredBytes
     val pagedItems = recViewState.pagedItems
     val daySections = recViewState.daySections
 
@@ -3672,7 +3997,41 @@ fun RecordingsPage(
     val allFilteredSelected = remember(filteredItems, selectedUrls) {
         filteredItems.isNotEmpty() && filteredItems.all { it.url in selectedUrls }
     }
-    val hasActiveFilters = kindFilter != "all" || dateRange != DateRangeFilter.ALL || timeOfDay != TimeOfDayFilter.ALL || searchQuery.isNotBlank()
+    val advancedFilterCount = LibraryFilterPolicy.countRecordingsAdvancedFilters(
+        dateRange = dateRange,
+        timeOfDay = timeOfDay,
+        sortMode = sortMode,
+        groupByDay = groupByDay
+    )
+    val hasActiveFilters = LibraryFilterPolicy.hasAnyRecordingsFilter(
+        kindFilter = kindFilter,
+        dateRange = dateRange,
+        selectedDayKey = selectedDayKey,
+        timeOfDay = timeOfDay,
+        searchQuery = searchQuery,
+        sortMode = sortMode,
+        groupByDay = groupByDay
+    )
+    val activeSecondaryChips = remember(dateRange, selectedDayKey, timeOfDay, sortMode, groupByDay, filterTimeKey) {
+        LibraryFilterPolicy.buildRecordingsActiveSecondaryChips(
+            dateRange = dateRange,
+            selectedDayKey = selectedDayKey,
+            timeOfDay = timeOfDay,
+            sortMode = sortMode,
+            groupByDay = groupByDay,
+            nowEpochSec = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        )
+    }
+
+    fun resetAllRecordingsFilters() {
+        kindFilter = "all"
+        dateRange = DateRangeFilter.ALL
+        selectedDayKey = null
+        timeOfDay = TimeOfDayFilter.ALL
+        searchQuery = ""
+        sortMode = RecordingsSort.NEWEST
+        groupByDay = true
+    }
 
     fun toggleSelectUrl(url: String) {
         selectedUrls = if (url in selectedUrls) selectedUrls - url else selectedUrls + url
@@ -3734,57 +4093,10 @@ fun RecordingsPage(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 14.dp, end = 14.dp, top = topPad),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(start = 14.dp, end = 14.dp, top = (topPad - 2.dp).coerceAtLeast(4.dp)),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // 1) CLEAN HEADER WITH MULTI-SELECT TOGGLE (Selection Bar docks cleanly at Bottom above FloatingNavDock!)
             val showRecSkeleton = !recViewState.ready || recIsFiltering || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && recordings.isEmpty())
-            PageHeader(
-                icon = AppIcons.Film,
-                title = "مكتبة التسجيلات",
-                subtitle = if (showRecSkeleton) "جاري تحميل المكتبة..." else "${filteredItems.size} عنصر • $filteredPhotos صورة • $filteredVideos فيديو • ${RecordingsEngine.formatSize(filteredBytes)}",
-                action = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (filteredItems.isNotEmpty() || selectionMode) {
-                            Surface(
-                                onClick = {
-                                    if (selectionMode) exitSelectionMode() else selectionMode = true
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selectionMode) p.accentEmerald else p.surface,
-                                border = BorderStroke(1.dp, if (selectionMode) Color.Transparent else p.border)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        if (selectionMode) AppIcons.Check else AppIcons.CheckSquare,
-                                        contentDescription = "تحديد متعدد",
-                                        tint = if (selectionMode) Color.White else p.textMain,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        if (selectionMode) "إنهاء" else "تحديد",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (selectionMode) Color.White else p.textMain
-                                    )
-                                }
-                            }
-                        }
-                        IconButton(
-                            onClick = onRefresh,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
-                        ) {
-                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            )
 
             // Busy progress banner (for batch export / share / delete — RTL shimmer sweep, zero spinner)
             if (busyActionText != null) {
@@ -3807,22 +4119,26 @@ fun RecordingsPage(
                 }
             }
 
-            // 2) CLEAN SEARCH + CALENDAR BAR (matching EventsPage design)
+            // 1) UNIFIED COMPACT SEARCH + ADVANCED FILTERS + CALENDAR + MULTI-SELECT BAR (identical architecture to EventsPage!)
             val calendarActive = dateRange == DateRangeFilter.SPECIFIC_DAY && !selectedDayKey.isNullOrBlank()
-            LibrarySearchAndCalendarBar(
+            LibraryCompactToolbar(
                 query = searchQuery,
                 onQueryChange = { searchQuery = it },
-                placeholder = "بحث بالاسم، التاريخ، الوقت...",
+                placeholder = "بحث في التسجيلات...",
+                filtersExpanded = filtersExpanded,
+                advancedFilterCount = advancedFilterCount,
+                onToggleFilters = { filtersExpanded = !filtersExpanded },
                 calendarActive = calendarActive,
                 calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
                 onOpenCalendar = { showCalendarDialog = true },
-                onClearCalendar = {
-                    selectedDayKey = null
-                    dateRange = DateRangeFilter.ALL
+                showSelectionToggle = filteredItems.isNotEmpty() || selectionMode,
+                selectionMode = selectionMode,
+                onToggleSelection = {
+                    if (selectionMode) exitSelectionMode() else selectionMode = true
                 }
             )
 
-            // 3) CLEAN TYPE PILLS ROW
+            // 2) SINGLE PRIMARY QUICK FILTER ROW (+ inline dismissible badges surfaced first when active — zero 2nd row!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3830,6 +4146,28 @@ fun RecordingsPage(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Active secondary filter indicators surfaced first so they are immediately visible & 1-tap dismissible!
+                activeSecondaryChips.forEach { chip ->
+                    LibraryActiveSecondaryChip(
+                        chip = chip,
+                        onDismiss = {
+                            when (chip.kind) {
+                                SecondaryFilterKind.SPECIFIC_DAY -> {
+                                    selectedDayKey = null
+                                    dateRange = DateRangeFilter.ALL
+                                }
+                                SecondaryFilterKind.DATE_RANGE -> {
+                                    dateRange = DateRangeFilter.ALL
+                                    selectedDayKey = null
+                                }
+                                SecondaryFilterKind.TIME_OF_DAY -> timeOfDay = TimeOfDayFilter.ALL
+                                SecondaryFilterKind.SORT -> sortMode = RecordingsSort.NEWEST
+                                SecondaryFilterKind.FLAT_LIST -> groupByDay = true
+                            }
+                        }
+                    )
+                }
+
                 listOf(
                     Triple("all", "الكل (${recordings.size})", null),
                     Triple("video", "فيديو ($totalVideos)", AppIcons.Video),
@@ -3840,10 +4178,11 @@ fun RecordingsPage(
                         onClick = { kindFilter = k },
                         shape = RoundedCornerShape(999.dp),
                         color = if (active) p.activePill else p.surface,
-                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border)
+                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                        modifier = Modifier.heightIn(min = 32.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -3859,188 +4198,34 @@ fun RecordingsPage(
                                 text = lbl,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (active) p.activePillText else p.textMuted
+                                color = if (active) p.activePillText else p.textMuted,
+                                maxLines = 1
                             )
                         }
                     }
                 }
             }
 
-            // 4) SIMPLIFIED SINGLE-ROW SORT + DATE + DAY/NIGHT + GROUPING BAR (matching EventsPage!)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Clean 1-tap Sort Dropdown Pill
-                Box {
-                    val sortActive = sortMode != RecordingsSort.NEWEST
-                    Surface(
-                        onClick = { showSortMenu = true },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (sortActive) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
-                        border = BorderStroke(1.dp, if (sortActive) p.accentEmerald.copy(alpha = 0.6f) else p.border)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(AppIcons.Sliders, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.5.dp))
-                            Text(
-                                text = sortMode.label,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (sortActive) p.accentEmerald else p.textMain
-                            )
-                            Icon(AppIcons.ChevronDown, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = showSortMenu,
-                        onDismissRequest = { showSortMenu = false },
-                        containerColor = p.surface
-                    ) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                            Column {
-                                RecordingsSort.entries.forEach { sm ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                sm.label,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = if (sortMode == sm) FontWeight.Bold else FontWeight.Medium,
-                                                color = if (sortMode == sm) p.accentEmerald else p.textMain
-                                            )
-                                        },
-                                        trailingIcon = if (sortMode == sm) {
-                                            { Icon(AppIcons.Check, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(15.dp)) }
-                                        } else null,
-                                        onClick = {
-                                            sortMode = sm
-                                            showSortMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+            // 3) EXPANDABLE CONCENTRIC FILTER & SORT TRAY (Collapsed by default -> matches EventsPage 1:1!)
+            LibraryAdvancedFilterTray(
+                expanded = filtersExpanded,
+                sortOptions = RECORDINGS_SORT_OPTIONS,
+                selectedSort = sortMode,
+                onSelectSort = { sortMode = it },
+                dateRange = dateRange,
+                onSelectDateRange = { range ->
+                    dateRange = range
+                    selectedDayKey = null
+                },
+                timeOfDay = timeOfDay,
+                onSelectTimeOfDay = { timeOfDay = it },
+                groupByDay = groupByDay,
+                onToggleGroupByDay = { groupByDay = it },
+                hasAnyActiveFilter = hasActiveFilters,
+                onResetAll = ::resetAllRecordingsFilters
+            )
 
-                // Quick date range chips (tap active to reset)
-                listOf(
-                    DateRangeFilter.TODAY,
-                    DateRangeFilter.YESTERDAY,
-                    DateRangeFilter.LAST_7_DAYS
-                ).forEach { range ->
-                    val active = dateRange == range
-                    Surface(
-                        onClick = {
-                            if (active) {
-                                dateRange = DateRangeFilter.ALL
-                                selectedDayKey = null
-                            } else {
-                                dateRange = range
-                                selectedDayKey = null
-                            }
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (active) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
-                        border = BorderStroke(1.dp, if (active) p.accentEmerald.copy(alpha = 0.6f) else p.border)
-                    ) {
-                        Text(
-                            text = range.label,
-                            fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) p.accentEmerald else p.textMuted,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                        )
-                    }
-                }
-
-                // Day/Night quick filter cycler
-                val todIcon = when (timeOfDay) {
-                    TimeOfDayFilter.DAY -> AppIcons.Sun
-                    TimeOfDayFilter.NIGHT -> AppIcons.Moon
-                    TimeOfDayFilter.ALL -> AppIcons.Clock
-                }
-                val todActive = timeOfDay != TimeOfDayFilter.ALL
-                Surface(
-                    onClick = {
-                        timeOfDay = when (timeOfDay) {
-                            TimeOfDayFilter.ALL -> TimeOfDayFilter.DAY
-                            TimeOfDayFilter.DAY -> TimeOfDayFilter.NIGHT
-                            TimeOfDayFilter.NIGHT -> TimeOfDayFilter.ALL
-                        }
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (todActive) p.accentBlue.copy(alpha = 0.14f) else p.surface,
-                    border = BorderStroke(1.dp, if (todActive) p.accentBlue.copy(alpha = 0.55f) else p.border)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = todIcon,
-                            contentDescription = null,
-                            tint = if (todActive) p.accentBlue else p.textMuted,
-                            modifier = Modifier.size(12.5.dp)
-                        )
-                        Text(
-                            text = if (todActive) timeOfDay.label else "الوقت",
-                            fontSize = 11.sp,
-                            fontWeight = if (todActive) FontWeight.Bold else FontWeight.Medium,
-                            color = if (todActive) p.accentBlue else p.textMuted
-                        )
-                    }
-                }
-
-                // Toggle grouping by Day sections
-                Surface(
-                    onClick = { groupByDay = !groupByDay },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (groupByDay) p.surface2 else Color.Transparent,
-                    border = BorderStroke(1.dp, if (groupByDay) p.borderStrong else p.border)
-                ) {
-                    Text(
-                        text = "بالأيام",
-                        fontSize = 11.sp,
-                        fontWeight = if (groupByDay) FontWeight.Bold else FontWeight.Medium,
-                        color = if (groupByDay) p.textMain else p.textMuted,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                    )
-                }
-
-                if (hasActiveFilters || sortMode != RecordingsSort.NEWEST) {
-                    Surface(
-                        onClick = {
-                            kindFilter = "all"
-                            dateRange = DateRangeFilter.ALL
-                            selectedDayKey = null
-                            timeOfDay = TimeOfDayFilter.ALL
-                            searchQuery = ""
-                            sortMode = RecordingsSort.NEWEST
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = p.dangerRed.copy(alpha = 0.10f),
-                        border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = "مسح",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = p.dangerRed,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
-                        )
-                    }
-                }
-            }
-
-            // 5) LAZY LOADING GRID (FRAME-0 RTL SHIMMER -> CROSSFADE -> 60/120FPS INFINITE SCROLL GRID)
+            // 4) LAZY LOADING GRID (FRAME-0 RTL SHIMMER -> CROSSFADE -> 60/120FPS INFINITE SCROLL GRID)
             SkeletonTransition(
                 isLoading = showRecSkeleton,
                 modifier = Modifier.weight(1f),
@@ -4070,13 +4255,7 @@ fun RecordingsPage(
                             )
                             if (hasActiveFilters) {
                                 OutlinedButton(
-                                    onClick = {
-                                        kindFilter = "all"
-                                        dateRange = DateRangeFilter.ALL
-                                        selectedDayKey = null
-                                        timeOfDay = TimeOfDayFilter.ALL
-                                        searchQuery = ""
-                                    },
+                                    onClick = ::resetAllRecordingsFilters,
                                     shape = RoundedCornerShape(999.dp)
                                 ) {
                                     Text("إعادة ضبط الفلاتر", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
@@ -5064,58 +5243,20 @@ internal fun SecurityHubPage(
     onRefresh: () -> Unit
 ) {
     val p = LocalAppPalette.current
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val syncStatus by FaceSyncManager.status.collectAsState()
-
-    val headerSubtitle = when (activeTab) {
-        SecurityHubTab.FACES -> "التعرف على أفراد العائلة والضيوف"
-        SecurityHubTab.SCHEDULES -> "تسجيل تلقائي حسب الأوقات والأيام"
-        SecurityHubTab.SUSPICIOUS -> "تنبيه وتسجيل تلقائي عند أي نشاط مريب"
-    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = topPad)
+            .padding(top = (topPad - 2.dp).coerceAtLeast(4.dp))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            PageHeader(
-                icon = AppIcons.ShieldCheck,
-                title = "مركز الأمان",
-                subtitle = headerSubtitle,
-                action = {
-                    if (activeTab == SecurityHubTab.FACES) {
-                        IconButton(
-                            onClick = {
-                                scope.launch {
-                                    val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
-                                    if (msg.isNotBlank()) onToast(msg)
-                                    onRefresh()
-                                }
-                            },
-                            enabled = !syncStatus.syncing,
-                            modifier = Modifier.rtlButtonShimmer(busy = syncStatus.syncing, shape = CircleShape)
-                        ) {
-                            Icon(AppIcons.Refresh, contentDescription = "مزامنة الوجوه", tint = p.textMain, modifier = Modifier.size(19.dp))
-                        }
-                    } else {
-                        IconButton(
-                            onClick = onRefresh,
-                            modifier = Modifier.rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
-                        ) {
-                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(19.dp))
-                        }
-                    }
-                }
-            )
-
             // Pinned 3-Tab Segmented Switcher: الوجوه | الجدولة | المشبوه (exact concentric 20/8/12)
+            // Duplicate PageHeader & Refresh button removed — handled by unified contextual TopAppHeaderCard!
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = p.surface,
@@ -5972,7 +6113,7 @@ fun FacesPage(
         val showFacesSkeleton = !facesListReady || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing || syncStatus.syncing) && faces.isEmpty())
         if (showFacesSkeleton) {
             item(key = "faces_skel_list", contentType = "faces_skel") {
-                FacesListSkeleton(rowCount = 4)
+                FacesListSkeleton(rowCount = 5)
             }
         } else {
             if (!cfg.onDeviceAiEnabled && DoorRepository.usesDirectCloud(cfg)) {
@@ -7668,15 +7809,9 @@ internal fun SettingsPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 14.dp, end = 14.dp, top = topPad)
+            .padding(start = 14.dp, end = 14.dp, top = (topPad - 2.dp).coerceAtLeast(4.dp))
     ) {
-        // Compact Header + Pinned 6-Tab Concentric Segmented Bar (20/8/12)
-        PageHeader(
-            icon = AppIcons.Settings,
-            title = "الإعدادات",
-            subtitle = "الاتصال، الربط، الباب، الطاقة، المظهر، والتحديثات"
-        )
-        Spacer(Modifier.height(10.dp))
+        // Pinned 6-Tab Concentric Segmented Bar (20/8/12) — duplicate PageHeader removed (handled by TopAppHeaderCard!)
 
         val showUpdatesDot by remember {
             AppUpdateDownloader.state.map { it.hasAvailableUpdate }.distinctUntilChanged()

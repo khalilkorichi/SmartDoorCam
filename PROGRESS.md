@@ -1143,3 +1143,38 @@
   - **Build & JVM Unit Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `90 / 90` JVM tests across 8 suites passing, `0` failures, `PROTO_LOCK_DIFF = 0`)**.
   - **Repository Hygiene Scan (`201` tracked files):** `BAD_TRACKED = 0`, `0` real secrets (`1` synthetic `SecurityHardeningTest.kt` `SDCF3:` redaction test string).
   - **Live Emulator Verification (`127.0.0.1:16416`, `x86_64`):** `INSTALL=Success`, `versionCode=43`, `versionName=3.32.1`, cold start `1425ms`, `SAFE_STANDBY_LAUNCH=True`, `WebViews: 0`, `UPDATES_TAB_V3321=True`, `BUILD43=True`, tapped Top Bar **"إنهاء الجلسة"** (`167,338`), `END_WV=0`, `FATAL_COUNT=0`, `APP_ERR_401=0`.
+
+## Unified Contextual Top Header & Compact Events/Recordings Filter Redesign (6 Cycles — `c501929..HEAD`)
+- **Status:** `DONE`
+- **Summary of Architectural Changes (Cycles 1–4):**
+  - **Cycle 1 (Baseline Audit on `1080×2400 @ 420dpi` Emulator):** Measured pinned chrome consuming `1317 px` (`502 dp`, 54.9% of screen) above first day header in `EventsPage`, `1112 px` (`424 dp`, 46.3%) in `RecordingsPage`, and `689 px` (`262 dp`) above segmented tabs in `SecurityHubPage` (`gfxinfo`: `Janky 7.63%`, `p50 7ms`, `p90 21ms`, `p95 44ms`, `p99 400ms`; `TOTAL PSS 240,938 KB`; `WebViews: 0`).
+  - **Cycle 2 (Contextual `TopAppHeaderCard` & Zero Duplicate Headers):**
+    - Created pure-Kotlin `HeaderAndFilterState.kt` (`HeaderContextPolicy` + `LibraryFilterPolicy` + `ActiveSecondaryFilterChip`).
+    - Upgraded `TopAppHeaderCard` (`MainActivity.kt`) with `@Immutable TopHeaderContext` synced to `pagerState.currentPage`: renders the full fixed **«كاميرا الباب الذكية»** camera/network/storage card strictly on `AppPage.LIVE`, and transitions via `AnimatedContent` (`AppMotion.fastSpatial` + `AppMotion.fastEffects`, automatic `InstantMotionScheme` compatibility) to each active tab's icon, title, and live Arabic stats (`الأحداث والتنبيهات`, `مكتبة التسجيلات`, `مركز الأمان`, `الإعدادات`), while keeping the Camera Safety Bar (`الكاميرا متوقفة بأمان` / `جلسة الكاميرا نشطة` + `إنهاء الجلسة`), Dark Mode toggle, and unified Refresh button (including LAN face sync on `SECURITY_HUB + FACES` with `.rtlButtonShimmer(busy)` + `headerRefreshRunning` concurrency guard) permanently accessible across all 5 tabs.
+    - Removed all 4 duplicate `PageHeader` blocks and duplicate per-page Refresh buttons from `EventsPage`, `RecordingsPage`, `SecurityHubPage`, and `SettingsPage`.
+  - **Cycle 3 & Cycle 4 (Unified Compact Toolbar, Single Quick Filter Row, Concentric `20/8/12` Expandable Tray & 1:1 Skeletons):**
+    - Built shared `LibraryCompactToolbar` (`48.dp` single row: full-surface `BasicTextField` with `decorationBox` & `ImeAction.Search`, `48×48` Advanced Filters & Sort button with active numeric badge, `48×48` compact Calendar button with active dot, and inline `تحديد`/`إنهاء` multi-select toggle).
+    - Replaced stacked 2nd filter rows with a single Primary Quick Filter Row surfacing 1-tap dismissible `LibraryActiveSecondaryChip` indicators first whenever any non-default sort/date/time/flat-list filter is active, backed by a collapsed-by-default concentric `20/8/12` `LibraryAdvancedFilterTray` (`AnimatedVisibility` with `defaultSpatial`/`fastSpatial` + `fastEffects`).
+    - Slimmed `EventsCompactTodaySummaryStrip` and moved it inside `EventsPage`'s `LazyColumn` (`item(key = "ev_today_summary", contentType = "ev_summary_strip")`) while keeping it mounted above the empty-filter state when a `0`-count Today metric is tapped.
+    - Updated `SkeletonSystem.kt` (`EventsListSkeleton`, `RecordingsGridSkeleton`, `FacesListSkeleton`, `SettingsFieldsSkeleton`) 1:1 for zero layout shift with RTL Shimmer, and added `HeaderAndFilterStateTest.kt`.
+- **Before vs. After Space & Profiler Comparison (Live Android 15 Emulator `127.0.0.1:16416`, `1080×2400 @ 420dpi`):**
+  - **`EventsPage` first day header (`اليوم •`):** `1317 px` (`502 dp`) → **`912 px` (`347 dp`)** (freed **`405 px` / `154 dp`**; 4 full event cards visible above the fold; compact summary strip scrolls away on scroll).
+  - **`RecordingsPage` first day header (`اليوم •`) & first card label:** `1112 px` (`424 dp`) → **`717 px` (`273 dp`)** (freed **`395 px` / `150 dp`**, 35.5% top-chrome reduction; 6 full thumbnail cards visible above the fold).
+  - **`SecurityHubPage` 3-tab switcher (`الوجوه`):** `689 px` → **`467 px`** (freed **`222 px` / `85 dp`**).
+  - **`gfxinfo` & `meminfo`:** Janky frames `7.63%` → **`6.18%`**, `p50 = 7ms`, `p99 = 400ms` → **`150ms`**, `TOTAL PSS = 240,938 KB` → **`143,513 KB`**, `WebViews: 0`, cold start `1463ms`.
+- **Cycle 5 & Cycle 6 Independent Code Review (`72813615`) & Final Verification:**
+  - Visually verified all 9 real PNG screenshots across Light (`WindowsLightPalette`) & Dark (`ObsidianDarkPalette`) modes + `InstantMotionScheme` toggle + active chip dismissal.
+  - Resolved **all 1 Critical** (`AnimatedContent` keyed strictly on `AppPage` with `EnumMap` snapshot cache eliminating same-page fade-from-blank flashes), **all 4 Important** (`BasicTextField` `decorationBox` + `ImeAction.Search` + TalkBack semantics, `TopHeaderContext.isLoading` RTL `SkeletonTextLine` replacing raw loading strings, persistent `EventsCompactTodaySummaryStrip` on 0-count Today filters, and `headerRefreshRunning` concurrency guard), and **all 7 Minor** findings (hoisted sort option constants, removed dead `RecordingsViewSnapshot` fields, `Int` primitives replacing `IntArray`, `TextOverflow.Ellipsis`, `Role.Button` semantics, `pagerState.currentPage` header sync, expanded unit test coverage).
+  - **Fresh Final Verification (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `93 / 93` JVM unit tests passing across 9 suites, `PROTO_LOCK_DIFF = 0`, `ADDED_RAW_ALERT = 0`, `ADDED_RAW_SPIN = 0`)**; post-review emulator smoke verified `C6_LIVE_SAFE=True`, `C6_ZERO_METRIC_STRIP_PERSISTS=True`, `C6_UNTOGGLED_RESTORED=True`, `C6_SEARCH_DECORATIONBOX_FOCUS=True`, tapped Top Bar **"إنهاء الجلسة"** (`164,310`), `WebViews: 0`, `0` app `logcat *:E` errors.
+
+## Release v3.33.0 (Build 44) — Unified Contextual Header & Compact Filter Redesign Release
+- **Status:** `DONE`
+- **Version & Build Artifacts:**
+  - `android-app/app/build.gradle.kts`: Bumped to **`versionCode = 44`**, **`versionName = "3.33.0"`**; generated `RELEASE_NOTES_v3.33.0.md` + `checksums.txt` in gitignored `android-app/app/build/outputs/apk/debug/`:
+    - `app-arm64-v8a-debug.apk` (`78.06 MB`, `81847231` bytes) — `0bf615f3c78943641fd838ef4fac92af614c403f177fae06d072ebd0793eb412`
+    - `app-armeabi-v7a-debug.apk` (`68.16 MB`, `71469487` bytes) — `0f365fa18551258bf97689ca83c82c89fd9e4180fe66959ade7a3d172e955160`
+    - `app-x86_64-debug.apk` (`81.85 MB`, `85822307` bytes) — `db496e469a15d98a2caa1695fe7741b29b0ca4fd48a58de9d9b165128f0c178f`
+- **Verification Evidence:**
+  - **Build & JVM Unit Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `93 / 93` JVM tests across 9 suites passing, `0` failures, `PROTO_LOCK_DIFF = 0`)**.
+  - **Repository Hygiene Scan (`203` tracked files):** `BAD_TRACKED = 0`, `REAL_SECRET_HITS = 0`.
+  - **Live Emulator Verification (`127.0.0.1:16416`, `x86_64`):** `INSTALL=Success`, `versionCode=44`, `versionName=3.33.0`, cold start `1358ms`, `SAFE_STANDBY=True`, `HEADER_SHOWS_V333=True`, `UPDATES_TAB_V333=True`, `BUILD44=True`, tapped Top Bar **"إنهاء الجلسة"** (`164,310`), `WebViews: 0`, `FATALS = 0`.

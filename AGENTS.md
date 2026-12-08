@@ -40,6 +40,15 @@ These rules apply permanently across the entire repository (`android-app/` and `
 - **Strictly Forbidden Patterns:** NEVER depend on, bridge, scrape, or intercept notifications or intents from `com.tuya.smart`, `com.tuya.smartlife`, or any third-party companion app (never add `NotificationListenerService` bridges tied to Tuya app notifications).
 - **Required Standalone Architecture:** All live streaming, motion/doorbell background triggers, screen-off wakeups, face recognition, recording, and door control MUST operate 100% independently using only direct Tuya Cloud OpenAPI credentials, native WebRTC/MQTT signaling, and native Android OS primitives (`AlertMonitorService`, `AlarmManager` with `SCHEDULE_EXACT_ALARM`, `WorkManager`, and on-device ONNX AI).
 
+## 6. Autonomous Zero-Manual-Step GitHub Push & Release Publishing Standard
+- **Git Push (`http.sslBackend = openssl`):** This repo's `.git/config` uses `http.sslBackend = openssl` (full TLS verification honoring `GIT_SSL_CAINFO`). Always push the clean audited public `main` branch (advanced cleanly via `git commit-tree` from `master^{tree}` with `-p main` so pre-Track-3 local `master` commits are never exposed publicly) and annotated tag `vX.Y.Z` directly via `git push origin main vX.Y.Z`.
+- **Direct APK Release Upload (`scripts/publish_github_release.py`):** NEVER ask the user to manually run `gh release create` or manually upload APKs! On Windows under HTTPS proxies, Go's `gh.exe` and Schannel `curl.exe` ignore `SSL_CERT_FILE`, whereas `python scripts/publish_github_release.py` uses Python's OpenSSL `ssl.create_default_context()` (100% strict TLS verification + native `HTTPS_PROXY` + `SSL_CERT_FILE` + native UTF-8 Arabic path handling + 256 KiB streaming uploads to `uploads.github.com` using the user's `gh auth token` strictly in-memory).
+- **Mandatory End-to-End Release Command:** After building fresh per-ABI APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`), generating `checksums.txt` + `RELEASE_NOTES_vX.Y.Z.md`, pushing `main` + `vX.Y.Z`, run directly:
+  ```powershell
+  python scripts/publish_github_release.py --tag vX.Y.Z --title "SmartDoorCam Android vX.Y.Z (Build N)" --notes-file "android-app/app/build/outputs/apk/debug/RELEASE_NOTES_vX.Y.Z.md" --assets-dir "android-app/app/build/outputs/apk/debug" --latest
+  ```
+  It creates/updates the GitHub Release, streams all 3 APKs + `checksums.txt`, and verifies `/releases/latest` + exact SHA-256 digests before returning `exit 0`. Never commit `.apk` binaries into Git history.
+
 ---
 
 ## Curated Agent Skills Directory & Usage Guide (from skills.sh)

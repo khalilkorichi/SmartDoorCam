@@ -1,0 +1,165 @@
+{
+  "skills": {
+    "android-clean-architecture": {
+      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "computedHash": "b5513d6cf5102d341e1aa93337752a4bcf4862d67cf4570dc1ae746df366c6ba",
+      "installMode": "copy",
+      "skillPath": "skills/android-clean-architecture/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "android-intent-security": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "738b7a14d74465136295428dd39ab72e52558d14448aa696d3ba7f623ffa3e9d",
+      "installMode": "copy",
+      "skillPath": "security/android-intent-security/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "android-permissions-security": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "cf74b104efa084995d28497d663407757126a00ef66c7179e12e958568efb6d0",
+      "installMode": "copy",
+      "skillPath": "security/android-permissions-security/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "android-profiler": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "7b7ea39bbf38bd4c99ffeaa0aa03b45e73fb93c679782f41862d1774fd0006b2",
+      "installMode": "copy",
+      "skillPath": "profilers/android-profiler/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "anr-audit-and-fix": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "ab13efcb3b7816b3a0bcbe54245383c85973c87173cb60f3087ee31f2619a54e",
+      "installMode": "copy",
+      "skillPath": "performance/anr-audit-and-fix/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "auditing-mobile-webview-bridge-exposure": {
+      "commit": "31e9b0cb667097de0845293c5104c5a21a60d0ae",
+      "computedHash": "737e4555ddc7c279a0b7ed32a11c75ce57eaef87ce50aa2735623314bbfda02d",
+      "installMode": "copy",
+      "skillPath": "skills/auditing-mobile-webview-bridge-exposure/SKILL.md",
+      "source": "UnboundCompute/security-agent-skills",
+      "sourceType": "github"
+    },
+    "compose-ui-testing-patterns": {
+      "commit": "6ad5df4e34f5db8ee9602693d2617dfa628103ba",
+      "computedHash": "d911498e40a69ad9eed2d16d53efba5ae6ccc73b972de6dc2bd181403cd1f998",
+      "installMode": "copy",
+      "skillPath": "skills/compose-ui-testing-patterns/SKILL.md",
+      "source": "chrisbanes/skills",
+      "sourceType": "github"
+    },
+    "edge-to-edge": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "954c391ab845f97ce160c04c3944d6c6da3c7ad0385970353b314ee2a3aabea2",
+      "installMode": "copy",
+      "skillPath": "system/edge-to-edge/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "git-workflow-and-versioning": {
+      "commit": "57d90c8b288b6d87787e6451f24af6e095ef4488",
+      "computedHash": "a00e8bdb4e12994975be3b36574a079d9ed5dafba96131cc9100526b79b874a5",
+      "installMode": "copy",
+      "skillPath": "skills/git-workflow-and-versioning/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "jetpack-compose-performance": {
+      "commit": "34c494c3338b336e14c8b7af7f64da7c119a7884",
+      "computedHash": "22e1854b3bd77e3619c1ccc72137bc13b338b474839e8e81409707933411b61a",
+      "installMode": "copy",
+      "skillPath": "jetpack-compose/jetpack-compose-performance/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "kotlin-coroutines-flows": {
+      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "computedHash": "d4a613f11c658c9505add74de43d1c720fa15742dfa81df8a54e12f9bed3f9fd",
+      "installMode": "copy",
+      "skillPath": "skills/kotlin-coroutines-flows/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "kotlin-testing": {
+      "commit": "4adeee6732a12d1540f49a4d50a38ce8c97f9a53",
+      "computedHash": "c894346ba381187c2ad004ff0acd621c19f58bfb4afbddd299f674a601f29b02",
+      "installMode": "copy",
+      "skillPath": "skills/kotlin-testing/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "mobile-android-design": {
+      "commit": "e66c24f24d475dff3d34cc3042038b4003ced44e",
+      "computedHash": "55efd53301a7dedb208b426587aa66672e3450449c59f4729340f5fa1b96f7ff",
+      "installMode": "copy",
+      "skillPath": "plugins/ui-design/skills/mobile-android-design/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "mobile-security-coder": {
+      "commit": "286110ba21ec88c52ba7f59a69d5bbe4c0d18cc5",
+      "computedHash": "2f34a5446fd2160ecd8e086efe0f373cfe740e58e3c4c84b5714b584705c777b",
+      "installMode": "copy",
+      "skillPath": "skills/mobile-security-coder/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "onnx-vision-deploy": {
+      "commit": "923a7501b91ac663c42d9c40d1f013314a25e3a2",
+      "computedHash": "bbbc2e69b2a9da4a462dc9d11a19e620e8552cee920401954f02b83360a2dd45",
+      "installMode": "copy",
+      "skillPath": "skills/onnx-vision-deploy/SKILL.md",
+      "source": "obendidi/trackflow",
+      "sourceType": "github"
+    },
+    "requesting-code-review": {
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "computedHash": "32bcc25e8c3315d0150f646ee0067c9d4bfbc7719c34012db9c202e17cce8a14",
+      "installMode": "copy",
+      "skillPath": "skills/requesting-code-review/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "systematic-debugging": {
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "computedHash": "79ff0583175346e39431b0dc713b223edd1bd7a7ea2b6c8b78b2fb9a3fed6782",
+      "installMode": "copy",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "verification-before-completion": {
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "computedHash": "09b0e3a4689c1c38a3b8fc6ef57a1d4165aa33c0013d546dbde9dd348941a319",
+      "installMode": "copy",
+      "skillPath": "skills/verification-before-completion/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "webrtc": {
+      "commit": "299af86d41e5ef9f2dccd1da9da314631c773657",
+      "computedHash": "00008f409d7b953862eb3f9753b05c670f9d4298744ab72d4b15620b8ce4af6a",
+      "installMode": "copy",
+      "skillPath": "skills/real-time/webrtc/SKILL.md",
+      "source": "claude-dev-suite/claude-dev-suite",
+      "sourceType": "github"
+    },
+    "webview-footguns": {
+      "commit": "2c391bc9c9f873580aa855d7a7b1c3a2ed9e68ae",
+      "computedHash": "8a2f3d8c6ce48826260aac0abf66ea27fac9f013f56996378111c9f26c29bb1c",
+      "installMode": "copy",
+      "skillPath": "skills/webview-footguns/SKILL.md",
+      "source": "maxrave-dev/kotlin-footguns",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

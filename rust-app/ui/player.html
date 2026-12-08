@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<!--SDC_BOOT-->
+<title>SmartDoorCam Live Player</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, sans-serif; }
+  html, body { width: 100%; height: 100%; background: #000; overflow: hidden; color: #fff; }
+  #stage { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: #000; }
+  video, #mjpegImg { width: 100%; height: 100%; object-fit: cover; background: #000; display: block; }
+  #mjpegImg { display: none; }
+  #status {
+    position: absolute; top: 8px; right: 8px;
+    background: rgba(0,0,0,.76); backdrop-filter: blur(4px);
+    padding: 4px 10px; border-radius: 8px;
+    font-size: 11px; font-weight: 600; color: #e2e8f0;
+    border: 1px solid rgba(255,255,255,.15);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; display: inline-block; }
+  .dot.warn { background: #f59e0b; }
+  .dot.err { background: #ef4444; }
+  #msgBox {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; padding: 16px;
+    background: rgba(5,10,20,.82); text-align: center; font-size: 13px; color: #cbd5e1;
+  }
+  #msgSub { font-size: 11px; color: #94a3b8; max-width: 90%; line-height: 1.5; }
+  #controls {
+    position: absolute; bottom: 8px; left: 8px; right: 8px;
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  button {
+    border: none; border-radius: 10px; padding: 6px 10px; font-size: 11.5px; font-weight: 700;
+    background: rgba(15,23,42,.84); color: #fff; border: 1px solid rgba(255,255,255,.18);
+    -webkit-tap-highlight-color: transparent;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  svg.ic { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  button.active { background: #ef4444; border-color: #fca5a5; }
+  button.primary { background: #3b82f6; border-color: #93c5fd; padding: 8px 16px; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" autoplay playsinline muted></video>
+  <img id="mjpegImg" alt="Shared PC AI Stream" />
+  <div id="status"><span id="sDot" class="dot warn"></span><span id="sTxt">جاري التحضير...</span></div>
+  <div id="msgBox">
+    <div id="msg">جاري الاتصال بالكاميرا...</div>
+    <div id="msgSub"></div>
+    <button class="primary" id="btnRetryOverlay">↻ إعادة الاتصال بالكاميرا</button>
+  </div>
+  <div id="controls">
+    <div style="display:flex; gap:5px;">
+      <button id="btnAudio"><svg class="ic" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg><span>صوت</span></button>
+      <button id="btnTalk"><svg class="ic" viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg><span>تحدث</span></button>
+      <button id="btnQual">HD</button>
+      <button id="btnRoute">تلقائي</button>
+    </div>
+    <button id="btnRefresh">تحديث</button>
+  </div>
+</div>
+
+<script nonce="{{CSP_NONCE}}">
+const params = new URLSearchParams(location.search);
+const TOKEN = (typeof window.__SDC_BOOT_TOKEN__ === 'string' && window.__SDC_BOOT_TOKEN__) || '';
+const MODE = params.get('mode') || 'webrtc'; // 'webrtc' (Primary Direct) or 'mjpeg' (Secondary Shared PC)
+
+const MAX_AUTO_RETRIES = 0; // Zero silent auto-retries to protect camera P2P slots
+
+let pc = null;
+let sessionId = null;
+let attemptSeq = 0;
+let candTimer = null;
+let statsTimer = null;
+let reconnectTimer = null;
+let connectTimeoutTimer = null;
+let disconnectedGraceTimer = null;
+let mjpegPollTimer = null;
+let talkTrack = null;
+let talking = false;
+let isHd = (params.get('res') || 'hd') !== 'sd';
+let transportPolicy = 'all'; // Always default to standard 'all' (direct + TURN); user can toggle manually
+let connecting = false;
+let stoppedByUser = false;
+let hasRenderedVideo = false;
+let autoRetryCount = 0;
+let resolutionSent = false;
+
+// RTP Watchdog state
+let lastBytes = 0;
+let stallSeconds = 0;
+let lastStatsTs = 0;
+
+function setStatus(txt, level = 'ok') {
+  document.getElementById('sTxt').textContent = txt;
+  const d = document.getElementById('sDot');
+  d.className = 'dot' + (level === 'warn' ? ' warn' : level === 'err' ? ' err' : '');
+}
+function updateRouteBtn() {
+  document.getElementById('btnRoute').textContent = transportPolicy === 'relay' ? 'TURN فقط' : 'تلقائي';
+}
+function showMsg(txt, sub = '', forceOverlay = false) {
+  if (hasRenderedVideo && !forceOverlay) {
+    setStatus(txt, 'warn');
+    return;
+  }
+  document.getElementById('msg').textContent = txt;
+  document.getElementById('msgSub').textContent = sub;
+  document.getElementById('msgBox').style.display = 'flex';
+}
+function hideMsg() {
+  document.getElementById('msgBox').style.display = 'none';
+}
+
+function isBadLocalCandidate(candLine) {
+  const parts = candLine.split(' ');
+  const ip = parts[4] || '';
+  if (ip.includes(':')) return true; // Skip IPv6
+  if (ip.startsWith('10.0.2.') && candLine.includes(' typ host')) return true; // Emulator virtual NAT IP
+  return false;
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 14000);
+  try {
+    const res = await fetch(path, Object.assign({}, opts, { headers, signal: ctrl.signal }));
+    return await res.json();
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+function clearTimers() {
+  clearInterval(candTimer); candTimer = null;
+  clearInterval(statsTimer); statsTimer = null;
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+  clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+  clearTimeout(mjpegPollTimer); mjpegPollTimer = null;
+}
+
+async function teardownPeer(sendStop = true) {
+  attemptSeq++;
+  clearTimers();
+  resolutionSent = false;
+  if (talkTrack) { try { talkTrack.stop(); } catch (_) {} talkTrack = null; talking = false; }
+  document.getElementById('btnTalk').classList.remove('active');
+  if (sessionId) {
+    const sid = sessionId;
+    sessionId = null;
+    if (sendStop) {
+      api('/api/webrtc/stop', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid })
+      }).catch(() => {});
+    }
+  }
+  if (pc) {
+    const oldPc = pc;
+    pc = null;
+    try {
+      oldPc.onicecandidate = null;
+      oldPc.onconnectionstatechange = null;
+      oldPc.oniceconnectionstatechange = null;
+      oldPc.ontrack = null;
+      oldPc.close();
+    } catch (_) {}
+  }
+}
+
+function scheduleReconnect(reason, allowAuto = true) {
+  if (stoppedByUser || reconnectTimer || connecting) return;
+
+  // Strict protection: stop auto-retrying after MAX_AUTO_RETRIES so camera P2P slots are NEVER jammed
+  if (!allowAuto || autoRetryCount >= MAX_AUTO_RETRIES) {
+    setStatus('متوقف لحماية الكاميرا', 'err');
+    showMsg(
+      reason || 'انقطع البث المباشر',
+      'تم إيقاف إعادة المحاولة التلقائية لحماية جلسات الكاميرا. اضغط «إعادة الاتصال» أو حوّل للخيار الثانوي (المشترك عبر الكمبيوتر).',
+      true
+    );
+    console.log('[player] Auto-reconnect paused after', autoRetryCount, 'retries:', reason);
+    return;
+  }
+
+  autoRetryCount++;
+  const delayMs = autoRetryCount === 1 ? 6000 : 14000;
+  setStatus(`↻ ${reason} (${Math.round(delayMs / 1000)}ث)`, 'warn');
+  console.log('[player] gentle reconnect #' + autoRetryCount + ' in', delayMs, 'ms:', reason);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWebRTC(false);
+  }, delayMs);
+}
+
+function startStatsWatchdog(localPc, myAttempt) {
+  clearInterval(statsTimer);
+  lastBytes = 0;
+  stallSeconds = 0;
+  lastStatsTs = Date.now();
+  let loggedPair = false;
+
+  statsTimer = setInterval(async () => {
+    if (myAttempt !== attemptSeq || pc !== localPc || stoppedByUser) {
+      clearInterval(statsTimer);
+      return;
+    }
+    try {
+      const stats = await localPc.getStats();
+      let videoBytes = 0, width = 0, height = 0, framesDecoded = 0;
+      let pairInfo = '';
+      stats.forEach((rep) => {
+        if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
+          videoBytes = rep.bytesReceived || 0;
+          width = rep.frameWidth || width;
+          height = rep.frameHeight || height;
+          framesDecoded = rep.framesDecoded || framesDecoded;
+        }
+        if (rep.type === 'candidate-pair' && rep.state === 'succeeded' && (rep.nominated || rep.selected)) {
+          pairInfo = `${rep.localCandidateId}->${rep.remoteCandidateId} rtt=${Math.round((rep.currentRoundTripTime || 0)*1000)}ms`;
+        }
+      });
+      if (!loggedPair && pairInfo) {
+        loggedPair = true;
+        console.log('[player] active ICE pair:', pairInfo);
+      }
+
+      const now = Date.now();
+      const dt = Math.max(0.5, (now - lastStatsTs) / 1000);
+      lastStatsTs = now;
+
+      if (videoBytes > lastBytes) {
+        const kbps = Math.round(((videoBytes - lastBytes) / 1024) / dt);
+        lastBytes = videoBytes;
+        if (framesDecoded > 0 && kbps > 0) {
+          stallSeconds = 0;
+          if (framesDecoded >= 10) autoRetryCount = 0; // Reset retry budget ONLY on real sustained decoded video!
+          hasRenderedVideo = true;
+          hideMsg();
+          const v = document.getElementById('v');
+          const rw = width || v.videoWidth || (isHd ? 1280 : 640);
+          const rh = height || v.videoHeight || (isHd ? 720 : 360);
+          setStatus(`مباشر ${rw}×${rh} • ${kbps} KB/s`, 'ok');
+        } else {
+          stallSeconds += 2;
+        }
+      } else if (localPc.connectionState === 'connected' || localPc.iceConnectionState === 'connected' || localPc.iceConnectionState === 'completed') {
+        stallSeconds += 2;
+      }
+      if (stallSeconds >= 14) {
+        console.log('[player] RTP stalled 14s (framesDecoded=' + framesDecoded + ')');
+        await teardownPeer(true);
+        scheduleReconnect('توقف تدفق الصورة');
+      }
+    } catch (_) {}
+  }, 2000);
+}
+
+async function startWebRTC(withMic = false) {
+  if (connecting || stoppedByUser) return;
+  connecting = true;
+  await teardownPeer(true);
+  const myAttempt = ++attemptSeq;
+  hasRenderedVideo = false;
+  showMsg('جاري الاتصال المباشر بالكاميرا...', 'وضع WebRTC الأساسي');
+  setStatus(transportPolicy === 'relay' ? 'اتصال TURN...' : 'جاري الاتصال...', 'warn');
+
+  try {
+    const cfg = await api('/api/webrtc/config');
+    if (myAttempt !== attemptSeq || stoppedByUser) return;
+    if (!cfg.ok) throw new Error(cfg.error || 'تعذر جلب إعدادات WebRTC');
+
+    // Filter out IPv6 STUN servers to prevent Chromium "STUN server address is incompatible"
+    const iceServers = (cfg.config.ices || [])
+      .filter(i => i.urls && !i.urls.includes('['))
+      .map(i => {
+        const o = { urls: i.urls };
+        if (i.username) o.username = i.username;
+        if (i.credential) o.credential = i.credential;
+        return o;
+      });
+
+    const localPc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: transportPolicy,
+      bundlePolicy: 'max-bundle'
+    });
+    pc = localPc;
+
+    // CRITICAL FOR TUYA + MODERN CHROMIUM/WEBVIEW:
+    // Audio FIRST with direction 'sendrecv' (camera ALWAYS answers m=audio with a=sendrecv!).
+    // Video SECOND 'recvonly'. Also enables instant 2-way talk via replaceTrack without reconnecting.
+    localPc.addTransceiver('audio', { direction: 'sendrecv' });
+    localPc.addTransceiver('video', { direction: 'recvonly' });
+
+    const videoEl = document.getElementById('v');
+    const remote = new MediaStream();
+    const pendingLocalCands = [];
+    let candSendChain = Promise.resolve();
+    let offerSentAndReady = false;
+    let endOfCandsQueued = false;
+
+    const enqueueLocalCand = (candStr) => {
+      if (!offerSentAndReady || !sessionId) {
+        pendingLocalCands.push(candStr);
+        return;
+      }
+      const sid = sessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== attemptSeq || !sessionId || sessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidate: candStr })
+        }).catch(() => {});
+      });
+    };
+
+    localPc.ontrack = (ev) => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      console.log('[player] ontrack:', ev.track.kind);
+      if (ev.streams && ev.streams[0]) videoEl.srcObject = ev.streams[0];
+      else { remote.addTrack(ev.track); videoEl.srcObject = remote; }
+      videoEl.play().catch(() => {});
+    };
+
+    videoEl.onplaying = () => {
+      if (myAttempt !== attemptSeq) return;
+      hasRenderedVideo = true;
+      autoRetryCount = 0;
+      hideMsg();
+      setStatus(`مباشر ${videoEl.videoWidth}×${videoEl.videoHeight}`, 'ok');
+    };
+    videoEl.onloadedmetadata = () => videoEl.play().catch(() => {});
+
+    // Exact tuya/webrtc-demo-go trickle candidate format:
+    // - "a=" + candidate (NO trailing \r\n!)
+    // - "" (empty string) on end-of-candidates (ev.candidate === null)
+    localPc.onicecandidate = (ev) => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      if (ev.candidate && ev.candidate.candidate) {
+        if (isBadLocalCandidate(ev.candidate.candidate)) return;
+        enqueueLocalCand('a=' + ev.candidate.candidate);
+      } else if (!ev.candidate && !endOfCandsQueued) {
+        endOfCandsQueued = true;
+        enqueueLocalCand('');
+      }
+    };
+
+    localPc.onconnectionstatechange = () => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      const cs = localPc.connectionState;
+      console.log('[player] connState:', cs, 'iceState:', localPc.iceConnectionState);
+      if (cs === 'connected') {
+        clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+        clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+        videoEl.play().catch(() => {});
+        startStatsWatchdog(localPc, myAttempt);
+        // Hardware-verified Tuya protocol: offer uses stream_type=1; wake HD encoder via cmdValue=0 after DTLS settles (~600ms)
+        if (!resolutionSent && sessionId) {
+          resolutionSent = true;
+          const sidForRes = sessionId;
+          setTimeout(() => {
+            if (myAttempt !== attemptSeq || sessionId !== sidForRes) return;
+            api('/api/webrtc/resolution', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sidForRes, hd: true })
+            }).catch(() => {});
+          }, 600);
+          if (talking) {
+            api('/api/webrtc/speaker', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sessionId, on: true })
+            }).catch(() => {});
+          }
+        }
+      } else if (cs === 'failed') {
+        clearTimeout(disconnectedGraceTimer);
+        teardownPeer(true).then(() => scheduleReconnect('تعذر إكمال القناة المشفرة'));
+      }
+    };
+
+    localPc.oniceconnectionstatechange = () => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      const st = localPc.iceConnectionState;
+      console.log('[player] iceState:', st, 'policy:', transportPolicy);
+      if (st === 'connected' || st === 'completed') {
+        clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+        clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+        videoEl.play().catch(() => {});
+        startStatsWatchdog(localPc, myAttempt);
+      } else if (st === 'disconnected') {
+        setStatus('تذبذب لحظي...', 'warn');
+        clearTimeout(disconnectedGraceTimer);
+        disconnectedGraceTimer = setTimeout(async () => {
+          if (myAttempt === attemptSeq && pc === localPc &&
+              (localPc.iceConnectionState === 'disconnected' || localPc.iceConnectionState === 'failed')) {
+            await teardownPeer(true);
+            scheduleReconnect('انقطع اتصال الشبكة');
+          }
+        }, 6000);
+      } else if (st === 'failed') {
+        clearTimeout(disconnectedGraceTimer);
+        teardownPeer(true).then(() => scheduleReconnect('فشل مسار الشبكة'));
+      }
+    };
+
+    // Exact tuya/webrtc-demo-go & go2rtc flow:
+    // Create Offer -> Set Local Description -> IMMEDIATELY send clean Offer SDP (NO embedded a=candidate, NO a=extmap)!
+    const offer = await localPc.createOffer();
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+    await localPc.setLocalDescription(offer);
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+
+    const cleanOfferSdp = offer.sdp
+      .replace(/\r\na=extmap[^\r\n]*/g, '')
+      .replace(/\r\na=candidate:[^\r\n]*/g, '');
+
+    const ans = await api('/api/webrtc/offer', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: cleanOfferSdp, resolution: isHd ? 'hd' : 'sd', client_id: 'android' })
+    });
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+    if (!ans.ok) {
+      const msg = ans.error || 'فشل التفاوض مع الكاميرا';
+      const isGuard = msg.includes('حماية') || msg.includes('انتظر');
+      throw Object.assign(new Error(msg), { isGuard });
+    }
+
+    sessionId = ans.session.session_id;
+    const answerSdp = ans.session.answer_sdp;
+    const midMatch = answerSdp.match(/a=mid:(\S+)/);
+    const sdpMid = midMatch ? midMatch[1] : '0';
+
+    await localPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+
+    // Flush queued local candidates in strict FIFO order (with end-of-candidates "" guaranteed last)
+    offerSentAndReady = true;
+    if (pendingLocalCands.length > 0) {
+      const batch = pendingLocalCands.splice(0, pendingLocalCands.length);
+      const sid = sessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== attemptSeq || sessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidates: batch })
+        }).catch(() => {});
+      });
+    }
+
+    const addedRemoteCands = new Set();
+    const addRemoteCand = async (c) => {
+      if (!c || addedRemoteCands.has(c) || myAttempt !== attemptSeq || pc !== localPc) return;
+      addedRemoteCands.add(c);
+      try {
+        await localPc.addIceCandidate({ candidate: c, sdpMid, sdpMLineIndex: 0 });
+      } catch (err) {
+        console.log('[player] addIceCandidate warn:', err.message);
+      }
+    };
+
+    for (const c of (ans.session.candidates || [])) {
+      await addRemoteCand(c);
+    }
+
+    let pollTicks = 0;
+    candTimer = setInterval(async () => {
+      pollTicks++;
+      if (myAttempt !== attemptSeq || !sessionId || pc !== localPc || pollTicks > 25) {
+        clearInterval(candTimer); candTimer = null;
+        return;
+      }
+      try {
+        const p = await api('/api/webrtc/candidates?session_id=' + encodeURIComponent(sessionId));
+        if (myAttempt !== attemptSeq || pc !== localPc) return;
+        if (p.ok) {
+          for (const c of (p.candidates || [])) {
+            await addRemoteCand(c);
+          }
+          if (p.disconnected) {
+            console.log('[player] camera MQTT disconnect close_reason=', p.close_reason);
+            clearInterval(candTimer); candTimer = null;
+            if (localPc.connectionState !== 'connected') {
+              await teardownPeer(false);
+              scheduleReconnect(`أغلقت الكاميرا الجلسة (${p.close_reason ?? '-'})`);
+            }
+          }
+        }
+      } catch (_) {}
+    }, 500);
+
+    connectTimeoutTimer = setTimeout(() => {
+      connectTimeoutTimer = null;
+      if (myAttempt === attemptSeq && pc === localPc &&
+          localPc.connectionState !== 'connected' &&
+          localPc.iceConnectionState !== 'connected' &&
+          localPc.iceConnectionState !== 'completed' && !stoppedByUser) {
+        teardownPeer(true).then(() => scheduleReconnect('تأخر استجابة الكاميرا'));
+      }
+    }, 15000);
+
+  } catch (e) {
+    console.log('[player] start error:', e.message);
+    connecting = false;
+    if (e.isGuard) {
+      showMsg(e.message, 'انتظر انتهاء المهلة ثم اضغط «إعادة الاتصال».', true);
+      setStatus('حماية الكاميرا مفعّلة', 'warn');
+    } else {
+      showMsg('تعذر الاتصال: ' + e.message, '', true);
+      scheduleReconnect('فشل الاتصال');
+    }
+    return;
+  } finally {
+    connecting = false;
+  }
+}
+
+// --- SECONDARY MODE: COMPLETELY SEPARATE SHARED PC AI STREAM (NEVER OPENS CAMERA P2P!) ---
+function startMjpegMode() {
+  teardownPeer(true);
+  document.getElementById('v').style.display = 'none';
+  document.getElementById('btnAudio').style.display = 'none';
+  document.getElementById('btnTalk').style.display = 'none';
+  document.getElementById('btnQual').style.display = 'none';
+  document.getElementById('btnRoute').style.display = 'none';
+  document.getElementById('btnRetryOverlay').textContent = '↻ تحديث البث المشترك';
+
+  const img = document.getElementById('mjpegImg');
+  img.style.display = 'none';
+
+  const checkAndAttach = async () => {
+    if (stoppedByUser) return;
+    try {
+      const h = await api('/api/health');
+      if (h.ok && h.live_frames_fresh) {
+        if (TOKEN) {
+          await fetch('/api/session', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN },
+            credentials: 'same-origin'
+          }).catch(() => {});
+        }
+        img.src = '/api/live.mjpeg?t=' + Date.now();
+        img.style.display = 'block';
+        setStatus('مشترك عبر الكمبيوتر • AI نشط', 'ok');
+        hideMsg();
+        return;
+      }
+    } catch (_) {}
+    img.style.display = 'none';
+    setStatus('بانتظار بث الكمبيوتر...', 'warn');
+    showMsg(
+      'خيار الاتصال الثانوي (مشترك عبر الكمبيوتر)',
+      'شغّل البث المباشر في برنامج الويندوز لمشاهدة الصورة والذكاء الاصطناعي هنا دون فتح جلسة P2P إضافية على الكاميرا.',
+      true
+    );
+    clearTimeout(mjpegPollTimer);
+    mjpegPollTimer = setTimeout(checkAndAttach, 3500);
+  };
+
+  img.onload = () => {
+    img.style.display = 'block';
+    setStatus('مشترك عبر الكمبيوتر • مباشر', 'ok');
+    hideMsg();
+  };
+  img.onerror = () => {
+    if (stoppedByUser) return;
+    img.style.display = 'none';
+    setStatus('بانتظار بث الكمبيوتر...', 'warn');
+    clearTimeout(mjpegPollTimer);
+    mjpegPollTimer = setTimeout(checkAndAttach, 3500);
+  };
+
+  checkAndAttach();
+}
+
+function manualRestart() {
+  autoRetryCount = 0;
+  stoppedByUser = false;
+  if (MODE === 'mjpeg') startMjpegMode();
+  else startWebRTC(talking);
+}
+
+const SVG_VOL_ON = '<svg class="ic" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg><span>صوت</span>';
+const SVG_VOL_OFF = '<svg class="ic" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg><span>صوت</span>';
+
+function toggleAudio() {
+  const v = document.getElementById('v');
+  v.muted = !v.muted;
+  document.getElementById('btnAudio').innerHTML = v.muted ? SVG_VOL_OFF : SVG_VOL_ON;
+}
+
+function toggleQuality() {
+  isHd = true;
+  document.getElementById('btnQual').textContent = 'HD';
+  if (MODE === 'webrtc' && sessionId && pc && pc.connectionState === 'connected') {
+    api('/api/webrtc/resolution', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, hd: true })
+    }).catch(() => {});
+  }
+}
+
+function toggleTransport() {
+  transportPolicy = transportPolicy === 'relay' ? 'all' : 'relay';
+  updateRouteBtn();
+  autoRetryCount = 0;
+  startWebRTC(talking);
+}
+
+async function toggleTalk() {
+  if (MODE !== 'webrtc' || !pc || !sessionId) return;
+  try {
+    if (!talking) {
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      talkTrack = mic.getAudioTracks()[0];
+      const sender = pc.getSenders().find(s => s.track === null || s.track?.kind === 'audio');
+      if (sender) await sender.replaceTrack(talkTrack);
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, on: true })
+      });
+      talking = true;
+      document.getElementById('btnTalk').classList.add('active');
+    } else {
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, on: false })
+      }).catch(() => {});
+      const sender = pc.getSenders().find(s => s.track?.kind === 'audio');
+      if (sender) await sender.replaceTrack(null).catch(() => {});
+      if (talkTrack) { talkTrack.stop(); talkTrack = null; }
+      talking = false;
+      document.getElementById('btnTalk').classList.remove('active');
+    }
+  } catch (e) {
+    console.log('[player] talk error:', e.message);
+  }
+}
+
+window.__pauseStream = () => {
+  stoppedByUser = true;
+  if (MODE === 'mjpeg') {
+    clearTimers();
+    const img = document.getElementById('mjpegImg');
+    if (img) img.src = '';
+  } else {
+    teardownPeer(true);
+  }
+};
+window.__resumeStream = () => {
+  stoppedByUser = false;
+  autoRetryCount = 0;
+  if (MODE === 'mjpeg') startMjpegMode();
+  else if (!pc && !connecting) startWebRTC(false);
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) window.__pauseStream();
+  else window.__resumeStream();
+});
+window.addEventListener('beforeunload', () => {
+  if (sessionId) {
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+      fetch('/api/webrtc/stop', {
+        method: 'POST',
+        keepalive: true,
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ session_id: sessionId, client_id: 'android' })
+      }).catch(() => {});
+      sessionId = null;
+    } catch (_) {}
+  }
+  teardownPeer(true);
+});
+
+document.getElementById('btnRetryOverlay').addEventListener('click', manualRestart);
+document.getElementById('btnAudio').addEventListener('click', toggleAudio);
+document.getElementById('btnTalk').addEventListener('click', toggleTalk);
+document.getElementById('btnQual').addEventListener('click', toggleQuality);
+document.getElementById('btnRoute').addEventListener('click', toggleTransport);
+document.getElementById('btnRefresh').addEventListener('click', manualRestart);
+
+document.getElementById('btnQual').textContent = isHd ? 'HD' : 'SD';
+updateRouteBtn();
+if (MODE === 'mjpeg') startMjpegMode();
+else startWebRTC(false);
+</script>
+</body>
+</html>

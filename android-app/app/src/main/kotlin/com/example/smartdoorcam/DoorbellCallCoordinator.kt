@@ -1,0 +1,931 @@
+package com.example.smartdoorcam
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+enum class DoorbellAnswerResolution {
+    START_LIVE_CAMERA,
+    SIMULATED_STANDBY_ONLY,
+    IGNORED_UNKNOWN_CALL
+}
+
+/**
+ * Process-scoped Incoming Doorbell Call Orchestrator (Single Authoritative Dedup & Lifecycle Owner):
+ * - Coordinates `DoorbellCallEngine` state transitions, `CallStyle` floating/full-screen notifications,
+ *   35–45s auto-timeout watchdog, and 2–4.5s `HeadlessBurstCoordinator` live visitor photo/identity enrichment
+ *   followed by immediate `protocol:302` camera teardown.
+ * - Real doorbell presses preempt any active simulated test preview so real visitors are never blocked.
+ * - Strictly enforces `DoorSecurityGate` & `AppLockManager.requireAuthForDoorOpen` on lockscreen door open
+ *   with BAL-safe confirmation fallback.
+ * - Uses unguessable random `callId` handoff tokens so spoofed external Intents cannot hijack the camera.
+ * - Clears preview Bitmap references immediately upon call end (without calling `recycle()` while Compose draws).
+ */
+object DoorbellCallCoordinator : DoorbellCallActionHandler {
+    private const val TAG = "DoorbellCallCoord"
+    private const val MAX_PREVIEW_DIM_PX = 720
+    private const val ANSWER_HANDOFF_TTL_MS = 60_000L
+
+    private val callLock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val timerScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "DoorbellCallTimer").apply { isDaemon = true }
+    }
+    private val timeoutFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+    private val activeBurstJobRef = AtomicReference<Job?>(null)
+
+    private val _state = MutableStateFlow<DoorbellCallState>(DoorbellCallState.Idle)
+    val state: StateFlow<DoorbellCallState> = _state.asStateFlow()
+
+    private var dedupSnapshot = DoorbellDedupSnapshot()
+    private var activeAllowFullScreen: Boolean = true
+    private var activeSnapshotSavedUrl: String? = null
+
+    private data class PendingAnsweredHandoff(
+        val callId: String,
+        val isSimulated: Boolean,
+        val createdAtMs: Long
+    )
+
+    private var pendingAnswerHandoff: PendingAnsweredHandoff? = null
+
+    private data class CachedPreview(
+        val callId: String,
+        val version: Long,
+        val jpegBytes: ByteArray,
+        val bitmap: Bitmap
+    )
+
+    private val previewRef = AtomicReference<CachedPreview?>(null)
+
+    init {
+        DoorbellCallActionBridge.handler = this
+    }
+
+    private fun mintCallId(prefix: String, nowMs: Long): String {
+        val rand = UUID.randomUUID().toString().replace("-", "").take(12)
+        return "${prefix}_${nowMs}_$rand"
+    }
+
+    fun currentPreviewBitmap(callId: String): Bitmap? {
+        val cached = previewRef.get() ?: return null
+        if (cached.callId != callId || cached.bitmap.isRecycled) return null
+        return cached.bitmap
+    }
+
+    fun hydrateLastAcceptedTimestamp(tsMs: Long) {
+        val normalized = DoorbellCallEngine.normalizeEpochMillis(tsMs)
+        if (normalized <= 0L) return
+        synchronized(callLock) {
+            if (normalized > dedupSnapshot.lastAcceptedEventTsMs) {
+                dedupSnapshot = dedupSnapshot.copy(lastAcceptedEventTsMs = normalized)
+            }
+        }
+    }
+
+    /**
+     * Single authoritative entry point for every real doorbell trigger (1–2s Tuya Pulsar, 15s Shadow Poll, PC SSE).
+     * Preempts any active simulated preview so real visitors are never blocked, immediately starts ringing
+     * (`photoLoading = true`), posts the CallStyle/Full-Screen notification, and captures the first clear 2–4s
+     * visitor frame + identity via `HeadlessBurstCoordinator` (or fetches PC server snapshot).
+     */
+    fun startRealDoorbellCall(
+        ctx: Context,
+        cfg: ServerConfig,
+        creds: TuyaCredentials?,
+        source: DoorbellTriggerSource,
+        eventId: String = "",
+        eventTimestampMs: Long = 0L,
+        initialVisitorName: String? = null,
+        initialVisitorRole: String? = null,
+        initialSnapshotUrl: String? = null,
+        alarmPayload: TuyaAlarmPayload? = null,
+        onServiceBannerChanged: (String?) -> Unit = {}
+    ): Boolean {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val callId = mintCallId("call", nowMs)
+
+        val ringing: DoorbellCallState.Ringing
+        synchronized(callLock) {
+            // A real visitor press ALWAYS preempts any local simulated preview!
+            val effectiveCurrent = when (val cur = _state.value) {
+                is DoorbellCallState.Ringing -> if (cur.isSimulated) DoorbellCallState.Idle else cur
+                else -> cur
+            }
+            val (decision, nextHist) = DoorbellCallEngine.evaluateAndRecordTrigger(
+                currentState = effectiveCurrent,
+                history = dedupSnapshot,
+                source = source,
+                nowMs = nowMs,
+                eventId = eventId,
+                eventTimestampMs = eventTimestampMs
+            )
+            if (!decision.accepted) return false
+            dedupSnapshot = nextHist
+            activeAllowFullScreen = cfg.doorbellFullScreenEnabled
+            activeSnapshotSavedUrl = null
+            previewRef.set(null)
+            activeBurstJobRef.getAndSet(null)?.cancel()
+
+            var initial = DoorbellCallEngine.startRinging(
+                callId = callId,
+                startedAtMs = nowMs,
+                timeoutSeconds = cfg.doorbellRingTimeoutSec,
+                source = source,
+                initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is actually decoded!
+                isSimulated = false
+            )
+            if (!initialVisitorName.isNullOrBlank()) {
+                val enriched = DoorbellCallEngine.enrichRinging(
+                    current = initial,
+                    callId = callId,
+                    visitorName = initialVisitorName,
+                    visitorRole = initialVisitorRole,
+                    isKnown = true,
+                    photoLoading = true
+                )
+                if (enriched is DoorbellCallState.Ringing) initial = enriched
+            }
+            ringing = initial
+            _state.value = ringing
+        }
+
+        scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
+
+        SmartNotificationCenter.postIncomingDoorbellCallNotification(
+            ctx = appCtx,
+            ringing = ringing,
+            allowFullScreen = cfg.doorbellFullScreenEnabled,
+            callerAvatar = null,
+            silentUpdate = false,
+            nowMs = nowMs
+        )
+
+        val sourceTag = DoorbellCallEngine.sourceArabicLabel(source)
+        runCatching {
+            LocalMediaStore.pushEvent(
+                appCtx, "doorbell_ring", "critical",
+                "رنين جرس الباب!", "شخص ما يضغط على جرس الباب الآن ($sourceTag)",
+                snapshotUrl = initialSnapshotUrl
+            )
+        }
+
+        val job = scope.launch {
+            when {
+                creds != null && creds.isConfigured() && DoorRepository.usesDirectCloud(cfg) -> {
+                    enrichDoorbellVisitorFastThenBurst(appCtx, cfg, creds, callId, eventTimestampMs, alarmPayload, onServiceBannerChanged)
+                }
+                !initialSnapshotUrl.isNullOrBlank() && !DoorRepository.usesDirectCloud(cfg) -> {
+                    val bytes = runCatching { DoorApiClient.fetchMediaBytesSync(cfg, initialSnapshotUrl) }.getOrNull()
+                    if (bytes != null) {
+                        applyCapturedVisitorFrame(
+                            appCtx = appCtx,
+                            callId = callId,
+                            jpegBytes = bytes,
+                            knownName = initialVisitorName,
+                            knownRole = initialVisitorRole,
+                            knownScorePct = null,
+                            isKnown = !initialVisitorName.isNullOrBlank(),
+                            saveToMediaStore = false
+                        )
+                    } else {
+                        markPhotoLoadingFinished(appCtx, callId)
+                    }
+                }
+                else -> {
+                    val fresh = LocalMediaStore.latestFrameJpeg?.takeIf {
+                        System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
+                    }
+                    if (fresh != null) {
+                        applyCapturedVisitorFrame(appCtx, callId, fresh, null, null, null, false)
+                    } else {
+                        markPhotoLoadingFinished(appCtx, callId)
+                    }
+                }
+            }
+        }
+        activeBurstJobRef.set(job)
+        if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) {
+            job.cancel()
+        }
+        return true
+    }
+
+    /**
+     * 100% Camera-Free Local Incoming Call Simulator (ZERO WebRTC, ZERO Tuya API, ZERO WebView):
+     * Demonstrates Frame-0 RTL `SkeletonBox(darkStage = true)` -> live visitor photo transition,
+     * floating CallStyle notification, full-screen `DoorbellCallActivity`, Mute/Decline/Answer controls.
+     */
+    fun startSimulatedCall(ctx: Context, cfg: ServerConfig): Boolean {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val callId = mintCallId("sim", nowMs)
+
+        val ringing: DoorbellCallState.Ringing
+        synchronized(callLock) {
+            val (decision, _) = DoorbellCallEngine.evaluateAndRecordTrigger(
+                currentState = _state.value,
+                history = dedupSnapshot,
+                source = DoorbellTriggerSource.SIMULATED_TEST,
+                nowMs = nowMs
+            )
+            if (!decision.accepted) return false
+            activeAllowFullScreen = cfg.doorbellFullScreenEnabled
+            activeSnapshotSavedUrl = null
+            previewRef.set(null)
+            activeBurstJobRef.getAndSet(null)?.cancel()
+            ringing = DoorbellCallEngine.startRinging(
+                callId = callId,
+                startedAtMs = nowMs,
+                timeoutSeconds = cfg.doorbellRingTimeoutSec,
+                source = DoorbellTriggerSource.SIMULATED_TEST,
+                isSimulated = true
+            )
+            _state.value = ringing
+        }
+
+        scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
+
+        // Open DoorbellCallActivity immediately so user previews full-screen UI even when unlocked
+        runCatching {
+            val showIntent = Intent(appCtx, DoorbellCallActivity::class.java).apply {
+                action = IntentSecurityPolicy.ACTION_SHOW_DOORBELL_CALL
+                putExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID, callId)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            }
+            appCtx.startActivity(showIntent)
+        }
+
+        // Post CallStyle notification & run 1.6s shimmer -> photo reveal strictly off Main Thread
+        val job = scope.launch {
+            SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                ctx = appCtx,
+                ringing = ringing,
+                allowFullScreen = cfg.doorbellFullScreenEnabled,
+                callerAvatar = null,
+                silentUpdate = false,
+                nowMs = nowMs
+            )
+            delay(1_600L)
+            val cur = _state.value
+            if (cur !is DoorbellCallState.Ringing || cur.callId != callId) return@launch
+
+            val localFace = runCatching {
+                LocalMediaStore.loadAllFaceRecords(appCtx).firstOrNull { !it.deleted && it.imageFile.isNotBlank() }
+            }.getOrNull()
+            val sampleBytes = localFace?.imageFile?.let { imgFile ->
+                runCatching { LocalMediaStore.readFaceImageBytes(appCtx, imgFile) }.getOrNull()
+            } ?: SmartNotificationCenter.buildSyntheticPreviewJpegBytes()
+
+            val sampleName = localFace?.name?.takeIf { it.isNotBlank() } ?: "زائر تجريبي"
+            val sampleRole = localFace?.role?.takeIf { it.isNotBlank() } ?: "عائلة"
+
+            applyCapturedVisitorFrame(
+                appCtx = appCtx,
+                callId = callId,
+                jpegBytes = sampleBytes,
+                knownName = sampleName,
+                knownRole = sampleRole,
+                knownScorePct = 96,
+                isKnown = true,
+                saveToMediaStore = false
+            )
+        }
+        activeBurstJobRef.set(job)
+        if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) {
+            job.cancel()
+        }
+        return true
+    }
+
+    /**
+     * Two-stage sub-2s doorbell visitor enrichment:
+     * 1. Immediately fetches & decrypts the camera's own instant hardware alarm snapshot (or Tuya Cloud Capture)
+     *    and runs On-Device Face AI (~0.6–1.5s, ZERO WebRTC session needed!).
+     * 2. If a known face already matched, stops cleanly so the camera P2P slot stays 100% free for instant "Answer";
+     *    otherwise falls back to `enrichFromLiveHeadlessBurst` while ringing to capture/identify the live visitor.
+     */
+    private fun enrichDoorbellVisitorFastThenBurst(
+        appCtx: Context,
+        cfg: ServerConfig,
+        creds: TuyaCredentials,
+        callId: String,
+        eventTimestampMs: Long,
+        alarmPayload: TuyaAlarmPayload?,
+        onServiceBannerChanged: (String?) -> Unit
+    ) {
+        var resolvedKnownFast = false
+        var capturedFastSnapshot = false
+        try {
+            val instant = TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
+                creds = creds,
+                alarmPayload = alarmPayload,
+                expectedEventTsMs = eventTimestampMs,
+                preferDoorbellOnly = true,
+                allowShadowLookup = true,
+                allowCloudCaptureFallback = true
+            )
+            val stillRinging = (_state.value as? DoorbellCallState.Ringing)?.callId == callId
+            if (instant != null && stillRinging) {
+                val analysis = if (cfg.onDeviceAiEnabled) {
+                    runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, instant.jpegBytes) }.getOrNull()
+                } else null
+                val isBlank = analysis?.blankFrame
+                    ?: runCatching { OnDeviceVisionEngine.checkBlankAndNightWatch(appCtx, instant.jpegBytes).first }.getOrDefault(false)
+                if (!isBlank) {
+                    capturedFastSnapshot = true
+                    val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
+                    val isKnown = knownName != null
+                    resolvedKnownFast = isKnown
+                    applyCapturedVisitorFrame(
+                        appCtx = appCtx,
+                        callId = callId,
+                        jpegBytes = instant.jpegBytes,
+                        knownName = knownName,
+                        knownRole = analysis?.knownRole,
+                        knownScorePct = analysis?.knownScorePct?.takeIf { it > 0 },
+                        isKnown = isKnown,
+                        saveToMediaStore = true
+                    )
+                    if (knownName != null) {
+                        HeadlessBurstCoordinator.recordInstantAlarmOutcome(
+                            summaryLabel = "زائر جرس: $knownName",
+                            elapsedMs = instant.elapsedMs
+                        )
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Instant doorbell snapshot warning: ${LogRedactionPolicy.redact(e.message, 120)}")
+        }
+
+        val stillRingingAfterFast = (_state.value as? DoorbellCallState.Ringing)?.callId == callId
+        // If we already captured a crisp visitor photo and either matched a known face OR AI is off, skip WebRTC burst!
+        if (resolvedKnownFast || !stillRingingAfterFast || (capturedFastSnapshot && !cfg.onDeviceAiEnabled)) {
+            markPhotoLoadingFinished(appCtx, callId)
+            return
+        }
+        enrichFromLiveHeadlessBurst(
+            appCtx = appCtx,
+            cfg = cfg,
+            creds = creds,
+            callId = callId,
+            onlyUpdateOnKnownFace = capturedFastSnapshot,
+            onServiceBannerChanged = onServiceBannerChanged
+        )
+    }
+
+    private fun enrichFromLiveHeadlessBurst(
+        appCtx: Context,
+        cfg: ServerConfig,
+        creds: TuyaCredentials,
+        callId: String,
+        onlyUpdateOnKnownFace: Boolean = false,
+        onServiceBannerChanged: (String?) -> Unit
+    ) {
+        try {
+            if (HeadlessBurstCoordinator.isBurstActive() &&
+                HeadlessBurstCoordinator.status.value.activeTrigger == BurstTriggerKind.MOTION
+            ) {
+                HeadlessBurstCoordinator.preemptForForegroundSync(1_200L)
+            }
+            val stillRinging = (_state.value as? DoorbellCallState.Ringing)?.callId == callId
+            if (!stillRinging) return
+
+            HeadlessBurstCoordinator.runBurstSync(
+                ctx = appCtx,
+                cfg = cfg,
+                creds = creds,
+                trigger = BurstTriggerKind.DOORBELL,
+                doorbellNotifId = null,
+                manualTest = false,
+                fastDoorbellCallCapture = true,
+                onLiveVisitorUpdate = { jpegBytes, knownName, knownRole, knownScorePct, isKnown ->
+                    // Never overwrite an already-captured exact-moment doorbell snapshot with an unidentified later frame!
+                    if (onlyUpdateOnKnownFace && !isKnown) return@runBurstSync
+                    applyCapturedVisitorFrame(
+                        appCtx = appCtx,
+                        callId = callId,
+                        jpegBytes = jpegBytes,
+                        knownName = knownName,
+                        knownRole = knownRole,
+                        knownScorePct = knownScorePct,
+                        isKnown = isKnown,
+                        saveToMediaStore = true
+                    )
+                },
+                onServiceBannerChanged = onServiceBannerChanged
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Live doorbell visitor capture warning: ${LogRedactionPolicy.redact(e.message, 120)}")
+        } finally {
+            markPhotoLoadingFinished(appCtx, callId)
+        }
+    }
+
+    private fun applyCapturedVisitorFrame(
+        appCtx: Context,
+        callId: String,
+        jpegBytes: ByteArray,
+        knownName: String?,
+        knownRole: String?,
+        knownScorePct: Int?,
+        isKnown: Boolean,
+        saveToMediaStore: Boolean = true
+    ) {
+        val decodedBmp = decodeBoundedPreviewBitmap(jpegBytes, MAX_PREVIEW_DIM_PX) ?: return
+        var savedUrl: String? = null
+        if (saveToMediaStore) {
+            val needSave = synchronized(callLock) { activeSnapshotSavedUrl == null }
+            if (needSave) {
+                savedUrl = runCatching {
+                    LocalMediaStore.saveSnapshotBytes(appCtx, jpegBytes, "doorbell").second
+                }.getOrNull()
+                if (savedUrl != null) {
+                    synchronized(callLock) { activeSnapshotSavedUrl = savedUrl }
+                }
+            }
+        }
+
+        val updatedRinging: DoorbellCallState.Ringing?
+        val allowFsi: Boolean
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur !is DoorbellCallState.Ringing || cur.callId != callId) {
+                // Safe to recycle here because decodedBmp was NEVER published to Compose UI
+                runCatching { decodedBmp.recycle() }
+                return
+            }
+            val next = DoorbellCallEngine.enrichRinging(
+                current = cur,
+                callId = callId,
+                snapshotUrl = savedUrl ?: activeSnapshotSavedUrl,
+                visitorName = knownName,
+                visitorRole = knownRole,
+                isKnown = isKnown,
+                matchConfidencePct = knownScorePct,
+                photoLoading = false,
+                incrementPhotoVersion = true
+            ) as? DoorbellCallState.Ringing ?: return
+            previewRef.set(CachedPreview(callId, next.photoVersion, jpegBytes, decodedBmp))
+            _state.value = next
+            updatedRinging = next
+            allowFsi = activeAllowFullScreen
+        }
+
+        if (updatedRinging != null) {
+            SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                ctx = appCtx,
+                ringing = updatedRinging,
+                allowFullScreen = allowFsi,
+                callerAvatar = decodedBmp,
+                silentUpdate = true
+            )
+        }
+    }
+
+    private fun markPhotoLoadingFinished(appCtx: Context, callId: String) {
+        val updated: DoorbellCallState.Ringing?
+        val allowFsi: Boolean
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur !is DoorbellCallState.Ringing || cur.callId != callId || !cur.photoLoading) return
+            val next = DoorbellCallEngine.enrichRinging(
+                current = cur,
+                callId = callId,
+                photoLoading = false
+            ) as? DoorbellCallState.Ringing ?: return
+            _state.value = next
+            updated = next
+            allowFsi = activeAllowFullScreen
+        }
+        if (updated != null) {
+            SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                ctx = appCtx,
+                ringing = updated,
+                allowFullScreen = allowFsi,
+                callerAvatar = currentPreviewBitmap(callId),
+                silentUpdate = true
+            )
+        }
+    }
+
+    fun muteIfRinging(ctx: Context, callId: String) {
+        val appCtx = ctx.applicationContext
+        val updated: DoorbellCallState.Ringing?
+        val allowFsi: Boolean
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur !is DoorbellCallState.Ringing || cur.muted) return
+            val effectiveId = callId.ifBlank { cur.callId }
+            val next = DoorbellCallEngine.setMuted(cur, effectiveId, muted = true) as? DoorbellCallState.Ringing ?: return
+            _state.value = next
+            updated = next
+            allowFsi = activeAllowFullScreen
+        }
+        if (updated != null) {
+            scope.launch {
+                SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                    ctx = appCtx,
+                    ringing = updated,
+                    allowFullScreen = allowFsi,
+                    callerAvatar = currentPreviewBitmap(updated.callId),
+                    silentUpdate = updated.muted
+                )
+            }
+        }
+    }
+
+    fun toggleMute(ctx: Context, callId: String) {
+        val appCtx = ctx.applicationContext
+        val updated: DoorbellCallState.Ringing?
+        val allowFsi: Boolean
+        var cancelOrphaned = false
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur !is DoorbellCallState.Ringing) {
+                // Process restarted while FLAG_INSISTENT notification remained alive -> cancel so audio stops!
+                cancelOrphaned = true
+                updated = null
+                allowFsi = false
+            } else {
+                val effectiveId = callId.ifBlank { cur.callId }
+                val next = DoorbellCallEngine.toggleMute(cur, effectiveId) as? DoorbellCallState.Ringing
+                if (next != null) {
+                    _state.value = next
+                    updated = next
+                    allowFsi = activeAllowFullScreen
+                } else {
+                    cancelOrphaned = true
+                    updated = null
+                    allowFsi = false
+                }
+            }
+        }
+        if (cancelOrphaned) {
+            SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+            return
+        }
+        if (updated != null) {
+            scope.launch {
+                SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                    ctx = appCtx,
+                    ringing = updated,
+                    allowFullScreen = allowFsi,
+                    callerAvatar = currentPreviewBitmap(updated.callId),
+                    silentUpdate = updated.muted
+                )
+            }
+        }
+    }
+
+    /**
+     * Marks an active call as Answered (stops ringing, cancels notification, cancels/preempts background burst),
+     * clears preview memory, and records a verified handoff token for `MainActivity`.
+     */
+    fun answerCall(ctx: Context, callId: String): Boolean {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        var wasSimulated = false
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur is DoorbellCallState.Ringing) {
+                val effectiveCallId = callId.ifBlank { cur.callId }
+                if (cur.callId == effectiveCallId) {
+                    wasSimulated = cur.isSimulated
+                    _state.value = DoorbellCallEngine.answer(cur, effectiveCallId, nowMs)
+                    pendingAnswerHandoff = PendingAnsweredHandoff(effectiveCallId, wasSimulated, nowMs)
+                }
+            }
+            previewRef.set(null)
+            activeBurstJobRef.getAndSet(null)?.cancel()
+        }
+        cancelAutoTimeout()
+        SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+        if (!wasSimulated) {
+            scope.launch { HeadlessBurstCoordinator.preemptForForegroundSync(1_200L) }
+        }
+        return wasSimulated
+    }
+
+    /**
+     * Stops ringing & background burst immediately when `MainActivity` receives `ACTION_ANSWER_DOORBELL_CALL`
+     * while `AppLockOverlay` is still locked — keeping the verified handoff token alive until the user unlocks!
+     */
+    fun silencePendingUnlock(ctx: Context, callId: String) {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        var shouldPreempt = false
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur is DoorbellCallState.Ringing && cur.callId == callId) {
+                val sim = cur.isSimulated
+                _state.value = DoorbellCallEngine.answer(cur, callId, nowMs)
+                pendingAnswerHandoff = PendingAnsweredHandoff(callId, sim, nowMs)
+                previewRef.set(null)
+                activeBurstJobRef.getAndSet(null)?.cancel()
+                shouldPreempt = !sim
+            }
+        }
+        cancelAutoTimeout()
+        SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+        if (shouldPreempt) {
+            scope.launch { HeadlessBurstCoordinator.preemptForForegroundSync(1_200L) }
+        }
+    }
+
+    /**
+     * Called strictly by `MainActivity` after validating `ACTION_ANSWER_DOORBELL_CALL` AND confirming `!appIsLocked`.
+     * Prevents spoofed external Intents from activating the camera by requiring a minted random `callId`
+     * belonging to a currently Ringing or recently Answered call.
+     */
+    fun consumeAnsweredLiveStart(ctx: Context, callId: String): DoorbellAnswerResolution {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val resolution: DoorbellAnswerResolution
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur is DoorbellCallState.Ringing && cur.callId == callId) {
+                val sim = cur.isSimulated
+                _state.value = DoorbellCallEngine.answer(cur, callId, nowMs)
+                pendingAnswerHandoff = null
+                previewRef.set(null)
+                activeBurstJobRef.getAndSet(null)?.cancel()
+                resolution = if (sim) DoorbellAnswerResolution.SIMULATED_STANDBY_ONLY else DoorbellAnswerResolution.START_LIVE_CAMERA
+            } else {
+                val pending = pendingAnswerHandoff
+                if (pending != null && pending.callId == callId && (nowMs - pending.createdAtMs) <= ANSWER_HANDOFF_TTL_MS) {
+                    pendingAnswerHandoff = null
+                    resolution = if (pending.isSimulated) {
+                        DoorbellAnswerResolution.SIMULATED_STANDBY_ONLY
+                    } else {
+                        DoorbellAnswerResolution.START_LIVE_CAMERA
+                    }
+                } else {
+                    resolution = DoorbellAnswerResolution.IGNORED_UNKNOWN_CALL
+                }
+            }
+        }
+        if (resolution != DoorbellAnswerResolution.IGNORED_UNKNOWN_CALL) {
+            cancelAutoTimeout()
+            SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+            if (resolution == DoorbellAnswerResolution.START_LIVE_CAMERA) {
+                scope.launch { HeadlessBurstCoordinator.preemptForForegroundSync(1_200L) }
+            }
+        }
+        return resolution
+    }
+
+    fun declineCall(ctx: Context, callId: String) {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        var shouldSaveSnapshot = false
+        var isSimulated = false
+        var snapBytes: ByteArray? = null
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur is DoorbellCallState.Ringing) {
+                val effectiveId = callId.ifBlank { cur.callId }
+                if (cur.callId == effectiveId) {
+                    isSimulated = cur.isSimulated
+                    _state.value = DoorbellCallEngine.decline(cur, effectiveId, nowMs)
+                    if (!isSimulated && activeSnapshotSavedUrl == null) {
+                        snapBytes = previewRef.get()?.takeIf { it.callId == effectiveId }?.jpegBytes
+                        shouldSaveSnapshot = snapBytes != null
+                    }
+                }
+            }
+            previewRef.set(null)
+            activeBurstJobRef.getAndSet(null)?.cancel()
+        }
+        cancelAutoTimeout()
+        SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+        val bytesToSave = snapBytes
+        scope.launch {
+            if (!isSimulated) {
+                HeadlessBurstCoordinator.preemptForForegroundSync(1_000L)
+                if (shouldSaveSnapshot && bytesToSave != null) {
+                    runCatching {
+                        val url = LocalMediaStore.saveSnapshotBytes(appCtx, bytesToSave, "doorbell").second
+                        LocalMediaStore.pushEvent(
+                            appCtx, "doorbell_ring", "info",
+                            "تم رفض مكالمة الجرس", "تم حفظ لقطة الزائر في سجل الأحداث",
+                            snapshotUrl = url
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Strict Rule #5 Gate-Protected Door Open from the Incoming Call Screen:
+     * NEVER bypasses `DoorSecurityGate` or `AppLockManager.requireAuthForDoorOpen`!
+     * - Mutes ringing on handoff so audio does not blare during authentication.
+     * - Falls back cleanly to BAL-safe confirmation notification if `startActivity` fails.
+     */
+    fun requestDoorOpenFromCall(
+        activity: Activity,
+        callId: String,
+        onResult: (ok: Boolean, message: String) -> Unit
+    ) {
+        val appCtx = activity.applicationContext
+        val cur = _state.value as? DoorbellCallState.Ringing
+        if (cur == null || cur.callId != callId) {
+            onResult(false, "انتهت المكالمة")
+            return
+        }
+        if (cur.isSimulated) {
+            AppLockManager.onAppForegrounded(appCtx)
+            val cfgFast = AppPrefs.loadFastUiOnly(appCtx)
+            val reason = DoorSecurityGate.confirmationReasonOrNull(appCtx, cfgFast)
+            val msg = if (reason != null) {
+                "وضع التجربة: بوابة الأمان فعّالة (يتطلب التحقق قبل فتح الباب)"
+            } else {
+                "وضع التجربة: لن يُفتح الباب الحقيقي أثناء المعاينة التجريبية"
+            }
+            onResult(true, msg)
+            return
+        }
+
+        AppLockManager.onAppForegrounded(appCtx)
+        val cfgFast = AppPrefs.loadFastUiOnly(appCtx)
+        val confirmReason = DoorSecurityGate.confirmationReasonOrNull(appCtx, cfgFast)
+        if (confirmReason != null) {
+            muteIfRinging(appCtx, callId)
+            val confirmIntent = DoorSecurityGate.buildConfirmDoorIntent(appCtx, confirmReason)
+            val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km?.isKeyguardLocked == true) {
+                km.requestDismissKeyguard(activity, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        val launched = runCatching {
+                            activity.startActivity(confirmIntent)
+                            true
+                        }.getOrDefault(false)
+                        if (!launched) {
+                            DoorSecurityGate.postBalSafeConfirmNotification(
+                                appCtx,
+                                confirmReason,
+                                "أكمل تأكيد فتح باب المنزل بأمان داخل التطبيق"
+                            )
+                        }
+                        onResult(false, "أكمل تأكيد فتح الباب بأمان داخل التطبيق")
+                    }
+
+                    override fun onDismissCancelled() {
+                        onResult(false, "تم إلغاء فتح القفل — بقي الباب مغلقاً بأمان")
+                    }
+
+                    override fun onDismissError() {
+                        DoorSecurityGate.postBalSafeConfirmNotification(
+                            appCtx,
+                            confirmReason,
+                            "افتح القفل لتأكيد فتح باب المنزل بأمان"
+                        )
+                        onResult(false, "افتح قفل الهاتف أولاً لتأكيد فتح الباب")
+                    }
+                })
+            } else {
+                val launched = runCatching {
+                    activity.startActivity(confirmIntent)
+                    true
+                }.getOrDefault(false)
+                if (!launched) {
+                    DoorSecurityGate.postBalSafeConfirmNotification(
+                        appCtx,
+                        confirmReason,
+                        "أكّد فتح باب المنزل بأمان داخل التطبيق"
+                    )
+                }
+                val promptMsg = when (confirmReason) {
+                    DoorSecurityGate.REASON_APP_LOCK -> "يلزم التحقق بالبصمة أو رمز PIN لفتح الباب"
+                    DoorSecurityGate.REASON_CELLULAR -> "يلزم التأكيد لفتح الباب عبر 4G/5G"
+                    else -> "أكّد فتح الباب من الشاشة الآمنة داخل التطبيق"
+                }
+                onResult(false, promptMsg)
+            }
+            return
+        }
+
+        if (!DoorSecurityGate.tryAcquireDoorCommand()) {
+            onResult(false, "أمر فتح الباب قيد التنفيذ...")
+            return
+        }
+        scope.launch {
+            try {
+                val fullCfg = AppPrefs.load(appCtx)
+                AppLockManager.onAppForegrounded(appCtx)
+                val recheck = DoorSecurityGate.confirmationReasonOrNull(appCtx, fullCfg)
+                if (recheck != null) {
+                    DoorSecurityGate.postBalSafeConfirmNotification(
+                        appCtx,
+                        recheck,
+                        "يلزم التأكيد لفتح باب المنزل بأمان"
+                    )
+                    onResult(false, "يلزم تأكيد فتح الباب داخل التطبيق")
+                    return@launch
+                }
+                val (ok, msg) = DoorRepository.openDoor(appCtx, fullCfg)
+                onResult(ok, msg)
+            } catch (e: Exception) {
+                Log.w(TAG, "Door open from call warning: ${LogRedactionPolicy.redact(e.message, 120)}")
+                onResult(false, "تعذر إرسال أمر فتح الباب")
+            } finally {
+                DoorSecurityGate.releaseDoorCommand()
+            }
+        }
+    }
+
+    // ==================== DoorbellCallActionHandler ====================
+    override fun onDeclineFromNotification(ctx: Context, callId: String) {
+        declineCall(ctx, callId)
+    }
+
+    override fun onMuteFromNotification(ctx: Context, callId: String) {
+        toggleMute(ctx, callId)
+    }
+
+    override fun onDismissedFromNotification(ctx: Context, callId: String) {
+        declineCall(ctx, callId)
+    }
+
+    private fun scheduleAutoTimeout(appCtx: Context, callId: String, timeoutSeconds: Int) {
+        cancelAutoTimeout()
+        val delayMs = DoorbellCallEngine.timeoutMillis(timeoutSeconds)
+        val future = timerScheduler.schedule({
+            val timedOut: DoorbellCallState.TimedOut?
+            synchronized(callLock) {
+                val cur = _state.value
+                if (cur is DoorbellCallState.Ringing && cur.callId == callId) {
+                    val next = DoorbellCallEngine.timeout(cur, callId, System.currentTimeMillis())
+                    _state.value = next
+                    timedOut = next as? DoorbellCallState.TimedOut
+                    previewRef.set(null)
+                    activeBurstJobRef.getAndSet(null)?.cancel()
+                } else {
+                    timedOut = null
+                }
+            }
+            if (timedOut != null) {
+                SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+                if (!timedOut.isSimulated) {
+                    scope.launch {
+                        HeadlessBurstCoordinator.preemptForForegroundSync(1_000L)
+                        runCatching {
+                            LocalMediaStore.pushEvent(
+                                appCtx, "doorbell_ring", "info",
+                                "مكالمة جرس فائتة", "لم يتم الرد على جرس الباب خلال ${timeoutSeconds} ثانية",
+                                snapshotUrl = timedOut.snapshotUrl
+                            )
+                        }
+                    }
+                }
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+        timeoutFutureRef.set(future)
+    }
+
+    private fun cancelAutoTimeout() {
+        timeoutFutureRef.getAndSet(null)?.cancel(false)
+    }
+
+    private fun decodeBoundedPreviewBitmap(jpegBytes: ByteArray, maxDim: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while ((w / sample) > maxDim * 2 || (h / sample) > maxDim * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+        }.getOrNull()
+    }
+}

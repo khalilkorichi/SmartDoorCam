@@ -1,0 +1,1579 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; background: #07090C; overflow: hidden; }
+  #stage { position: relative; width: 100%; height: 100%; background: #07090C; display: flex; align-items: center; justify-content: center; }
+  video, #mjpegImg { width: 100%; height: 100%; object-fit: contain; display: block; background: #07090C; }
+  #mjpegImg { display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <svg width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none" aria-hidden="true">
+    <defs>
+      <filter id="camGrade" color-interpolation-filters="sRGB">
+        <feComponentTransfer>
+          <feFuncR id="lutR" type="table" tableValues="0 1" />
+          <feFuncG id="lutG" type="table" tableValues="0 1" />
+          <feFuncB id="lutB" type="table" tableValues="0 1" />
+        </feComponentTransfer>
+        <feColorMatrix id="satMat" type="saturate" values="1" />
+      </filter>
+    </defs>
+  </svg>
+  <video id="v" autoplay playsinline muted></video>
+  <img id="mjpegImg" alt="" />
+</div>
+<script>
+const CFG = window.__SDC_CONFIG__ || { mode: 'webrtc', token: '', aiTap: false, autoStart: false };
+const TOKEN = CFG.token || '';
+const MODE = CFG.mode || 'webrtc';
+const AI_TAP_ENABLED = !!CFG.aiTap;
+const AUTO_START = CFG.autoStart === true;
+// Hardware-safe Smart Reconnect: 0 auto-retries on initial failure, standby, user stop, or close_reason=100;
+// allows at most 1 automatic TURN-relay recovery ONLY if a live playing session drops unexpectedly mid-stream!
+const MAX_MIDSTREAM_RETRIES = 1;
+let preferRelay = CFG.preferRelay === true;
+let powerSave = CFG.powerSave === true;
+let wasConnectedOnce = false;
+
+let pc = null;
+let sessionId = null;
+let attemptSeq = 0;
+let candTimer = null;
+let statsTimer = null;
+let aiTapTimer = null;
+let aiTapBusy = false;
+let aiTapPaused = false;
+let reconnectTimer = null;
+let connectTimeoutTimer = null;
+let disconnectedGraceTimer = null;
+let mjpegPollTimer = null;
+let talkTrack = null;
+let audioSender = null;
+let talking = false;
+let talkBusy = false;
+let isHd = true;
+let transportPolicy = preferRelay ? 'relay' : 'all';
+let connecting = false;
+let stoppedByUser = false;
+let hasRenderedVideo = false;
+let autoRetryCount = 0;
+let resolutionSent = false;
+let connectedAt = 0;
+let lastBytes = 0;
+let lastFramesDecoded = 0;
+let stallSeconds = 0;
+let keyframeKickCount = 0;
+let lastStatsTs = 0;
+let lastAiTapOkAt = 0;
+let captureBusy = false;
+let snapBusy = false;
+
+// Dedicated software-backed 2D canvases (willReadFrequently: true prevents Adreno/Mali GPU FBO detachment!)
+const aiCanvas = document.createElement('canvas');
+const aiCtx = aiCanvas.getContext('2d', { willReadFrequently: true });
+const capCanvas = document.createElement('canvas');
+const capCtx = capCanvas.getContext('2d', { willReadFrequently: true });
+
+function ensureVideoAlive() {
+  if (stoppedByUser || MODE !== 'webrtc') return;
+  const v = document.getElementById('v');
+  if (v && v.srcObject && v.paused) {
+    v.play().catch(() => {});
+  }
+}
+
+let gradeState = {
+  presetId: 'original',
+  exposure: 0,
+  brightness: 0,
+  whites: 0,
+  blacks: 0,
+  shadows: 0,
+  saturation: 0,
+  colorEnhance: 0,
+  warmth: 0
+};
+let gradeActive = false;
+let lut256R = null;
+let lut256G = null;
+let lut256B = null;
+let gradeSatFactor = 1.0;
+
+function smoothstep(e0, e1, x) {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+function evalToneCurve(xIn, g) {
+  let v = Math.max(0, Math.min(1, xIn));
+  if (g.exposure) v *= Math.pow(2, (g.exposure / 100) * 0.85);
+  if (g.brightness) v += (g.brightness / 100) * 0.25;
+  const vc = Math.max(0, Math.min(1, v));
+  if (g.shadows) {
+    const wS = (1 - vc) * (1 - vc) * (1 - smoothstep(0.40, 0.78, vc));
+    v += (g.shadows / 100) * 0.34 * wS;
+  }
+  if (g.blacks) {
+    const inv = 1 - vc;
+    v += (g.blacks / 100) * 0.22 * inv * inv * inv;
+  }
+  if (g.whites) {
+    v += (g.whites / 100) * 0.26 * vc * vc;
+  }
+  if (g.colorEnhance) {
+    const c = 1 + (g.colorEnhance / 100) * 0.45;
+    v = (v - 0.5) * c + 0.5;
+  }
+  return Math.max(0, Math.min(1, v));
+}
+
+window.__setImageGrade = (nextGrade) => {
+  const g = Object.assign({
+    presetId: 'original', exposure: 0, brightness: 0, whites: 0,
+    blacks: 0, shadows: 0, saturation: 0, colorEnhance: 0, warmth: 0
+  }, nextGrade || {});
+  gradeState = g;
+  gradeActive = !!(g.exposure || g.brightness || g.whites || g.blacks || g.shadows || g.saturation || g.colorEnhance || g.warmth);
+
+  const vEl = document.getElementById('v');
+  const mEl = document.getElementById('mjpegImg');
+  if (!gradeActive) {
+    lut256R = lut256G = lut256B = null;
+    gradeSatFactor = 1.0;
+    if (vEl) vEl.style.filter = 'none';
+    if (mEl) mEl.style.filter = 'none';
+    return;
+  }
+
+  const wNorm = (g.warmth || 0) / 100;
+  const rMul = 1 + wNorm * 0.14;
+  const bMul = 1 - wNorm * 0.14;
+  const steps = 64;
+  const rTbl = [], gTbl = [], bTbl = [];
+  for (let i = 0; i < steps; i++) {
+    const base = evalToneCurve(i / (steps - 1), g);
+    rTbl.push(Math.max(0, Math.min(1, base * rMul)).toFixed(4));
+    gTbl.push(base.toFixed(4));
+    bTbl.push(Math.max(0, Math.min(1, base * bMul)).toFixed(4));
+  }
+  const elR = document.getElementById('lutR');
+  const elG = document.getElementById('lutG');
+  const elB = document.getElementById('lutB');
+  const elSat = document.getElementById('satMat');
+  const satDelta = (g.saturation || 0) / 100;
+  const enhVib = (g.saturation <= -95) ? 0 : Math.max(0, (g.colorEnhance || 0) / 100) * 0.28;
+  gradeSatFactor = Math.max(0, Math.min(2.2, 1 + satDelta + enhVib));
+
+  if (elR) elR.setAttribute('tableValues', rTbl.join(' '));
+  if (elG) elG.setAttribute('tableValues', gTbl.join(' '));
+  if (elB) elB.setAttribute('tableValues', bTbl.join(' '));
+  if (elSat) elSat.setAttribute('values', gradeSatFactor.toFixed(3));
+
+  if (vEl) vEl.style.filter = 'url(#camGrade)';
+  if (mEl) mEl.style.filter = 'url(#camGrade)';
+
+  // Build 256-entry fast software LUT so saved snapshots & recordings preserve the live enhancement!
+  lut256R = new Uint8Array(256);
+  lut256G = new Uint8Array(256);
+  lut256B = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    const base = evalToneCurve(i / 255, g);
+    lut256R[i] = Math.round(Math.max(0, Math.min(1, base * rMul)) * 255);
+    lut256G[i] = Math.round(base * 255);
+    lut256B[i] = Math.round(Math.max(0, Math.min(1, base * bMul)) * 255);
+  }
+};
+
+function applySoftwareGradeToCanvas(ctx, w, h) {
+  if (!gradeActive || !lut256R || !lut256G || !lut256B) return;
+  try {
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    const sat = gradeSatFactor;
+    const applySat = Math.abs(sat - 1.0) > 0.01;
+    for (let i = 0; i < d.length; i += 4) {
+      let r = lut256R[d[i]];
+      let g = lut256G[d[i + 1]];
+      let b = lut256B[d[i + 2]];
+      if (applySat) {
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = luma + (r - luma) * sat;
+        g = luma + (g - luma) * sat;
+        b = luma + (b - luma) * sat;
+        d[i] = r < 0 ? 0 : (r > 255 ? 255 : r);
+        d[i + 1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+        d[i + 2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+      } else {
+        d[i] = r;
+        d[i + 1] = g;
+        d[i + 2] = b;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  } catch (_) {}
+}
+
+let state = {
+  mode: MODE,
+  idle: !AUTO_START,
+  connectStage: 0,
+  connected: false,
+  connecting: false,
+  paused: !AUTO_START,
+  hasVideo: false,
+  statusText: AUTO_START ? 'جاري الاتصال...' : 'الكاميرا متوقفة',
+  subText: '',
+  level: 'warn',
+  width: 640,
+  height: 360,
+  kbps: 0,
+  rttMs: -1,
+  fps: 0,
+  qualityRank: 0,
+  qualityLabel: AUTO_START ? 'اتصال...' : 'متوقفة',
+  muted: true,
+  volumePct: 0,
+  talking: false,
+  isHd: true,
+  policy: 'all',
+  elapsedSec: 0,
+  recording: false,
+  recSec: 0,
+  closeReason: 0
+};
+
+let recTickTimer = null;
+let recFrameTimer = null;
+let recStartedAt = 0;
+let serverRecMode = false;
+let recStarting = false;
+let recStopping = false;
+let recPendingStop = false;
+let recGen = 0;
+let recFrameAbortCtrl = null;
+
+// In-app Stream Volume (0..100% native) + Audio Boost (101..200% via Web Audio GainNode + Compressor, zero warning popups)
+let streamVolumePct = 0;
+let lastNonZeroVolPct = 100;
+let boostAudioCtx = null;
+let boostSourceNode = null;
+let boostGainNode = null;
+let boostCompNode = null;
+let boostBoundStreamId = '';
+
+function computeBoostGain(pct) {
+  if (pct <= 0) return 0;
+  if (pct <= 100) return pct / 100;
+  return 1.0 + ((pct - 100) / 100) * 2.2;
+}
+
+function detachBoostGraph(closeCtx = false) {
+  try { if (boostSourceNode) boostSourceNode.disconnect(); } catch (_) {}
+  try { if (boostGainNode) boostGainNode.disconnect(); } catch (_) {}
+  try { if (boostCompNode) boostCompNode.disconnect(); } catch (_) {}
+  boostSourceNode = null;
+  boostGainNode = null;
+  boostCompNode = null;
+  boostBoundStreamId = '';
+  if (boostAudioCtx) {
+    if (closeCtx) {
+      const oldCtx = boostAudioCtx;
+      boostAudioCtx = null;
+      try { if (oldCtx.state !== 'closed') oldCtx.close().catch(() => {}); } catch (_) {}
+    } else if (boostAudioCtx.state === 'running') {
+      try { boostAudioCtx.suspend().catch(() => {}); } catch (_) {}
+    }
+  }
+}
+
+function applyStreamVolume(pctRaw) {
+  const pct = Math.max(0, Math.min(200, Math.round(Number(pctRaw) || 0)));
+  streamVolumePct = pct;
+  if (pct > 0) lastNonZeroVolPct = pct;
+  const v = document.getElementById('v');
+
+  if (pct <= 0) {
+    detachBoostGraph();
+    if (v) { v.muted = true; v.volume = 0; }
+    emitState({ muted: true, volumePct: 0 });
+    return;
+  }
+
+  if (pct <= 100) {
+    detachBoostGraph();
+    if (v) {
+      v.muted = false;
+      v.volume = pct / 100;
+    }
+    emitState({ muted: false, volumePct: pct });
+    return;
+  }
+
+  // Boost zone (>100%..200%): route remote WebRTC audio track through Web Audio GainNode + soft DynamicsCompressorNode
+  let boostedOk = false;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const srcStream = v && v.srcObject;
+    const audioTracks = (srcStream && typeof srcStream.getAudioTracks === 'function') ? srcStream.getAudioTracks() : [];
+    if (AudioCtx && audioTracks.length > 0) {
+      if (!boostAudioCtx || boostAudioCtx.state === 'closed') {
+        boostAudioCtx = new AudioCtx();
+      }
+      if (boostAudioCtx.state === 'suspended') {
+        boostAudioCtx.resume().catch(() => {});
+      }
+      const streamKey = (srcStream.id || '') + ':' + audioTracks.map(t => t.id).join(',');
+      if (!boostSourceNode || boostBoundStreamId !== streamKey) {
+        detachBoostGraph();
+        const audioOnly = new MediaStream(audioTracks);
+        boostSourceNode = boostAudioCtx.createMediaStreamSource(audioOnly);
+        boostGainNode = boostAudioCtx.createGain();
+        boostCompNode = boostAudioCtx.createDynamicsCompressor();
+        boostCompNode.threshold.value = -3;
+        boostCompNode.knee.value = 6;
+        boostCompNode.ratio.value = 12;
+        boostCompNode.attack.value = 0.003;
+        boostCompNode.release.value = 0.15;
+        boostSourceNode.connect(boostGainNode);
+        boostGainNode.connect(boostCompNode);
+        boostCompNode.connect(boostAudioCtx.destination);
+        boostBoundStreamId = streamKey;
+      }
+      boostGainNode.gain.setTargetAtTime(computeBoostGain(pct), boostAudioCtx.currentTime, 0.02);
+      if (v) {
+        // Keep v.muted=false so Chromium continues WebRTC audio RTP decode, silence raw element so only boosted graph outputs!
+        v.muted = false;
+        v.volume = 0;
+      }
+      boostedOk = true;
+    }
+  } catch (e) {
+    console.log('[mobile_player] boost audio err:', e.message);
+    detachBoostGraph();
+  }
+  if (!boostedOk && v) {
+    v.muted = false;
+    v.volume = 1.0;
+  }
+  emitState({ muted: false, volumePct: pct });
+}
+
+function emitState(patch = {}) {
+  Object.assign(state, patch);
+  state.elapsedSec = connectedAt > 0 ? Math.max(0, Math.floor((Date.now() - connectedAt) / 1000)) : 0;
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.onState) {
+      window.AndroidBridge.onState(JSON.stringify(state));
+    }
+  } catch (_) {}
+}
+
+function isBadLocalCandidate(candLine) {
+  const parts = candLine.split(' ');
+  const ip = parts[4] || '';
+  if (ip.includes(':')) return true;
+  if (ip.startsWith('10.0.2.') && candLine.includes(' typ host')) return true;
+  return false;
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const ctrl = new AbortController();
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 14000;
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(path, Object.assign({}, opts, { headers, signal: ctrl.signal }));
+    return await res.json();
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+function clearTimers() {
+  clearTimeout(candTimer); clearInterval(candTimer); candTimer = null;
+  clearInterval(statsTimer); statsTimer = null;
+  clearInterval(aiTapTimer); aiTapTimer = null;
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+  clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+  clearTimeout(mjpegPollTimer); mjpegPollTimer = null;
+}
+
+function startLocalAiTap(localPc, myAttempt) {
+  clearInterval(aiTapTimer);
+  if (!AI_TAP_ENABLED || MODE !== 'webrtc') return;
+  const aiIntervalMs = powerSave ? 1500 : 750;
+  aiTapTimer = setInterval(() => {
+    if (aiTapPaused || aiTapBusy || captureBusy || snapBusy || serverRecMode || myAttempt !== attemptSeq || pc !== localPc || stoppedByUser || !hasRenderedVideo) return;
+    const v = document.getElementById('v');
+    if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight || v.paused) return;
+    aiTapBusy = true;
+    const tw = 640;
+    const th = Math.round(640 * (v.videoHeight / v.videoWidth));
+    if (aiCanvas.width !== tw || aiCanvas.height !== th) {
+      aiCanvas.width = tw;
+      aiCanvas.height = th;
+    }
+    try {
+      aiCtx.drawImage(v, 0, 0, tw, th);
+    } catch (_) {
+      aiTapBusy = false;
+      return;
+    }
+    aiCanvas.toBlob(async (blob) => {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        if (!blob) return;
+        const headers = { 'Content-Type': 'image/jpeg' };
+        if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+        const resp = await fetch('/api/vision/frame', { method: 'POST', headers, body: blob, signal: ctrl.signal });
+        if (resp.ok) lastAiTapOkAt = Date.now();
+      } catch (_) {
+      } finally {
+        clearTimeout(tid);
+        aiTapBusy = false;
+      }
+    }, 'image/jpeg', 0.78);
+  }, aiIntervalMs);
+}
+
+async function teardownPeer(sendStop = true, forceDisconnect = true) {
+  attemptSeq++;
+  clearTimers();
+  if (serverRecMode && typeof window.__stopManualRecord === 'function') {
+    try { window.__stopManualRecord(); } catch (_) {}
+  }
+  detachBoostGraph(true);
+  resolutionSent = false;
+  connectedAt = 0;
+  audioSender = null;
+  if (talkTrack) { try { talkTrack.stop(); } catch (_) {} talkTrack = null; talking = false; }
+  const v = document.getElementById('v');
+  if (v) {
+    try {
+      v.onpause = null;
+      v.onstalled = null;
+      const oldStream = v.srcObject;
+      if (oldStream && typeof oldStream.getTracks === 'function') {
+        oldStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+      }
+      v.srcObject = null;
+    } catch (_) {}
+  }
+  if (sessionId) {
+    const sid = sessionId;
+    sessionId = null;
+    if (sendStop) {
+      api('/api/webrtc/stop', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid, client_id: 'android', force_disconnect: !!forceDisconnect })
+      }).catch(() => {});
+    }
+  }
+  if (pc) {
+    const oldPc = pc;
+    pc = null;
+    try {
+      oldPc.onicecandidate = null;
+      oldPc.onconnectionstatechange = null;
+      oldPc.oniceconnectionstatechange = null;
+      oldPc.ontrack = null;
+      oldPc.close();
+    } catch (_) {}
+  }
+  emitState({ connected: false, talking: false, kbps: 0, qualityRank: 0 });
+}
+
+function scheduleReconnect(reason, allowAuto = true, closeReason = 0) {
+  if (stoppedByUser || reconnectTimer || connecting) return;
+  const canAutoRecover = allowAuto && wasConnectedOnce && closeReason !== 100 && autoRetryCount < MAX_MIDSTREAM_RETRIES;
+  if (!canAutoRecover) {
+    emitState({
+      connected: false,
+      connecting: false,
+      hasVideo: false,
+      level: 'err',
+      statusText: reason || 'انقطع البث المباشر',
+      subText: 'اضغط «إعادة الاتصال» أو «تفريغ فوري»',
+      qualityRank: 0,
+      qualityLabel: 'متوقف',
+      closeReason: closeReason || 0
+    });
+    return;
+  }
+  autoRetryCount++;
+  // Auto-switch to TURN Relay on mid-stream recovery when carrier 4G/5G CGNAT blocks direct P2P!
+  if (transportPolicy === 'all' && reason && (reason.includes('الشبكة') || reason.includes('القناة') || reason.includes('استجابة'))) {
+    transportPolicy = 'relay';
+  }
+  const delayMs = 8000;
+  emitState({
+    connected: false,
+    connecting: true,
+    level: 'warn',
+    statusText: `${reason} — استعادة ذكية خلال ${Math.round(delayMs / 1000)}ث`,
+    qualityRank: 0,
+    qualityLabel: 'استعادة'
+  });
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWebRTC();
+  }, delayMs);
+}
+
+function startStatsWatchdog(localPc, myAttempt) {
+  clearInterval(statsTimer);
+  lastBytes = 0;
+  lastFramesDecoded = 0;
+  stallSeconds = 0;
+  keyframeKickCount = 0;
+  lastStatsTs = Date.now();
+
+  const requestInSessionKeyframe = (isInitialStartup) => {
+    if (myAttempt !== attemptSeq || pc !== localPc || !sessionId || stoppedByUser) return;
+    const sid = sessionId;
+    // CRITICAL TUYA FIRMWARE RULE (verified via live emulator logcat):
+    // Sending protocol 312 resolution cmdValue=1 (hd:false) AFTER DTLS connects immediately hangs the camera's
+    // H.264 encoder, causing "توقف تدفق الصورة" ~26s later! Always send cmdValue=0 (hd:true) to wake/refresh SPS/PPS.
+    if (isInitialStartup && !isHd) {
+      console.log('[mobile_player] SD firmware wake via cmdValue=0 (switching badge to HD to prevent H.264 hang)');
+      isHd = true;
+      emitState({ isHd: true });
+    } else {
+      console.log('[mobile_player] in-session SPS/PPS keyframe refresh (cmdValue=0)');
+    }
+    api('/api/webrtc/resolution', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid, hd: true })
+    }).catch(() => {});
+    ensureVideoAlive();
+  };
+
+  statsTimer = setInterval(async () => {
+    if (myAttempt !== attemptSeq || pc !== localPc || stoppedByUser) {
+      clearInterval(statsTimer);
+      return;
+    }
+    try {
+      const stats = await localPc.getStats();
+      let videoBytes = 0, width = 0, height = 0, framesDecoded = 0, fps = 0, rttMs = -1;
+      stats.forEach((rep) => {
+        if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
+          videoBytes = rep.bytesReceived || 0;
+          width = rep.frameWidth || width;
+          height = rep.frameHeight || height;
+          framesDecoded = rep.framesDecoded || framesDecoded;
+          fps = Math.round(rep.framesPerSecond || 0);
+        }
+        if (rep.type === 'candidate-pair' && rep.state === 'succeeded' && (rep.nominated || rep.selected)) {
+          if (typeof rep.currentRoundTripTime === 'number') {
+            rttMs = Math.round(rep.currentRoundTripTime * 1000);
+          }
+        }
+      });
+
+      const now = Date.now();
+      const dt = Math.max(0.5, (now - lastStatsTs) / 1000);
+      lastStatsTs = now;
+
+      const vNow = document.getElementById('v');
+      if (vNow && vNow.srcObject && vNow.paused && !stoppedByUser) {
+        vNow.play().catch(() => {});
+      }
+
+      const deltaBytes = Math.max(0, videoBytes - lastBytes);
+      const deltaFrames = Math.max(0, framesDecoded - lastFramesDecoded);
+      if (videoBytes > lastBytes) lastBytes = videoBytes;
+      if (framesDecoded > lastFramesDecoded) lastFramesDecoded = framesDecoded;
+      const kbps = Math.round((deltaBytes / 1024) / dt);
+
+      if (deltaFrames > 0) {
+        stallSeconds = 0;
+        keyframeKickCount = 0;
+        if (framesDecoded >= 10) autoRetryCount = 0;
+        hasRenderedVideo = true;
+        if (!connectedAt) connectedAt = Date.now();
+        const v = document.getElementById('v');
+        const rw = width || v.videoWidth || (isHd ? 1280 : 640);
+        const rh = height || v.videoHeight || (isHd ? 720 : 360);
+        let rank = 4, qLabel = 'ممتاز';
+        if (rttMs > 280 || kbps < 25) { rank = 2; qLabel = 'متوسط'; }
+        else if (rttMs > 120) { rank = 3; qLabel = 'جيد'; }
+        emitState({
+          idle: false, connectStage: 5,
+          connected: true, connecting: false, paused: false, hasVideo: true,
+          level: 'ok', statusText: `مباشر • ${qLabel}`, subText: '',
+          width: rw, height: rh, kbps: Math.max(kbps, 1), rttMs, fps, qualityRank: rank, qualityLabel: qLabel
+        });
+      } else if (localPc.connectionState === 'connected' || localPc.iceConnectionState === 'connected' || localPc.iceConnectionState === 'completed') {
+        // Real decoder stall detection (0 NEW frames decoded)
+        stallSeconds += 2;
+        ensureVideoAlive();
+        if (!hasRenderedVideo) {
+          // Initial startup only: if SD didn't start pumping after 6s, do 1 clean SD wake kick (never flips isHd!)
+          if (stallSeconds === 6 && keyframeKickCount < 1) {
+            keyframeKickCount++;
+            requestInSessionKeyframe(true);
+          }
+        } else {
+          // Mid-stream: tolerate brief fullscreen/zoom/network dips (8s) before refreshing CURRENT quality (never flips SD -> HD!)
+          if ((stallSeconds === 8 || stallSeconds === 16) && keyframeKickCount < 2) {
+            keyframeKickCount++;
+            requestInSessionKeyframe(false);
+          }
+        }
+      }
+
+      if (stallSeconds >= 26) {
+        await teardownPeer(true, true);
+        scheduleReconnect('توقف تدفق الصورة');
+      }
+    } catch (_) {}
+  }, 1800);
+}
+
+async function startWebRTC() {
+  if (connecting || stoppedByUser) return;
+  connecting = true;
+  await teardownPeer(true);
+  const myAttempt = ++attemptSeq;
+  hasRenderedVideo = false;
+  emitState({
+    idle: false, connectStage: 1,
+    connected: false, connecting: true, paused: false, hasVideo: false,
+    level: 'warn', statusText: 'جاري تجهيز الاتصال...', subText: '',
+    qualityRank: 0, qualityLabel: 'تجهيز...', closeReason: 0
+  });
+
+  try {
+    const cfg = await api('/api/webrtc/config');
+    if (myAttempt !== attemptSeq || stoppedByUser) return;
+    if (!cfg.ok) throw new Error(cfg.error || 'تعذر الاتصال بالكاميرا');
+
+    const iceServers = (cfg.config.ices || [])
+      .filter(i => i.urls && !i.urls.includes('['))
+      .map(i => {
+        const o = { urls: i.urls };
+        if (i.username) o.username = i.username;
+        if (i.credential) o.credential = i.credential;
+        return o;
+      });
+
+    const localPc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: transportPolicy,
+      bundlePolicy: 'max-bundle'
+    });
+    pc = localPc;
+
+    // Exact proven Tuya order: Audio FIRST 'sendrecv', Video SECOND 'recvonly'
+    const audioTransceiver = localPc.addTransceiver('audio', { direction: 'sendrecv' });
+    audioSender = audioTransceiver.sender;
+    localPc.addTransceiver('video', { direction: 'recvonly' });
+
+    const videoEl = document.getElementById('v');
+    const remote = new MediaStream();
+    const pendingLocalCands = [];
+    let candSendChain = Promise.resolve();
+    let offerSentAndReady = false;
+    let endOfCandsQueued = false;
+
+    const enqueueLocalCand = (candStr) => {
+      if (!offerSentAndReady || !sessionId) {
+        pendingLocalCands.push(candStr);
+        return;
+      }
+      const sid = sessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== attemptSeq || sessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidate: candStr })
+        }).catch(() => {});
+      });
+    };
+
+    localPc.ontrack = (ev) => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      if (ev.streams && ev.streams[0]) videoEl.srcObject = ev.streams[0];
+      else { remote.addTrack(ev.track); videoEl.srcObject = remote; }
+      videoEl.play().catch(() => {});
+      if (ev.track && ev.track.kind === 'audio' && streamVolumePct > 0) {
+        applyStreamVolume(streamVolumePct);
+      }
+    };
+
+    videoEl.onplaying = () => {
+      if (myAttempt !== attemptSeq) return;
+      hasRenderedVideo = true;
+      wasConnectedOnce = true;
+      autoRetryCount = 0;
+      if (!connectedAt) connectedAt = Date.now();
+      emitState({
+        idle: false, connectStage: 5,
+        connected: true, connecting: false, hasVideo: true, level: 'ok',
+        statusText: 'مباشر • ممتاز', subText: '',
+        width: videoEl.videoWidth || 1280, height: videoEl.videoHeight || 720,
+        qualityRank: 4, qualityLabel: 'ممتاز'
+      });
+    };
+    videoEl.onloadedmetadata = () => videoEl.play().catch(() => {});
+    // Real-phone AudioFocus guard: if Android AudioManager (e.g. getUserMedia mic capture) pauses <video>, resume instantly!
+    videoEl.onpause = () => {
+      if (!stoppedByUser && pc === localPc && videoEl.srcObject) {
+        setTimeout(() => ensureVideoAlive(), 120);
+      }
+    };
+    videoEl.onstalled = () => {
+      if (!stoppedByUser && pc === localPc && videoEl.srcObject) {
+        setTimeout(() => ensureVideoAlive(), 250);
+      }
+    };
+
+    localPc.onicecandidate = (ev) => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      if (ev.candidate && ev.candidate.candidate) {
+        if (isBadLocalCandidate(ev.candidate.candidate)) return;
+        enqueueLocalCand('a=' + ev.candidate.candidate);
+      } else if (!ev.candidate && !endOfCandsQueued) {
+        endOfCandsQueued = true;
+        enqueueLocalCand('');
+      }
+    };
+
+    localPc.onconnectionstatechange = () => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      const cs = localPc.connectionState;
+      console.log('[mobile_player] connState:', cs, 'iceState:', localPc.iceConnectionState);
+      if (cs === 'connecting' && !hasRenderedVideo) {
+        emitState({
+          idle: false, connectStage: 3, connecting: true, level: 'warn',
+          statusText: 'إنشاء اتصال آمن بالكاميرا...', qualityLabel: 'تأمين...'
+        });
+      } else if (cs === 'connected') {
+        clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+        clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+        if (!connectedAt) connectedAt = Date.now();
+        if (!hasRenderedVideo) {
+          emitState({
+            idle: false, connectStage: 4, connecting: true, level: 'warn',
+            statusText: 'تم الاتصال — جاري تشغيل الصورة...', qualityLabel: 'تحميل...'
+          });
+        }
+        videoEl.play().catch(() => {});
+        if (!statsTimer) startStatsWatchdog(localPc, myAttempt);
+        startLocalAiTap(localPc, myAttempt);
+        // Hardware-verified Tuya Video Intercom protocol (live emulator + physical camera proof):
+        // Offer opens on stream_type=1 (avoids close_reason=93 / close_reason=100), then after DTLS settles (~600ms)
+        // send ONE protocol 312 resolution cmdValue=0 (hd:true) to wake the H.264 HD encoder.
+        // NEVER send cmdValue=1 (hd:false) after DTLS connect, as it permanently hangs this firmware's H.264 encoder!
+        if (!resolutionSent && sessionId) {
+          resolutionSent = true;
+          const sidForRes = sessionId;
+          setTimeout(() => {
+            if (myAttempt !== attemptSeq || sessionId !== sidForRes || stoppedByUser) return;
+            console.log('[mobile_player] post-DTLS HD encoder wake (cmdValue=0)');
+            api('/api/webrtc/resolution', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sidForRes, hd: true })
+            }).catch(() => {});
+          }, 600);
+        }
+      } else if (cs === 'failed') {
+        clearTimeout(disconnectedGraceTimer);
+        teardownPeer(true).then(() => scheduleReconnect('تعذر إكمال القناة المشفرة'));
+      }
+    };
+
+    localPc.oniceconnectionstatechange = () => {
+      if (myAttempt !== attemptSeq || pc !== localPc) return;
+      const st = localPc.iceConnectionState;
+      console.log('[mobile_player] iceState:', st);
+      if (st === 'checking' && !hasRenderedVideo) {
+        emitState({
+          idle: false, connectStage: 3, connecting: true, level: 'warn',
+          statusText: 'إنشاء اتصال آمن بالكاميرا...', qualityLabel: 'تأمين...'
+        });
+      } else if (st === 'connected' || st === 'completed') {
+        clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+        clearTimeout(disconnectedGraceTimer); disconnectedGraceTimer = null;
+        if (!hasRenderedVideo) {
+          emitState({
+            idle: false, connectStage: 4, connecting: true, level: 'warn',
+            statusText: 'تم الاتصال — جاري تشغيل الصورة...', qualityLabel: 'تحميل...'
+          });
+        }
+        videoEl.play().catch(() => {});
+        if (!statsTimer) startStatsWatchdog(localPc, myAttempt);
+      } else if (st === 'disconnected') {
+        emitState({ level: 'warn', statusText: 'تذبذب لحظي...', qualityRank: 1, qualityLabel: 'ضعيف' });
+        clearTimeout(disconnectedGraceTimer);
+        disconnectedGraceTimer = setTimeout(async () => {
+          if (myAttempt === attemptSeq && pc === localPc &&
+              (localPc.iceConnectionState === 'disconnected' || localPc.iceConnectionState === 'failed')) {
+            await teardownPeer(true);
+            scheduleReconnect('انقطع اتصال الشبكة');
+          }
+        }, 6000);
+      } else if (st === 'failed') {
+        clearTimeout(disconnectedGraceTimer);
+        teardownPeer(true).then(() => scheduleReconnect('فشل مسار الشبكة'));
+      }
+    };
+
+    const offer = await localPc.createOffer();
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+    await localPc.setLocalDescription(offer);
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+
+    const cleanOfferSdp = offer.sdp
+      .replace(/\r\na=extmap[^\r\n]*/g, '')
+      .replace(/\r\na=candidate:[^\r\n]*/g, '');
+
+    emitState({
+      idle: false, connectStage: 2, connecting: true, level: 'warn',
+      statusText: 'جاري الاتصال بالكاميرا...', qualityLabel: 'اتصال...'
+    });
+    // Open directly on the user's requested hardware dual-stream channel (SD: stream_type=1 640x360, HD: stream_type=0 1280x720)
+    // Timeout 22s > Kotlin MQTT answer deadline so slow 4G/OAuth refresh never creates an orphaned camera slot!
+    const ans = await api('/api/webrtc/offer', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      timeoutMs: 22000,
+      body: JSON.stringify({ sdp: cleanOfferSdp, resolution: isHd ? 'hd' : 'sd', client_id: 'android' })
+    });
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+    if (!ans.ok) {
+      const msg = ans.error || 'فشل التفاوض مع الكاميرا';
+      throw Object.assign(new Error(msg), { isGuard: msg.includes('حماية') || msg.includes('انتظر') });
+    }
+
+    sessionId = ans.session.session_id;
+    const answerSdp = ans.session.answer_sdp;
+    const midMatch = answerSdp.match(/a=mid:(\S+)/);
+    const sdpMid = midMatch ? midMatch[1] : '0';
+
+    await localPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    if (myAttempt !== attemptSeq || pc !== localPc) return;
+
+    offerSentAndReady = true;
+    if (pendingLocalCands.length > 0) {
+      const batch = pendingLocalCands.splice(0, pendingLocalCands.length);
+      const sid = sessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== attemptSeq || sessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidates: batch })
+        }).catch(() => {});
+      });
+    }
+
+    const addedRemote = new Set();
+    const addRemote = async (c) => {
+      if (!c || addedRemote.has(c) || myAttempt !== attemptSeq || pc !== localPc) return;
+      addedRemote.add(c);
+      try { await localPc.addIceCandidate({ candidate: c, sdpMid, sdpMLineIndex: 0 }); } catch (_) {}
+    };
+    for (const c of (ans.session.candidates || [])) await addRemote(c);
+
+    let pollTicks = 0;
+    const pollBridgeEvents = async () => {
+      if (myAttempt !== attemptSeq || !sessionId || pc !== localPc) return;
+      try {
+        const p = await api('/api/webrtc/candidates?session_id=' + encodeURIComponent(sessionId));
+        if (myAttempt !== attemptSeq || pc !== localPc) return;
+        if (p.ok) {
+          for (const c of (p.candidates || [])) await addRemote(c);
+          if (p.disconnected) {
+            console.log('[mobile_player] mqtt disconnect received close_reason=', p.close_reason, 'connState=', localPc.connectionState);
+            clearTimeout(candTimer); candTimer = null;
+            await teardownPeer(false, false);
+            const msg = (p.close_reason === 100)
+              ? 'الكاميرا مشغولة بجلسة أخرى'
+              : 'انقطع الاتصال بالكاميرا';
+            // Never auto-hammer the camera after an explicit camera disconnect!
+            scheduleReconnect(msg, false, Number(p.close_reason || 0));
+            return;
+          }
+        }
+      } catch (_) {}
+      pollTicks++;
+      // Fast 500ms polling for initial ICE exchange (15s), then lightweight 3s loopback poll to catch any mid-stream disconnect instantly
+      if (myAttempt === attemptSeq && sessionId && pc === localPc && !stoppedByUser) {
+        candTimer = setTimeout(pollBridgeEvents, pollTicks < 30 ? 500 : 3000);
+      }
+    };
+    candTimer = setTimeout(pollBridgeEvents, 400);
+
+    connectTimeoutTimer = setTimeout(() => {
+      connectTimeoutTimer = null;
+      if (myAttempt === attemptSeq && pc === localPc &&
+          localPc.connectionState !== 'connected' &&
+          localPc.iceConnectionState !== 'connected' &&
+          localPc.iceConnectionState !== 'completed' && !stoppedByUser) {
+        teardownPeer(true).then(() => scheduleReconnect('تأخر استجابة الكاميرا'));
+      }
+    }, 15000);
+
+  } catch (e) {
+    console.log('[mobile_player] error:', e.message);
+    connecting = false;
+    if (e.isGuard) {
+      emitState({ connected: false, connecting: false, hasVideo: false, level: 'warn', statusText: e.message, subText: 'انتظر انتهاء المهلة ثم اضغط إعادة الاتصال' });
+    } else {
+      scheduleReconnect(e.message || 'فشل الاتصال');
+    }
+    return;
+  } finally {
+    connecting = false;
+  }
+}
+
+function startMjpegMode() {
+  teardownPeer(true);
+  document.getElementById('v').style.display = 'none';
+  const img = document.getElementById('mjpegImg');
+  img.style.display = 'none';
+
+  const checkAndAttach = async () => {
+    if (stoppedByUser) return;
+    try {
+      const h = await api('/api/health');
+      if (h.ok && h.live_frames_fresh) {
+        if (TOKEN) {
+          await fetch('/api/session', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN },
+            credentials: 'same-origin'
+          }).catch(() => {});
+        }
+        img.src = '/api/live.mjpeg?t=' + Date.now();
+        img.style.display = 'block';
+        connectedAt = Date.now();
+        emitState({
+          mode: 'mjpeg', idle: false, connectStage: 5,
+          connected: true, connecting: false, hasVideo: true, level: 'ok',
+          statusText: 'عبر الكمبيوتر', subText: '', qualityRank: 4, qualityLabel: 'مباشر'
+        });
+        return;
+      }
+    } catch (_) {}
+    img.style.display = 'none';
+    emitState({
+      mode: 'mjpeg', idle: false, connectStage: 2,
+      connected: false, connecting: false, hasVideo: false, level: 'warn',
+      statusText: 'بانتظار البث عبر الكمبيوتر',
+      subText: 'افتح البث على الكمبيوتر لمشاهدته هنا',
+      qualityRank: 0, qualityLabel: 'بانتظار الكمبيوتر'
+    });
+    clearTimeout(mjpegPollTimer);
+    mjpegPollTimer = setTimeout(checkAndAttach, 3500);
+  };
+
+  img.onload = () => {
+    img.style.display = 'block';
+    if (!connectedAt) connectedAt = Date.now();
+    emitState({ connected: true, connecting: false, hasVideo: true, level: 'ok', statusText: 'عبر الكمبيوتر', subText: '', qualityRank: 4, qualityLabel: 'مباشر' });
+  };
+  img.onerror = () => {
+    if (stoppedByUser) return;
+    img.style.display = 'none';
+    emitState({ connected: false, hasVideo: false, level: 'warn', statusText: 'بانتظار بث الكمبيوتر...', qualityRank: 0 });
+    clearTimeout(mjpegPollTimer);
+    mjpegPollTimer = setTimeout(checkAndAttach, 3500);
+  };
+  checkAndAttach();
+}
+
+// Push current WebRTC video frame to server strictly for Snapshot / Manual Record (NEVER collides with AI tap or breaks GPU surface!)
+async function pushFrameToServer(forActiveRecording = false) {
+  const v = document.getElementById('v');
+  if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return { ok: false };
+  if (captureBusy) return { ok: false, skipped: true };
+  captureBusy = true;
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 4000);
+  if (forActiveRecording) recFrameAbortCtrl = ctrl;
+  try {
+    const tw = 640;
+    const th = Math.round(640 * (v.videoHeight / v.videoWidth));
+    if (capCanvas.width !== tw || capCanvas.height !== th) {
+      capCanvas.width = tw;
+      capCanvas.height = th;
+    }
+    capCtx.drawImage(v, 0, 0, tw, th);
+    if (gradeActive) applySoftwareGradeToCanvas(capCtx, tw, th);
+    const blob = await new Promise(res => capCanvas.toBlob(res, 'image/jpeg', 0.85));
+    if (!blob) return { ok: false };
+    if (forActiveRecording && !serverRecMode) return { ok: false };
+    const headers = { 'Content-Type': 'image/jpeg' };
+    if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+    const r = await fetch('/api/record/frame', { method: 'POST', headers, body: blob, signal: ctrl.signal });
+    ensureVideoAlive();
+    let json = null;
+    try { json = await r.json(); } catch (_) {}
+    return { ok: r.ok, data: json };
+  } catch (e) {
+    if (e && e.name !== 'AbortError') {
+      console.log('[mobile_player] pushFrame error:', e.message);
+    }
+    return { ok: false };
+  } finally {
+    clearTimeout(tid);
+    if (recFrameAbortCtrl === ctrl) recFrameAbortCtrl = null;
+    captureBusy = false;
+  }
+}
+
+// --- NATIVE COMPOSE CONTROL API ---
+window.__togglePlay = () => {
+  if (MODE === 'mjpeg') {
+    stoppedByUser = !stoppedByUser;
+    if (stoppedByUser) {
+      clearTimers();
+      document.getElementById('mjpegImg').src = '';
+      emitState({ connected: false, paused: true, hasVideo: false, statusText: 'تم إيقاف العرض' });
+    } else {
+      startMjpegMode();
+    }
+    return;
+  }
+  if (pc || connecting) {
+    stoppedByUser = true;
+    teardownPeer(true, true);
+    emitState({ idle: false, connectStage: 0, connected: false, connecting: false, paused: true, hasVideo: false, statusText: 'تم إيقاف البث مؤقتاً', subText: 'اضغط تشغيل لاستئناف البث المباشر', level: 'warn' });
+  } else {
+    stoppedByUser = false;
+    autoRetryCount = 0;
+    emitState({ idle: false, paused: false, connectStage: 1 });
+    startWebRTC();
+  }
+};
+
+window.__startCameraNow = () => {
+  stoppedByUser = false;
+  autoRetryCount = 0;
+  wasConnectedOnce = false;
+  transportPolicy = preferRelay ? 'relay' : 'all';
+  emitState({ idle: false, paused: false, connectStage: 1, policy: transportPolicy });
+  if (MODE === 'mjpeg') startMjpegMode();
+  else startWebRTC();
+};
+
+window.__setPreferRelay = (flag) => {
+  preferRelay = !!flag;
+  transportPolicy = preferRelay ? 'relay' : 'all';
+  emitState({ policy: transportPolicy });
+};
+
+window.__setPowerSave = (flag) => {
+  powerSave = !!flag;
+  if (pc && aiTapTimer) startLocalAiTap(pc, attemptSeq);
+};
+
+window.__manualRestart = () => {
+  stoppedByUser = false;
+  autoRetryCount = 0;
+  wasConnectedOnce = false;
+  transportPolicy = preferRelay ? 'relay' : 'all';
+  emitState({ idle: false, paused: false, connectStage: 1, policy: transportPolicy });
+  if (MODE === 'mjpeg') startMjpegMode();
+  else startWebRTC();
+};
+
+window.__prepareForFlush = () => {
+  if (state.recording || serverRecMode) {
+    window.__stopManualRecord();
+  }
+  stoppedByUser = true;
+  autoRetryCount = 0;
+  hasRenderedVideo = false;
+  if (MODE === 'mjpeg') {
+    clearTimers();
+    const img = document.getElementById('mjpegImg');
+    if (img) img.src = '';
+  } else {
+    const v = document.getElementById('v');
+    if (v) {
+      try { v.pause(); v.srcObject = null; } catch (_) {}
+    }
+    // sendStop=false here so Kotlin DoorRepository.instantFlushSessions executes the single authoritative MQTT disconnect + zombie purge with zero race!
+    teardownPeer(false, false);
+  }
+  emitState({
+    connected: false,
+    connecting: true,
+    paused: false,
+    hasVideo: false,
+    level: 'warn',
+    statusText: 'جاري تفريغ الجلسات...',
+    subText: 'جاري تجهيز اتصال جديد...',
+    kbps: 0,
+    fps: 0,
+    qualityRank: 0,
+    qualityLabel: 'تفريغ فوري',
+    closeReason: 0
+  });
+};
+
+window.__reconnectAfterFlush = () => {
+  stoppedByUser = false;
+  autoRetryCount = 0;
+  transportPolicy = 'all';
+  if (MODE === 'mjpeg') startMjpegMode();
+  else startWebRTC();
+};
+
+window.__toggleAudio = () => {
+  if (streamVolumePct > 0) applyStreamVolume(0);
+  else applyStreamVolume(lastNonZeroVolPct || 100);
+};
+
+window.__setStreamVolume = (pct) => {
+  applyStreamVolume(pct);
+};
+
+window.__toggleQuality = () => {
+  // Keep HD 720p active on WebRTC to prevent Tuya H.264 encoder hang (cmdValue=1) and avoid burning a new P2P slot.
+  isHd = true;
+  emitState({ isHd: true });
+  if (MODE === 'webrtc' && sessionId && pc && pc.connectionState === 'connected') {
+    api('/api/webrtc/resolution', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, hd: true })
+    }).catch(() => {});
+    notifyAction('quality_changed', 'تم تنشيط البث عالي الدقة');
+  } else {
+    notifyAction('quality_changed', 'البث عالي الدقة مفعّل');
+  }
+};
+
+function resolveAudioSender() {
+  if (audioSender) return audioSender;
+  if (!pc) return null;
+  const tr = (pc.getTransceivers ? pc.getTransceivers() : []).find(
+    t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio' || t.mid === '0'
+  );
+  if (tr && tr.sender) {
+    audioSender = tr.sender;
+    return audioSender;
+  }
+  return pc.getSenders().find(s => s.track?.kind === 'audio') || null;
+}
+
+window.__toggleTalk = async () => {
+  if (MODE !== 'webrtc' || !pc || !sessionId) {
+    notifyAction('talk_err', 'شغّل البث المباشر أولاً لتفعيل المايكروفون');
+    return;
+  }
+  if (talkBusy) return;
+  talkBusy = true;
+  try {
+    if (!talking) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        notifyAction('talk_err', 'الميكروفون متاح في الاتصال المباشر فقط');
+        return;
+      }
+      const mic = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1
+        }
+      });
+      talkTrack = mic.getAudioTracks()[0];
+      if (!talkTrack) throw new Error('لم يتم العثور على قناة المايكروفون');
+      const sender = resolveAudioSender();
+      if (!sender) throw new Error('قناة الصوت غير جاهزة في جلسة البث');
+      await sender.replaceTrack(talkTrack);
+      // Real Android phones switch AudioManager to MODE_IN_COMMUNICATION -> protect <video> from pausing!
+      stallSeconds = 0;
+      ensureVideoAlive();
+      setTimeout(ensureVideoAlive, 200);
+      setTimeout(ensureVideoAlive, 700);
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, on: true })
+      });
+      talking = true;
+      emitState({ talking: true });
+      notifyAction('talk_on', 'تم تفعيل المايكروفون — يمكنك التحدث للباب الآن');
+    } else {
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, on: false })
+      }).catch(() => {});
+      const sender = resolveAudioSender();
+      if (sender) await sender.replaceTrack(null).catch(() => {});
+      if (talkTrack) { try { talkTrack.stop(); } catch (_) {} talkTrack = null; }
+      talking = false;
+      stallSeconds = 0;
+      ensureVideoAlive();
+      setTimeout(ensureVideoAlive, 250);
+      emitState({ talking: false });
+      notifyAction('talk_off', 'تم إيقاف المايكروفون');
+    }
+  } catch (e) {
+    console.log('[mobile_player] talk error:', e.message);
+    if (talkTrack) { try { talkTrack.stop(); } catch (_) {} talkTrack = null; }
+    talking = false;
+    emitState({ talking: false });
+    ensureVideoAlive();
+    notifyAction('talk_err', 'تعذر تشغيل المايكروفون — تأكد من منح صلاحية المايكروفون');
+  } finally {
+    talkBusy = false;
+  }
+};
+
+// Capture crisp HD frame (up to 1280px native width, JPEG 0.90) directly for Quick Snapshot (single atomic request, never collides with AI tap or active H.264 encoder!)
+async function captureHdSnapshotBlob() {
+  const v = document.getElementById('v');
+  if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return null;
+  const tw = Math.max(320, Math.min(v.videoWidth, 1280));
+  const th = Math.max(180, Math.round(tw * (v.videoHeight / v.videoWidth)));
+  if (capCanvas.width !== tw || capCanvas.height !== th) {
+    capCanvas.width = tw;
+    capCanvas.height = th;
+  }
+  capCtx.drawImage(v, 0, 0, tw, th);
+  if (gradeActive) applySoftwareGradeToCanvas(capCtx, tw, th);
+  return await new Promise(res => capCanvas.toBlob(res, 'image/jpeg', 0.90));
+}
+
+window.__captureSnapshot = async () => {
+  if (snapBusy) return;
+  snapBusy = true;
+  try {
+    let r = null;
+    if (MODE === 'webrtc') {
+      const hdBlob = await captureHdSnapshotBlob();
+      if (hdBlob && hdBlob.size >= 256) {
+        const headers = { 'Content-Type': 'image/jpeg' };
+        if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+        const resp = await fetch('/api/snapshot', { method: 'POST', headers, body: hdBlob });
+        try { r = await resp.json(); } catch (_) { r = { ok: resp.ok }; }
+      }
+    }
+    if (!r) {
+      r = await api('/api/snapshot', { method: 'POST' });
+    }
+    ensureVideoAlive();
+    notifyAction(
+      r && r.ok ? 'snapshot_ok' : 'snapshot_err',
+      r && r.ok ? 'تم التقاط الصورة بدقة عالية وحفظها في الشريط الزمني' : ((r && r.error) || 'تعذر التقاط الصورة')
+    );
+  } catch (e) {
+    ensureVideoAlive();
+    notifyAction('snapshot_err', 'تعذر التقاط الصورة');
+  } finally {
+    snapBusy = false;
+  }
+};
+
+function notifyAction(code, msg) {
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.onActionResult) {
+      window.AndroidBridge.onActionResult(code, msg);
+    }
+  } catch (_) {}
+}
+
+function clearRecordingTimers() {
+  if (recTickTimer !== null) { clearInterval(recTickTimer); recTickTimer = null; }
+  if (recFrameTimer !== null) { clearInterval(recFrameTimer); recFrameTimer = null; }
+  if (recFrameAbortCtrl) {
+    try { recFrameAbortCtrl.abort(); } catch (_) {}
+    recFrameAbortCtrl = null;
+  }
+}
+
+window.__stopManualRecord = async () => {
+  // Always invalidate generation & clear all timers synchronously so the counter NEVER keeps running!
+  recGen++;
+  clearRecordingTimers();
+
+  // If user tapped Stop while /api/record/manual start request is still in-flight, mark pending stop
+  if (recStarting) {
+    recPendingStop = true;
+    serverRecMode = false;
+    recStartedAt = 0;
+    emitState({ recording: false, recSec: 0 });
+    return;
+  }
+
+  if (recStopping) {
+    emitState({ recording: false, recSec: 0 });
+    return;
+  }
+
+  const wasActive = serverRecMode || state.recording;
+  serverRecMode = false;
+  recStartedAt = 0;
+  emitState({ recording: false, recSec: 0 });
+
+  if (!wasActive) {
+    // Still attempt a silent server stop in case UI desynced from native encoder
+    try {
+      const r = await api('/api/record/stop', { method: 'POST' });
+      if (r && r.ok && r.filename) {
+        notifyAction('record_saved', `تم حفظ الفيديو بنجاح (${Math.max(1, Math.round((r.size_bytes || 0) / 1024))} KB)`);
+      }
+    } catch (_) {}
+    return;
+  }
+
+  recStopping = true;
+  try {
+    const r = await api('/api/record/stop', { method: 'POST' });
+    if (r && r.ok && r.filename) {
+      notifyAction('record_saved', `تم حفظ الفيديو بنجاح (${Math.max(1, Math.round((r.size_bytes || 0) / 1024))} KB)`);
+    } else if (r && r.ok) {
+      notifyAction('record_saved', 'تم إيقاف وحفظ التسجيل');
+    } else {
+      notifyAction('record_err', (r && r.error) || 'تعذر حفظ التسجيل');
+    }
+  } catch (_) {
+    notifyAction('record_err', 'تعذر إنهاء التسجيل على الخادم');
+  } finally {
+    recStopping = false;
+    recPendingStop = false;
+    serverRecMode = false;
+    emitState({ recording: false, recSec: 0 });
+  }
+};
+
+window.__startManualRecord = async () => {
+  if (recStarting || recStopping || serverRecMode || state.recording) return;
+
+  const v = document.getElementById('v');
+  if (MODE === 'webrtc' && (!v || !v.videoWidth || !hasRenderedVideo)) {
+    notifyAction('record_err', 'انتظر حتى يبدأ البث المباشر أولاً');
+    return;
+  }
+
+  recStarting = true;
+  recPendingStop = false;
+  clearRecordingTimers();
+  const myGen = ++recGen;
+
+  // Safe Native Android H.264 MP4 Recording (runs outside Chromium WebView GPU/MediaCodec so it NEVER blacks out or kills WebRTC!)
+  try {
+    if (MODE === 'webrtc') {
+      const pf = await pushFrameToServer(false);
+      if (!pf.ok && (!AI_TAP_ENABLED || (Date.now() - lastAiTapOkAt) > 3500)) {
+        notifyAction('record_err', 'تعذر التقاط إطار البث لبدء التسجيل');
+        return;
+      }
+    }
+    if (recPendingStop || myGen !== recGen || stoppedByUser) return;
+
+    const fps = MODE === 'webrtc' ? 6.0 : 2.0;
+    const r = await api('/api/record/manual', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds: 60, fps })
+    });
+    if (!r || !r.ok) {
+      notifyAction('record_err', (r && r.error) || 'تعذر بدء التسجيل');
+      return;
+    }
+
+    // If user tapped Stop while start request was in flight, finalize & save cleanly right away!
+    if (recPendingStop || myGen !== recGen || stoppedByUser) {
+      recStarting = false;
+      recPendingStop = false;
+      serverRecMode = false;
+      emitState({ recording: false, recSec: 0 });
+      try { await api('/api/record/stop', { method: 'POST' }); } catch (_) {}
+      notifyAction('record_saved', 'تم إيقاف التسجيل');
+      return;
+    }
+
+    clearRecordingTimers();
+    serverRecMode = true;
+    recStartedAt = Date.now();
+    recStarting = false;
+    emitState({ recording: true, recSec: 0 });
+    notifyAction('record_started', 'بدأ تسجيل الفيديو');
+
+    if (MODE === 'webrtc') {
+      let frameBusy = false;
+      const myFrameTimer = setInterval(async () => {
+        if (!serverRecMode || myGen !== recGen || stoppedByUser) {
+          clearInterval(myFrameTimer);
+          return;
+        }
+        if (frameBusy) return;
+        frameBusy = true;
+        try {
+          const res = await pushFrameToServer(true);
+          // If server auto-finalized (reached max duration or watchdog), sync JS timer off immediately!
+          if (serverRecMode && myGen === recGen && res && res.ok && res.data && res.data.recording_active === false) {
+            recGen++;
+            clearRecordingTimers();
+            serverRecMode = false;
+            recStartedAt = 0;
+            emitState({ recording: false, recSec: 0 });
+            const kb = Math.max(1, Math.round((res.data.size_bytes || 0) / 1024));
+            notifyAction('record_saved', res.data.filename ? `تم حفظ الفيديو بنجاح (${kb} KB)` : 'تم إيقاف وحفظ التسجيل');
+          }
+        } catch (_) {}
+        frameBusy = false;
+      }, 166);
+      recFrameTimer = myFrameTimer;
+    }
+
+    const myTickTimer = setInterval(() => {
+      if (!serverRecMode || myGen !== recGen || stoppedByUser) {
+        clearInterval(myTickTimer);
+        return;
+      }
+      const sec = Math.max(1, Math.floor((Date.now() - recStartedAt) / 1000));
+      emitState({ recording: true, recSec: sec });
+      ensureVideoAlive();
+      if (sec >= 60) {
+        clearInterval(myTickTimer);
+        window.__stopManualRecord();
+      }
+    }, 1000);
+    recTickTimer = myTickTimer;
+  } catch (_) {
+    ensureVideoAlive();
+    serverRecMode = false;
+    emitState({ recording: false, recSec: 0 });
+    notifyAction('record_err', 'تعذر بدء التسجيل');
+  } finally {
+    recStarting = false;
+  }
+};
+
+window.__toggleManualRecord = async () => {
+  if (recStopping) return;
+  if (recStarting || serverRecMode || state.recording) {
+    await window.__stopManualRecord();
+  } else {
+    await window.__startManualRecord();
+  }
+};
+
+window.__pushLiveFrameNow = () => { pushFrameToServer().catch(() => {}); };
+
+window.__pauseStream = (forceDisconnect = true) => {
+  if (state.recording || serverRecMode) {
+    window.__stopManualRecord();
+  }
+  stoppedByUser = true;
+  if (MODE === 'mjpeg') {
+    clearTimers();
+    const img = document.getElementById('mjpegImg');
+    if (img) img.src = '';
+  } else {
+    teardownPeer(true, !!forceDisconnect);
+  }
+};
+
+window.__terminateSessionNow = (forceDisconnect = true) => {
+  if (state.recording || serverRecMode) {
+    window.__stopManualRecord();
+  }
+  stoppedByUser = true;
+  hasRenderedVideo = false;
+  if (MODE === 'mjpeg') {
+    clearTimers();
+    const img = document.getElementById('mjpegImg');
+    if (img) img.src = '';
+  } else {
+    const v = document.getElementById('v');
+    if (v) {
+      try { v.pause(); v.srcObject = null; } catch (_) {}
+    }
+    teardownPeer(true, !!forceDisconnect);
+  }
+  emitState({
+    connected: false,
+    connecting: false,
+    paused: true,
+    hasVideo: false,
+    level: 'warn',
+    statusText: 'تم إنهاء جلسة الكاميرا',
+    subText: 'اضغط «إعادة الاتصال» لفتح البث',
+    kbps: 0,
+    fps: 0,
+    qualityRank: 0,
+    qualityLabel: 'مغلقة'
+  });
+};
+
+window.__resumeStream = () => {
+  stoppedByUser = false;
+  autoRetryCount = 0;
+  if (MODE === 'mjpeg') startMjpegMode();
+  else if (!pc && !connecting) startWebRTC();
+};
+
+window.__setVideoFit = (fit) => {
+  const mode = (fit === 'contain') ? 'contain' : 'cover';
+  const v = document.getElementById('v');
+  if (v) v.style.objectFit = mode;
+  const img = document.getElementById('mjpegImg');
+  if (img) img.style.objectFit = mode;
+};
+
+window.__setAiTapPaused = (paused) => {
+  aiTapPaused = !!paused;
+};
+
+window.__ensurePlaying = () => {
+  if (stoppedByUser) return;
+  if (MODE === 'webrtc') {
+    const v = document.getElementById('v');
+    if (v && v.srcObject && v.paused) {
+      v.play().catch(() => {});
+    }
+    emitState({});
+  }
+};
+
+window.addEventListener('beforeunload', () => {
+  if (sessionId) {
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+      fetch('/api/webrtc/stop', {
+        method: 'POST',
+        keepalive: true,
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ session_id: sessionId, client_id: 'android', force_disconnect: true })
+      }).catch(() => {});
+      sessionId = null;
+    } catch (_) {}
+  }
+  teardownPeer(true, true);
+});
+
+// Lightweight elapsed fallback only when stats watchdog is inactive (avoids 1Hz JNI bridge churn!)
+setInterval(() => { if (connectedAt > 0 && !statsTimer) emitState({}); }, 2000);
+
+if (AUTO_START) {
+  if (MODE === 'mjpeg') startMjpegMode();
+  else startWebRTC();
+} else {
+  stoppedByUser = true;
+  emitState({
+    idle: true, connectStage: 0, connected: false, connecting: false, paused: true, hasVideo: false,
+    level: 'warn', statusText: 'الكاميرا متوقفة', subText: '',
+    qualityRank: 0, qualityLabel: 'متوقفة'
+  });
+}
+</script>
+</body>
+</html>

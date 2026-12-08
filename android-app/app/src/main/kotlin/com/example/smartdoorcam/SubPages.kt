@@ -1,0 +1,9388 @@
+package com.example.smartdoorcam
+
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.MediaDataSource
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.provider.Settings
+import android.view.Surface
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Calendar
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
+
+@Immutable
+data class MediaPreviewRequest(
+    val title: String,
+    val url: String,
+    val kind: String, // "photo" or "video"
+    val fallbackUrl: String? = null
+)
+
+/**
+ * Copies sensitive encrypted bundles/tokens with Android 13+ EXTRA_IS_SENSITIVE flag so the OS
+ * hides clipboard previews on screen and suppresses keyboard/suggestion logging.
+ * Safely catches TransactionTooLargeException on huge bundles and returns false when oversized.
+ */
+fun copySensitiveToClipboard(ctx: Context, label: String, secretText: String): Boolean {
+    return try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val clip = ClipData.newPlainText(label, secretText)
+        clip.description.extras = PersistableBundle().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            } else {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+/** Reads plain text directly from Android ClipboardManager (bypasses keyboard paste length truncation!). */
+fun readTextFromClipboard(ctx: Context): String? {
+    return try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        clip.getItemAt(0)?.coerceToText(ctx)?.toString()
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+fun arabicLabelForRecording(filename: String, kind: String): String =
+    RecordingsEngine.defaultArabicLabel(filename, kind)
+
+fun launchMediaShareSheet(ctx: Context, uris: List<Uri>, allVideos: Boolean, allPhotos: Boolean): Boolean {
+    if (uris.isEmpty()) return false
+    val mime = when {
+        allVideos -> "video/*"
+        allPhotos -> "image/*"
+        else -> "*/*"
+    }
+    val intent = if (uris.size == 1) {
+        Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uris.first())
+            clipData = ClipData.newUri(ctx.contentResolver, "SmartDoorCam Media", uris.first())
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    } else {
+        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mime
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            clipData = ClipData.newUri(ctx.contentResolver, "SmartDoorCam Media", uris.first()).apply {
+                for (i in 1 until uris.size) addItem(ClipData.Item(uris[i]))
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+    val chooser = Intent.createChooser(intent, "مشاركة التسجيلات").apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (ctx !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return runCatching { ctx.startActivity(chooser); true }.getOrDefault(false)
+}
+
+@Composable
+fun PageHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    action: (@Composable () -> Unit)? = null
+) {
+    val p = LocalAppPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = p.textMain, modifier = Modifier.size(20.dp))
+                }
+            }
+            Column {
+                Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.textMain)
+                Text(subtitle, fontSize = 11.5.sp, color = p.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        action?.invoke()
+    }
+}
+
+@Composable
+fun MediaThumbnail(
+    cfg: ServerConfig,
+    url: String?,
+    isVideo: Boolean = false,
+    fallbackUrl: String? = null,
+    fallbackIsVideo: Boolean = false,
+    rejectBlankFrame: Boolean = false,
+    showVideoPlayOverlay: Boolean = true,
+    blurEffect: Boolean = false,
+    shape: Shape = RoundedCornerShape(10.dp),
+    emptyContent: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val isScrollBusy = LocalScrollBusyProvider.current
+    val normPrimary = remember(url) { url?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() } }
+    val normFallback = remember(fallbackUrl, normPrimary) {
+        fallbackUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() && it != normPrimary }
+    }
+    val hasSource = normPrimary != null || normFallback != null
+    val initialCached = remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+        // O(1) RAM cache lookup — blank-frame flag is precomputed off-main-thread inside putCachedThumb (ZERO main-thread getPixel!)
+        normPrimary?.let { k ->
+            LocalMediaStore.getCachedThumb(k)?.takeIf { !rejectBlankFrame || !LocalMediaStore.isCachedThumbBlank(k) }
+        } ?: normFallback?.let { k ->
+            LocalMediaStore.getCachedThumb(k)?.takeIf { !rejectBlankFrame || !LocalMediaStore.isCachedThumbBlank(k) }
+        }
+    }
+    var bmp by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+        mutableStateOf(initialCached)
+    }
+    var loadDone by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+        mutableStateOf(!hasSource || initialCached != null)
+    }
+    var wasInstantCacheHit by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+        mutableStateOf(initialCached != null)
+    }
+    // Track viewport disposal explicitly so fast-scrolled offscreen cards abort cleanly before mutating state
+    val inViewport = remember(normPrimary, normFallback) { java.util.concurrent.atomic.AtomicBoolean(true) }
+    DisposableEffect(normPrimary, normFallback) {
+        inViewport.set(true)
+        onDispose { inViewport.set(false) }
+    }
+    LaunchedEffect(normPrimary, normFallback, cfg.operationMode, isVideo, fallbackIsVideo, rejectBlankFrame) {
+        if (bmp != null || !hasSource) {
+            loadDone = true
+            return@LaunchedEffect
+        }
+        // Fling-bypass settle guard: if user is fast-scrolling past this card, wait briefly without recomposing;
+        // cards that leave the viewport cancel this coroutine BEFORE touching disk or AES decryption!
+        var waitedMs = 0L
+        while (isScrollBusy() && waitedMs < 140L) {
+            delay(28L)
+            waitedMs += 28L
+        }
+        if (!inViewport.get()) return@LaunchedEffect
+
+        var loaded: Bitmap? = null
+        var darkCandidate: Bitmap? = null
+        if (normPrimary != null) {
+            val primaryBmp = DoorRepository.fetchThumbnail(ctx, cfg, normPrimary, isVideo)
+            if (!inViewport.get()) return@LaunchedEffect
+            if (primaryBmp != null) {
+                val isBlank = rejectBlankFrame && (
+                    LocalMediaStore.isCachedThumbBlank(normPrimary) ||
+                    withContext(Dispatchers.Default) { LocalMediaStore.isBlankBlackBitmap(primaryBmp) }
+                )
+                if (!isBlank) {
+                    loaded = primaryBmp
+                } else {
+                    darkCandidate = primaryBmp
+                }
+            }
+        }
+        if (loaded == null && normFallback != null && inViewport.get()) {
+            val fbBmp = DoorRepository.fetchThumbnail(ctx, cfg, normFallback, fallbackIsVideo)
+            if (!inViewport.get()) return@LaunchedEffect
+            if (fbBmp != null) {
+                val isBlank = rejectBlankFrame && (
+                    LocalMediaStore.isCachedThumbBlank(normFallback) ||
+                    withContext(Dispatchers.Default) { LocalMediaStore.isBlankBlackBitmap(fbBmp) }
+                )
+                if (!isBlank) {
+                    loaded = fbBmp
+                } else if (darkCandidate == null) {
+                    darkCandidate = fbBmp
+                }
+            }
+        }
+        if (inViewport.get()) {
+            wasInstantCacheHit = false
+            bmp = loaded ?: if (!rejectBlankFrame) darkCandidate else null
+            loadDone = true
+        }
+    }
+    // Software bilinear blur fallback for Android 8–11 (API 26–30) computed off Main Thread + properly recycled
+    var displayBmp by remember(bmp, blurEffect) { mutableStateOf(bmp) }
+    LaunchedEffect(bmp, blurEffect) {
+        val raw = bmp
+        if (raw == null || !blurEffect || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            displayBmp = raw
+        } else {
+            val blurred = withContext(Dispatchers.Default) {
+                runCatching { Bitmap.createScaledBitmap(raw, 20, 12, true) }.getOrDefault(raw)
+            }
+            displayBmp = blurred
+        }
+    }
+    DisposableEffect(displayBmp, bmp) {
+        val b = displayBmp
+        val orig = bmp
+        onDispose {
+            if (b != null && b !== orig && !b.isRecycled) runCatching { b.recycle() }
+        }
+    }
+    val displayImageBitmap = remember(displayBmp) {
+        displayBmp?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
+    // Zero Animatable allocation & zero graphicsLayer alpha pass when served instantly from RAM LRU cache!
+    val animatedAlpha: State<Float>? = if (!wasInstantCacheHit) {
+        animateFloatAsState(
+            targetValue = if (displayImageBitmap != null) 1f else 0f,
+            animationSpec = AppMotion.fastEffects(),
+            label = "thumb_fade"
+        )
+    } else null
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(if (displayImageBitmap != null) Color(0xFF10151F) else p.surface2),
+        contentAlignment = Alignment.Center
+    ) {
+        if (displayImageBitmap != null) {
+            Image(
+                bitmap = displayImageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (animatedAlpha != null) Modifier.graphicsLayer { alpha = animatedAlpha.value }
+                        else Modifier
+                    )
+                    .then(
+                        if (blurEffect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(12.dp)
+                        else Modifier
+                    )
+            )
+            if (isVideo && showVideoPlayOverlay) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.56f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.72f)),
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            AppIcons.Play,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+        } else if (!loadDone) {
+            SkeletonBox(
+                modifier = Modifier.fillMaxSize(),
+                shape = shape
+            )
+        } else if (emptyContent != null) {
+            emptyContent()
+        } else {
+            Surface(
+                shape = CircleShape,
+                color = if (isVideo) p.accentEmerald.copy(alpha = 0.18f) else p.border.copy(alpha = 0.75f),
+                modifier = Modifier.size(30.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (isVideo) AppIcons.Video else AppIcons.Image,
+                        contentDescription = null,
+                        tint = if (isVideo) p.accentEmerald else p.textMuted,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun applyTextureFitMatrix(tv: TextureView, viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
+    if (viewW <= 0 || viewH <= 0 || videoW <= 0 || videoH <= 0) return
+    val viewAspect = viewW.toFloat() / viewH.toFloat()
+    val videoAspect = videoW.toFloat() / videoH.toFloat()
+    val scaleX = if (videoAspect > viewAspect) 1f else (videoAspect / viewAspect)
+    val scaleY = if (videoAspect > viewAspect) (viewAspect / videoAspect) else 1f
+    val m = Matrix()
+    m.setScale(scaleX, scaleY, viewW * 0.5f, viewH * 0.5f)
+    tv.setTransform(m)
+}
+
+@Composable
+fun MediaPreviewDialog(
+    cfg: ServerConfig,
+    req: MediaPreviewRequest,
+    onDismiss: () -> Unit,
+    onToast: (String) -> Unit = {},
+    onDeleted: () -> Unit = {},
+    onRenamed: () -> Unit = {}
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val canDeleteMedia = req.url.startsWith("/media/recordings/") || req.url.startsWith("/media/snapshots/")
+    var confirmDeleteDialog by remember(req.url) { mutableStateOf(false) }
+    var showRenameDialog by remember(req.url) { mutableStateOf(false) }
+    var renameDraft by remember(req.url) {
+        // Non-blocking O(1) RAM peek — never reads encrypted titles JSON on main thread during Dialog open!
+        val cachedTitle = LocalMediaStore.peekCachedMediaTitles()?.get(req.url)
+        mutableStateOf(cachedTitle ?: req.title.substringBefore(" — "))
+    }
+    LaunchedEffect(req.url) {
+        if (LocalMediaStore.peekCachedMediaTitles() == null) {
+            val saved = withContext(Dispatchers.IO) { LocalMediaStore.getMediaTitles(ctx)[req.url] }
+            if (!saved.isNullOrBlank()) renameDraft = saved
+        }
+    }
+    var displayTitle by remember(req.url) { mutableStateOf(req.title) }
+    var mediaRetryTick by remember(req.url) { mutableStateOf(0) }
+    var savingGallery by remember(req.url) { mutableStateOf(false) }
+    var sharingBusy by remember(req.url) { mutableStateOf(false) }
+
+    // Interactive Zoom State (identical physics to Live Fullscreen: 2-finger pinch 1x-5x, 1-finger pan, double-tap 2.6x!)
+    var expandedFullscreen by remember(req.url) { mutableStateOf(false) }
+    var stageSize by remember { mutableStateOf(IntSize.Zero) }
+    var contentAspect by remember(req.url) { mutableStateOf(16f / 9f) }
+    val zoomAnim = remember(req.url) { Animatable(1f).apply { updateBounds(lowerBound = 1f) } }
+    val panXAnim = remember(req.url) { Animatable(0f) }
+    val panYAnim = remember(req.url) { Animatable(0f) }
+
+    // Native Android MediaPlayer + TextureView state (zero WebView FBO black-screen or cookie issues!)
+    var mediaPlayerRef by remember(req.url) { mutableStateOf<MediaPlayer?>(null) }
+    var mediaDataSourceRef by remember(req.url) { mutableStateOf<MediaDataSource?>(null) }
+    var videoSurfaceRef by remember(req.url) { mutableStateOf<Surface?>(null) }
+    var textureViewRef by remember(req.url) { mutableStateOf<TextureView?>(null) }
+    val videoDisposedFlag = remember(req.url, mediaRetryTick) { AtomicBoolean(false) }
+    var videoPrepJob by remember(req.url, mediaRetryTick) { mutableStateOf<Job?>(null) }
+    var vidReady by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
+    var vidFirstFrame by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
+    var vidError by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
+    var vidPlaying by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
+    var vidMuted by remember(req.url) { mutableStateOf(false) }
+    var vidDurationSec by remember(req.url, mediaRetryTick) { mutableStateOf(0f) }
+    var vidWidthPx by remember(req.url, mediaRetryTick) { mutableStateOf(0) }
+    var vidHeightPx by remember(req.url, mediaRetryTick) { mutableStateOf(0) }
+
+    fun releaseNativeVideo() {
+        videoDisposedFlag.set(true)
+        videoPrepJob?.cancel()
+        videoPrepJob = null
+        runCatching { mediaPlayerRef?.stop() }
+        runCatching { mediaPlayerRef?.release() }
+        mediaPlayerRef = null
+        runCatching { mediaDataSourceRef?.close() }
+        mediaDataSourceRef = null
+        runCatching { videoSurfaceRef?.release() }
+        videoSurfaceRef = null
+    }
+
+    fun toggleNativeVideoPlay() {
+        val mp = mediaPlayerRef ?: return
+        if (!vidReady) return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                vidPlaying = false
+            } else {
+                mp.start()
+                vidPlaying = true
+            }
+        }
+    }
+
+    fun toggleNativeVideoMute() {
+        val next = !vidMuted
+        vidMuted = next
+        val vol = if (next) 0f else 1f
+        runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+    }
+
+    fun seekNativeVideo(sec: Float) {
+        val mp = mediaPlayerRef ?: return
+        if (!vidReady) return
+        val ms = (sec * 1000f).toInt().coerceAtLeast(0)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(ms.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                mp.seekTo(ms)
+            }
+        }
+    }
+
+    // Re-apply aspect-ratio transform cleanly when fullscreen toggles or video dimensions arrive
+    LaunchedEffect(expandedFullscreen, stageSize, vidWidthPx, vidHeightPx, textureViewRef) {
+        val tv = textureViewRef ?: return@LaunchedEffect
+        if (vidWidthPx > 0 && vidHeightPx > 0 && tv.width > 0 && tv.height > 0) {
+            applyTextureFitMatrix(tv, tv.width, tv.height, vidWidthPx, vidHeightPx)
+        }
+    }
+
+    val latestMotionScheme by rememberUpdatedState(MaterialTheme.motionScheme)
+
+    fun resetPreviewZoom(animate: Boolean = true) {
+        scope.launch {
+            if (animate) {
+                val spec = AppMotion.defaultSpatial<Float>(latestMotionScheme)
+                launch { zoomAnim.animateTo(1f, spec) }
+                launch { panXAnim.animateTo(0f, spec) }
+                launch { panYAnim.animateTo(0f, spec) }
+            } else {
+                zoomAnim.snapTo(1f)
+                panXAnim.snapTo(0f)
+                panYAnim.snapTo(0f)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = !expandedFullscreen
+        )
+    ) {
+        val dlgView = LocalView.current
+        SideEffect {
+            if (dlgView.layoutDirection != View.LAYOUT_DIRECTION_RTL) {
+                dlgView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Surface(
+            modifier = if (expandedFullscreen) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxWidth(0.95f)
+                    .clip(RoundedCornerShape(20.dp))
+            },
+            color = if (expandedFullscreen) Color.Black else p.surface,
+            border = if (expandedFullscreen) null else BorderStroke(1.dp, p.border)
+        ) {
+            Column(
+                modifier = if (expandedFullscreen) {
+                    Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(10.dp)
+                } else {
+                    Modifier.padding(14.dp)
+                },
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Header: Title + Expand Fullscreen Toggle + Close
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (req.kind == "video") AppIcons.Video else AppIcons.Image,
+                            contentDescription = if (req.kind == "video") "فيديو" else "صورة",
+                            tint = if (req.kind == "video") p.accentEmerald else p.accentBlue,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = displayTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp,
+                            color = if (expandedFullscreen) Color.White else p.textMain,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                resetPreviewZoom(animate = false)
+                                expandedFullscreen = !expandedFullscreen
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                if (expandedFullscreen) AppIcons.Minimize else AppIcons.Maximize,
+                                contentDescription = if (expandedFullscreen) "تصغير" else "ملء الشاشة",
+                                tint = if (expandedFullscreen) Color.White else p.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                            Icon(
+                                AppIcons.Close,
+                                contentDescription = "إغلاق",
+                                tint = if (expandedFullscreen) Color.White else p.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Interactive Zoomable Viewport (works identically for BOTH Photos AND Videos!)
+                val stageModifier = if (expandedFullscreen) {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 10f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black)
+                }
+
+                Box(
+                    modifier = stageModifier
+                        .clipToBounds()
+                        .onSizeChanged { stageSize = it },
+                    contentAlignment = Alignment.Center
+                ) {
+                    // Zoomable Media Layer (Photo OR Native Hardware TextureView Video)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val z = zoomAnim.value.coerceAtLeast(1f)
+                                scaleX = z
+                                scaleY = z
+                                translationX = panXAnim.value
+                                translationY = panYAnim.value
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (req.kind == "video") {
+                            var videoPoster by remember(req.url, cfg.operationMode) {
+                                mutableStateOf<Bitmap?>(LocalMediaStore.getCachedThumb(req.url.substringBefore('?').trim()))
+                            }
+                            LaunchedEffect(req.url, cfg.operationMode) {
+                                if (videoPoster == null) {
+                                    videoPoster = DoorRepository.fetchThumbnail(ctx, cfg, req.url, isVideo = true)
+                                        ?: req.fallbackUrl?.let { DoorRepository.fetchThumbnail(ctx, cfg, it, isVideo = false) }
+                                }
+                            }
+                            DisposableEffect(req.url, mediaRetryTick) {
+                                onDispose { releaseNativeVideo() }
+                            }
+                            key(req.url, mediaRetryTick) {
+                                AndroidView(
+                                    factory = { tvCtx ->
+                                        TextureView(tvCtx).apply {
+                                            textureViewRef = this
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            isOpaque = false
+                                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                                    videoDisposedFlag.set(false)
+                                                    val surface = Surface(st)
+                                                    videoSurfaceRef = surface
+                                                    videoPrepJob?.cancel()
+                                                    videoPrepJob = scope.launch {
+                                                        val src = DoorRepository.openVideoPlaybackSource(ctx, cfg, req.url)
+                                                        // Race guard: if dialog closed or surface destroyed during IO, close source immediately!
+                                                        if (videoDisposedFlag.get() || !isActive || videoSurfaceRef !== surface) {
+                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
+                                                                runCatching { src.dataSource.close() }
+                                                            }
+                                                            return@launch
+                                                        }
+                                                        if (src == null) {
+                                                            vidError = true
+                                                            return@launch
+                                                        }
+                                                        val mp = MediaPlayer()
+                                                        try {
+                                                            mp.isLooping = true
+                                                            mp.setSurface(surface)
+                                                            mp.setOnVideoSizeChangedListener { _, vw, vh ->
+                                                                if (!videoDisposedFlag.get() && vw > 0 && vh > 0) {
+                                                                    vidWidthPx = vw
+                                                                    vidHeightPx = vh
+                                                                    contentAspect = vw.toFloat() / vh.toFloat()
+                                                                    applyTextureFitMatrix(this@apply, width, height, vw, vh)
+                                                                }
+                                                            }
+                                                            mp.setOnInfoListener { _, what, _ ->
+                                                                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                                                    vidFirstFrame = true
+                                                                }
+                                                                false
+                                                            }
+                                                            mp.setOnPreparedListener { readyMp ->
+                                                                if (videoDisposedFlag.get()) {
+                                                                    runCatching { readyMp.release() }
+                                                                    return@setOnPreparedListener
+                                                                }
+                                                                val durMs = readyMp.duration
+                                                                if (durMs > 0) vidDurationSec = durMs / 1000f
+                                                                val vw = readyMp.videoWidth
+                                                                val vh = readyMp.videoHeight
+                                                                if (vw > 0 && vh > 0) {
+                                                                    vidWidthPx = vw
+                                                                    vidHeightPx = vh
+                                                                    contentAspect = vw.toFloat() / vh.toFloat()
+                                                                    applyTextureFitMatrix(this@apply, width, height, vw, vh)
+                                                                }
+                                                                val vol = if (vidMuted) 0f else 1f
+                                                                readyMp.setVolume(vol, vol)
+                                                                readyMp.start()
+                                                                vidReady = true
+                                                                vidPlaying = true
+                                                                vidFirstFrame = true
+                                                            }
+                                                            mp.setOnErrorListener { _, _, _ ->
+                                                                vidError = true
+                                                                vidPlaying = false
+                                                                true
+                                                            }
+                                                            when (src) {
+                                                                is DoorRepository.VideoPlaybackSource.LocalFile ->
+                                                                    mp.setDataSource(src.file.absolutePath)
+                                                                is DoorRepository.VideoPlaybackSource.StreamSource -> {
+                                                                    mediaDataSourceRef = src.dataSource
+                                                                    mp.setDataSource(src.dataSource)
+                                                                }
+                                                            }
+                                                            if (videoDisposedFlag.get()) {
+                                                                runCatching { mp.release() }
+                                                                if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
+                                                                    runCatching { src.dataSource.close() }
+                                                                }
+                                                                return@launch
+                                                            }
+                                                            mediaPlayerRef = mp
+                                                            mp.prepareAsync()
+                                                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                            runCatching { mp.release() }
+                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
+                                                                runCatching { src.dataSource.close() }
+                                                            }
+                                                            throw ce
+                                                        } catch (_: Exception) {
+                                                            runCatching { mp.release() }
+                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
+                                                                runCatching { src.dataSource.close() }
+                                                            }
+                                                            vidError = true
+                                                        }
+                                                    }
+                                                }
+
+                                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                                    if (vidWidthPx > 0 && vidHeightPx > 0) {
+                                                        applyTextureFitMatrix(this@apply, w, h, vidWidthPx, vidHeightPx)
+                                                    }
+                                                }
+
+                                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                    releaseNativeVideo()
+                                                    return true
+                                                }
+
+                                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                                    if (!vidFirstFrame) vidFirstFrame = true
+                                                }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            // Crisp poster while MediaPlayer prepares its very first frame (zero black flash!)
+                            val posterImageBmp = remember(videoPoster) {
+                                videoPoster?.takeIf { !it.isRecycled }?.asImageBitmap()
+                            }
+                            if (!vidFirstFrame && !vidError && posterImageBmp != null) {
+                                Image(
+                                    bitmap = posterImageBmp,
+                                    contentDescription = req.title,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            if (!vidReady && !vidError) {
+                                if (posterImageBmp != null) {
+                                    // RTL translucent shimmer sweep over poster while decoder prepares (zero spinner!)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .rtlButtonShimmer(
+                                                busy = true,
+                                                shape = RoundedCornerShape(14.dp),
+                                                highlightAlpha = 0.24f
+                                            )
+                                    )
+                                } else {
+                                    SkeletonBox(
+                                        modifier = Modifier.fillMaxSize(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        darkStage = true
+                                    )
+                                }
+                            }
+                            if (vidError) {
+                                // If video file is unavailable/deleted, gracefully show fallback snapshot if present
+                                if (posterImageBmp != null) {
+                                    Image(
+                                        bitmap = posterImageBmp,
+                                        contentDescription = req.title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .background(Color.Black.copy(alpha = 0.76f), RoundedCornerShape(12.dp))
+                                        .padding(16.dp)
+                                ) {
+                                    Icon(AppIcons.Video, contentDescription = null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(28.dp))
+                                    Text(
+                                        "تعذر تشغيل المقطع — ربما لم يكتمل الحفظ أو تم حذفه",
+                                        color = Color(0xFFFCA5A5),
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = { mediaRetryTick++ },
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.accentEmerald, contentColor = Color.White),
+                                        shape = RoundedCornerShape(999.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(AppIcons.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("إعادة المحاولة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        } else {
+                            // Instant Frame-1 preview from already-cached thumbnail while full-res bitmap loads on Dispatchers.IO!
+                            val normUrl = remember(req.url) { req.url.substringBefore('?').trim() }
+                            var bmp by remember(req.url, cfg.operationMode, mediaRetryTick) {
+                                mutableStateOf(LocalMediaStore.getCachedThumb(normUrl))
+                            }
+                            var bmpLoadDone by remember(req.url, cfg.operationMode, mediaRetryTick) { mutableStateOf(false) }
+                            var isDarkFrame by remember(req.url, cfg.operationMode, mediaRetryTick) { mutableStateOf(false) }
+                            LaunchedEffect(req.url, req.fallbackUrl, cfg.operationMode, mediaRetryTick) {
+                                bmpLoadDone = false
+                                var loaded = DoorRepository.fetchBitmap(ctx, cfg, req.url)
+                                if (loaded == null && !req.fallbackUrl.isNullOrBlank()) {
+                                    loaded = DoorRepository.fetchBitmap(ctx, cfg, req.fallbackUrl)
+                                }
+                                val darkFlag = if (loaded != null) {
+                                    withContext(Dispatchers.Default) { LocalMediaStore.isBlankBlackBitmap(loaded) }
+                                } else false
+                                bmp = loaded
+                                isDarkFrame = darkFlag
+                                bmpLoadDone = true
+                                if (loaded != null && loaded.width > 0 && loaded.height > 0) {
+                                    contentAspect = loaded.width.toFloat() / loaded.height.toFloat()
+                                }
+                            }
+                            val photoImageBmp = remember(bmp) {
+                                bmp?.takeIf { !it.isRecycled }?.asImageBitmap()
+                            }
+                            if (photoImageBmp != null) {
+                                Image(
+                                    bitmap = photoImageBmp,
+                                    contentDescription = req.title,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (isDarkFrame) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Color.Black.copy(alpha = 0.72f),
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                                        modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                                    ) {
+                                        Text(
+                                            "صورة مظلمة من الكاميرا",
+                                            color = Color(0xFFFDE68A),
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            } else if (bmpLoadDone) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(16.dp)
+                                ) {
+                                    Icon(AppIcons.Image, contentDescription = null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(30.dp))
+                                    Text(
+                                        "الصورة غير متوفرة — ربما تم حذفها من التسجيلات",
+                                        color = Color(0xFFFCA5A5),
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = { mediaRetryTick++ },
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.accentEmerald, contentColor = Color.White),
+                                        shape = RoundedCornerShape(999.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(AppIcons.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("إعادة المحاولة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            } else {
+                                SkeletonBox(
+                                    modifier = Modifier.fillMaxSize(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    darkStage = true
+                                )
+                            }
+                        }
+                    }
+
+                    // Interactive Gesture Overlay: 2-Finger Pinch-to-Zoom (1x-5x) + 1-Finger Pan + Double-Tap Zoom (2.6x)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(req.url, stageSize, contentAspect) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    var pastSlop = false
+                                    var totalPan = Offset.Zero
+                                    val touchSlop = viewConfiguration.touchSlop
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val pressedCount = event.changes.count { it.pressed }
+                                        if (pressedCount >= 2) {
+                                            val zoomChange = event.calculateZoom()
+                                            val panChange = event.calculatePan()
+                                            val centroid = event.calculateCentroid(useCurrent = false)
+                                            if (zoomChange != 1f || panChange != Offset.Zero) {
+                                                val (newScale, cx, cy) = MediaZoomMath.computePinchZoom(
+                                                    oldScale = zoomAnim.value,
+                                                    zoomChange = zoomChange,
+                                                    panX = panXAnim.value,
+                                                    panY = panYAnim.value,
+                                                    panChangeX = panChange.x,
+                                                    panChangeY = panChange.y,
+                                                    centroidX = centroid.x,
+                                                    centroidY = centroid.y,
+                                                    boxW = stageSize.width.toFloat(),
+                                                    boxH = stageSize.height.toFloat(),
+                                                    contentAspect = contentAspect
+                                                )
+                                                scope.launch {
+                                                    zoomAnim.snapTo(newScale)
+                                                    panXAnim.snapTo(cx)
+                                                    panYAnim.snapTo(cy)
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } else if (pressedCount == 1 && zoomAnim.value > 1.02f) {
+                                            val panChange = event.calculatePan()
+                                            totalPan += panChange
+                                            if (!pastSlop && hypot(totalPan.x, totalPan.y) > touchSlop) {
+                                                pastSlop = true
+                                            }
+                                            if (pastSlop && panChange != Offset.Zero) {
+                                                val (cx, cy) = MediaZoomMath.clampPan(
+                                                    px = panXAnim.value + panChange.x,
+                                                    py = panYAnim.value + panChange.y,
+                                                    scale = zoomAnim.value,
+                                                    boxW = stageSize.width.toFloat(),
+                                                    boxH = stageSize.height.toFloat(),
+                                                    contentAspect = contentAspect
+                                                )
+                                                scope.launch {
+                                                    panXAnim.snapTo(cx)
+                                                    panYAnim.snapTo(cy)
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            }
+                            .pointerInput(req.url, stageSize, contentAspect) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (req.kind == "video") {
+                                            toggleNativeVideoPlay()
+                                        }
+                                    },
+                                    onDoubleTap = { tapOffset ->
+                                        val (targetScale, cx, cy) = MediaZoomMath.computeDoubleTapZoom(
+                                            oldScale = zoomAnim.value,
+                                            tapX = tapOffset.x,
+                                            tapY = tapOffset.y,
+                                            boxW = stageSize.width.toFloat(),
+                                            boxH = stageSize.height.toFloat(),
+                                            contentAspect = contentAspect
+                                        )
+                                        scope.launch {
+                                            val spec = AppMotion.defaultSpatial<Float>(latestMotionScheme)
+                                            launch { zoomAnim.animateTo(targetScale, spec) }
+                                            launch { panXAnim.animateTo(cx, spec) }
+                                            launch { panYAnim.animateTo(cy, spec) }
+                                        }
+                                    }
+                                )
+                            }
+                    )
+
+                    // Isolated Zoom Level Pill + Hint (ZERO root dialog recomposition during 60/120fps pinch/zoom!)
+                    MediaPreviewZoomOverlay(
+                        zoomAnim = zoomAnim,
+                        onReset = { resetPreviewZoom(animate = true) }
+                    )
+                }
+
+                // Isolated Native Video Playback Controls Strip (7fps ticks NEVER recompose TextureView or Dialog!)
+                if (req.kind == "video") {
+                    if (!vidReady && !vidError) {
+                        VideoControlsBarSkeleton(darkStage = expandedFullscreen)
+                    } else {
+                        MediaPreviewVideoControlsBar(
+                            mediaPlayerProvider = { mediaPlayerRef },
+                            vidReady = vidReady,
+                            vidPlaying = vidPlaying,
+                            vidMuted = vidMuted,
+                            vidDurationSec = vidDurationSec,
+                            expandedFullscreen = expandedFullscreen,
+                            onPlayingSynced = { vidPlaying = it },
+                            onTogglePlay = { toggleNativeVideoPlay() },
+                            onSeek = { seekNativeVideo(it) },
+                            onToggleMute = { toggleNativeVideoMute() }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (savingGallery) return@Button
+                            savingGallery = true
+                            scope.launch {
+                                try {
+                                    val (_, msg) = DoorRepository.exportMediaToGallery(ctx, cfg, req.url, req.kind == "video")
+                                    onToast(msg)
+                                } finally {
+                                    savingGallery = false
+                                }
+                            }
+                        },
+                        enabled = !savingGallery,
+                        colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                        shape = RoundedCornerShape(11.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .rtlButtonShimmer(busy = savingGallery, shape = RoundedCornerShape(11.dp))
+                    ) {
+                        Icon(AppIcons.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (savingGallery) "جاري الحفظ..." else "حفظ بالمعرض", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                    if (canDeleteMedia) {
+                        OutlinedButton(
+                            onClick = { showRenameDialog = true },
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(1.dp, p.borderStrong),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Icon(AppIcons.Edit, contentDescription = "إعادة تسمية", tint = if (expandedFullscreen) Color.White else p.textMain, modifier = Modifier.size(16.dp))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (sharingBusy) return@OutlinedButton
+                                sharingBusy = true
+                                scope.launch {
+                                    try {
+                                        val fname = req.url.substringAfterLast('/')
+                                        val folder = if (req.kind == "video") "recordings" else "snapshots"
+                                        val item = RecordingItem(fname, folder, req.kind, req.url, 0L, "", 0L)
+                                        val uris = DoorRepository.prepareShareUris(ctx, cfg, listOf(item))
+                                        if (!launchMediaShareSheet(ctx, uris, req.kind == "video", req.kind != "video")) {
+                                            onToast("تعذر تجهيز الملف للمشاركة")
+                                        }
+                                    } finally {
+                                        sharingBusy = false
+                                    }
+                                }
+                            },
+                            enabled = !sharingBusy,
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(1.dp, p.borderStrong),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .rtlButtonShimmer(busy = sharingBusy, shape = RoundedCornerShape(11.dp))
+                        ) {
+                            Icon(AppIcons.Share, contentDescription = "مشاركة", tint = if (expandedFullscreen) Color.White else p.textMain, modifier = Modifier.size(16.dp))
+                        }
+                        OutlinedButton(
+                            onClick = { confirmDeleteDialog = true },
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Icon(AppIcons.Trash, contentDescription = "حذف", tint = p.dangerRed, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    if (showRenameDialog) {
+        var renamingNow by remember { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "إعادة تسمية اللقطة",
+            icon = AppIcons.Edit,
+            iconTint = p.accentBlue,
+            confirmBusy = renamingNow,
+            onDismiss = { if (!renamingNow) showRenameDialog = false },
+            confirmLabel = if (renamingNow) "جاري الحفظ..." else "حفظ الاسم",
+            onConfirm = {
+                if (renamingNow) return@SmartActionDialog
+                renamingNow = true
+                val draftNow = renameDraft
+                scope.launch {
+                    try {
+                        val (ok, msg) = DoorRepository.renameMedia(ctx, req.url, draftNow)
+                        onToast(msg)
+                        if (ok) {
+                            val clean = RecordingsEngine.sanitizeCustomTitle(draftNow)
+                            val suffix = displayTitle.substringAfter(" — ", "")
+                            val baseTitle = clean.ifBlank {
+                                RecordingsEngine.defaultArabicLabel(req.url.substringAfterLast('/'), req.kind)
+                            }
+                            displayTitle = if (suffix.isNotEmpty()) "$baseTitle — $suffix" else baseTitle
+                            onRenamed()
+                        }
+                        showRenameDialog = false
+                    } finally {
+                        renamingNow = false
+                    }
+                }
+            }
+        ) {
+            OutlinedTextField(
+                value = renameDraft,
+                onValueChange = { if (it.length <= 80) renameDraft = it },
+                label = { Text("الاسم الجديد") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "${renameDraft.length}/80 • اتركه فارغاً لاستعادة الاسم الافتراضي",
+                fontSize = 11.sp,
+                color = p.textMuted
+            )
+        }
+    }
+
+    if (confirmDeleteDialog) {
+        var deletingMediaNow by remember { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "تأكيد الحذف",
+            icon = AppIcons.ShieldAlert,
+            isDanger = true,
+            confirmBusy = deletingMediaNow,
+            bodyText = "هل أنت متأكد من حذف هذا الملف نهائياً؟",
+            onDismiss = { if (!deletingMediaNow) confirmDeleteDialog = false },
+            confirmLabel = if (deletingMediaNow) "جاري الحذف..." else "حذف",
+            onConfirm = {
+                if (deletingMediaNow) return@SmartActionDialog
+                deletingMediaNow = true
+                scope.launch {
+                    try {
+                        val ok = DoorRepository.deleteMedia(ctx, cfg, req.url)
+                        if (ok) {
+                            confirmDeleteDialog = false
+                            onToast("تم حذف الملف بنجاح")
+                            onDeleted()
+                            onDismiss()
+                        } else {
+                            confirmDeleteDialog = false
+                            onToast("تعذر حذف الملف")
+                        }
+                    } finally {
+                        deletingMediaNow = false
+                    }
+                }
+            }
+        )
+    }
+}
+
+// ==================== SHARED BOTTOM FLOATING MULTI-SELECT BAR ====================
+@Composable
+private fun FloatingSelectionDock(
+    visible: Boolean,
+    selectedCount: Int,
+    totalCount: Int,
+    allSelected: Boolean,
+    bottomClearance: Dp,
+    onToggleSelectAll: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit
+) {
+    val p = LocalAppPalette.current
+    AnimatedVisibility(
+        visible = visible,
+        enter = AppMotion.bottomSheetEnter(extraTravelPx = 32),
+        exit = AppMotion.bottomSheetExit(extraTravelPx = 32),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, bottom = bottomClearance)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = p.surface,
+            border = BorderStroke(1.2.dp, p.accentEmerald.copy(alpha = 0.65f)),
+            shadowElevation = if (p.isDark) 4.dp else 10.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = onExit,
+                            shape = CircleShape,
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.Close, contentDescription = "إلغاء التحديد", tint = p.textMain, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                        Text(
+                            text = "المحدد: $selectedCount من $totalCount",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp,
+                            color = p.textMain
+                        )
+                    }
+                    Surface(
+                        onClick = onToggleSelectAll,
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (allSelected) p.activePill else p.surface2,
+                        border = BorderStroke(1.dp, if (allSelected) Color.Transparent else p.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                AppIcons.CheckSquare,
+                                contentDescription = null,
+                                tint = if (allSelected) p.activePillText else p.textMain,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (allSelected) "إلغاء الكل" else "تحديد الكل",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (allSelected) p.activePillText else p.textMain
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    content = actions
+                )
+            }
+        }
+    }
+}
+
+// ==================== SHARED CLEAN SEARCH & CALENDAR BAR ====================
+@Composable
+private fun LibrarySearchAndCalendarBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    calendarActive: Boolean,
+    calendarBadge: String,
+    onOpenCalendar: () -> Unit,
+    onClearCalendar: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = { Text(placeholder, fontSize = 12.sp, color = p.textSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp)) },
+            trailingIcon = if (query.isNotEmpty()) {
+                {
+                    IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(28.dp)) {
+                        Icon(AppIcons.Close, contentDescription = "مسح البحث", tint = p.textMuted, modifier = Modifier.size(14.dp))
+                    }
+                }
+            } else null,
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            textStyle = LocalTextStyle.current.copy(fontSize = 12.5.sp, color = p.textMain),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = p.surface,
+                unfocusedContainerColor = p.surface,
+                focusedBorderColor = p.accentEmerald,
+                unfocusedBorderColor = p.border
+            ),
+            modifier = Modifier.weight(1f).heightIn(min = 46.dp)
+        )
+
+        Surface(
+            onClick = onOpenCalendar,
+            shape = RoundedCornerShape(14.dp),
+            color = if (calendarActive) p.accentEmerald else p.surface,
+            border = BorderStroke(1.dp, if (calendarActive) Color.Transparent else p.border),
+            modifier = Modifier.height(48.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    AppIcons.Calendar,
+                    contentDescription = "التقويم",
+                    tint = if (calendarActive) Color.White else p.textMain,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (calendarActive) calendarBadge else "التقويم",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (calendarActive) Color.White else p.textMain,
+                    maxLines = 1
+                )
+                if (calendarActive) {
+                    Surface(
+                        onClick = onClearCalendar,
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.22f),
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                AppIcons.Close,
+                                contentDescription = "إلغاء التاريخ",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== PAGE 2: PROFESSIONAL EVENTS LOG ====================
+@Immutable
+private data class EventsViewSnapshot(
+    val ready: Boolean = false,
+    val isFiltering: Boolean = false,
+    val lastFilterKey: String = "",
+    val filteredEvents: List<DoorEventItem> = emptyList(),
+    val pageWindow: EventsPageWindow = EventsPageWindow(emptyList(), 0, 0, 0, false),
+    val daySections: List<DayEventSection> = emptyList()
+)
+
+@Immutable
+private data class EventsSummarySnapshot(
+    val dayCounts: Map<String, Int> = emptyMap(),
+    val todaySus: Int = 0,
+    val todayUnk: Int = 0,
+    val todayKnw: Int = 0,
+    val todayDoor: Int = 0,
+    val suspiciousCount: Int = 0,
+    val unknownFaceCount: Int = 0,
+    val knownFaceCount: Int = 0,
+    val doorCount: Int = 0,
+    val mediaCount: Int = 0
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun EventsPage(
+    cfg: ServerConfig,
+    events: List<DoorEventItem>,
+    faces: List<FaceItem> = emptyList(),
+    nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    topPad: Dp,
+    bottomPad: Dp,
+    dockPromptClearance: Dp = 88.dp,
+    navOnTop: Boolean = false,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onRefresh: () -> Unit,
+    onPreview: (MediaPreviewRequest) -> Unit,
+    onOpenPersonProfile: (String) -> Unit = {},
+    onToast: (String) -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var categoryFilter by remember { mutableStateOf("all") }
+    var dateRange by remember { mutableStateOf(DateRangeFilter.ALL) }
+    var selectedDayKey by remember { mutableStateOf<String?>(null) }
+    var timeOfDay by remember { mutableStateOf(TimeOfDayFilter.ALL) }
+    var sortMode by remember { mutableStateOf(EventsSort.NEWEST) }
+    var groupByDay by remember { mutableStateOf(true) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showCalendarDialog by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+
+    // True incremental Lazy Loading: loads 12 events at a time and auto-expands with bottom RTL Shimmer!
+    var visibleLimit by remember { mutableIntStateOf(EventsEngine.DEFAULT_PAGE_SIZE) }
+
+    // Multi-selection & batch actions state
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var busyActionText by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteEvents by remember { mutableStateOf<List<DoorEventItem>>(emptyList()) }
+    var promoteUnknownEvent by remember { mutableStateOf<DoorEventItem?>(null) }
+    var mergeUnknownEvent by remember { mutableStateOf<DoorEventItem?>(null) }
+    var correctPersonEvent by remember { mutableStateOf<DoorEventItem?>(null) }
+    var pendingSuggestionsMap by remember { mutableStateOf<Map<String, FaceLearningSuggestion>>(emptyMap()) }
+    var busySuggestionId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(events, faces) {
+        val list = DoorRepository.getLearningSuggestions(ctx, cfg)
+        pendingSuggestionsMap = list.associateBy { it.id }
+    }
+
+    // Prune removed event IDs when list refreshes
+    LaunchedEffect(events) {
+        val valid = events.map { it.id }.toHashSet()
+        val pruned = selectedIds.filter { it in valid }.toSet()
+        if (pruned.size != selectedIds.size) selectedIds = pruned
+    }
+
+    // Reset lazy page window whenever filter/sort/search changes
+    LaunchedEffect(categoryFilter, dateRange, selectedDayKey, timeOfDay, searchQuery, sortMode) {
+        visibleLimit = EventsEngine.DEFAULT_PAGE_SIZE
+    }
+
+    var debouncedQuery by remember { mutableStateOf(searchQuery) }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank()) {
+            debouncedQuery = ""
+        } else {
+            delay(180L)
+            debouncedQuery = searchQuery
+        }
+    }
+    val filterTimeKey = remember(nowEpochSec, dateRange) {
+        if (dateRange == DateRangeFilter.ALL) 0L else (nowEpochSec / 3600L) * 3600L
+    }
+
+    val todayDayKey = remember(nowEpochSec / 3600L) { RecordingsEngine.offsetDayKey(nowEpochSec, 0) }
+    var summarySnap by remember { mutableStateOf(EventsSummarySnapshot()) }
+    LaunchedEffect(events, todayDayKey) {
+        summarySnap = withContext(Dispatchers.Default) {
+            val dCounts = EventsEngine.countByDay(events)
+            var tSus = 0; var tUnk = 0; var tKnw = 0; var tDr = 0
+            var cSus = 0; var cUnk = 0; var cKnw = 0; var cDr = 0; var cMed = 0
+            for (ev in events) {
+                val isSus = EventsEngine.matchesCategory(ev, "suspicious")
+                val isUnk = EventsEngine.matchesCategory(ev, "face_unknown")
+                val isKnw = EventsEngine.matchesCategory(ev, "face_known")
+                val isDr = EventsEngine.matchesCategory(ev, "door")
+                if (isSus) cSus++
+                if (isUnk) cUnk++
+                if (isKnw) cKnw++
+                if (isDr) cDr++
+                if (EventsEngine.hasMedia(ev)) cMed++
+                if (RecordingsEngine.dayKeyFor(0L, ev.timestamp) == todayDayKey) {
+                    if (isSus) tSus++
+                    if (isUnk) tUnk++
+                    if (isKnw) tKnw++
+                    if (isDr) tDr++
+                }
+            }
+            EventsSummarySnapshot(
+                dayCounts = dCounts,
+                todaySus = tSus,
+                todayUnk = tUnk,
+                todayKnw = tKnw,
+                todayDoor = tDr,
+                suspiciousCount = cSus,
+                unknownFaceCount = cUnk,
+                knownFaceCount = cKnw,
+                doorCount = cDr,
+                mediaCount = cMed
+            )
+        }
+    }
+    val dayCounts = summarySnap.dayCounts
+    val todayStats = remember(summarySnap) {
+        intArrayOf(summarySnap.todaySus, summarySnap.todayUnk, summarySnap.todayKnw, summarySnap.todayDoor)
+    }
+    val suspiciousCount = summarySnap.suspiciousCount
+    val unknownFaceCount = summarySnap.unknownFaceCount
+    val knownFaceCount = summarySnap.knownFaceCount
+    val doorCount = summarySnap.doorCount
+    val mediaCount = summarySnap.mediaCount
+
+    // 1) Off-thread Filter + Sort ONLY when source/filters change (NEVER re-sorts during infinite scroll!)
+    var eventsFilterReady by remember { mutableStateOf(false) }
+    var eventsIsFiltering by remember { mutableStateOf(false) }
+    var eventsLastFilterKey by remember { mutableStateOf("") }
+    var filteredEvents by remember { mutableStateOf<List<DoorEventItem>>(emptyList()) }
+    // Category & Role Filter Chips (all off-main-thread!)
+    var knownRoleFilter by remember { mutableStateOf("الكل") }
+    val eventRoleOptions = remember(events) { FaceRoles.collectEventRoleFilters(events) }
+    LaunchedEffect(categoryFilter) {
+        if (categoryFilter != "face_known") knownRoleFilter = "الكل"
+    }
+    LaunchedEffect(events, categoryFilter, knownRoleFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
+        val nextKey = "$categoryFilter|$knownRoleFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode"
+        if (eventsFilterReady && eventsLastFilterKey != nextKey && events.size > 24) {
+            eventsIsFiltering = true
+        }
+        val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        val filtered = withContext(Dispatchers.Default) {
+            val base = EventsEngine.filterAndSort(
+                events, categoryFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, snapNow
+            )
+            if (categoryFilter == "face_known" && knownRoleFilter != "الكل") {
+                base.filter { FaceRoles.extractRoleFromKnownEvent(it) == knownRoleFilter }
+            } else {
+                base
+            }
+        }
+        filteredEvents = filtered
+        eventsLastFilterKey = nextKey
+        eventsIsFiltering = false
+        eventsFilterReady = true
+    }
+
+    // 2) Fast O(k) Off-thread Pagination + Day Grouping slice when visibleLimit or groupByDay changes
+    var eventsViewState by remember { mutableStateOf(EventsViewSnapshot()) }
+    LaunchedEffect(filteredEvents, visibleLimit, groupByDay, eventsFilterReady) {
+        if (!eventsFilterReady) return@LaunchedEffect
+        val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        val computed = withContext(Dispatchers.Default) {
+            val win = EventsEngine.paginate(filteredEvents, visibleLimit, EventsEngine.DEFAULT_PAGE_SIZE)
+            val sections = if (groupByDay) EventsEngine.groupByDay(win.visibleItems, snapNow) else emptyList()
+            EventsViewSnapshot(
+                ready = true,
+                isFiltering = false,
+                lastFilterKey = eventsLastFilterKey,
+                filteredEvents = filteredEvents,
+                pageWindow = win,
+                daySections = sections
+            )
+        }
+        eventsViewState = computed
+    }
+
+    val pageWindow = eventsViewState.pageWindow
+    val daySections = eventsViewState.daySections
+
+    // Automatic incremental infinite-scroll load-more with bottom RTL Shimmer placeholders (+12 per batch, cancellation-safe!)
+    val shouldLoadMoreEvents by remember(pageWindow.hasMore, visibleLimit, eventsViewState.ready) {
+        derivedStateOf {
+            val totalLoaded = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            eventsViewState.ready && pageWindow.hasMore && totalLoaded > 0 && lastVisible >= totalLoaded - 4
+        }
+    }
+    LaunchedEffect(shouldLoadMoreEvents, visibleLimit, filteredEvents.size) {
+        if (!shouldLoadMoreEvents) return@LaunchedEffect
+        delay(85L)
+        val next = (visibleLimit + EventsEngine.DEFAULT_PAGE_SIZE).coerceAtMost(filteredEvents.size)
+        if (next > visibleLimit) visibleLimit = next
+    }
+
+    val showJumpTop by remember { derivedStateOf { listState.firstVisibleItemIndex >= 4 } }
+    val hasActiveFilters = categoryFilter != "all" || dateRange != DateRangeFilter.ALL ||
+        timeOfDay != TimeOfDayFilter.ALL || searchQuery.isNotBlank() || sortMode != EventsSort.NEWEST
+
+    val selectedEventsList = remember(events, selectedIds) {
+        val byId = events.associateBy { it.id }
+        selectedIds.mapNotNull { byId[it] }
+    }
+    val selectedMediaRecordings = remember(selectedEventsList) {
+        selectedEventsList.mapNotNull { ev ->
+            val u = EventsEngine.primaryMediaUrl(ev) ?: return@mapNotNull null
+            val k = EventsEngine.primaryMediaKind(ev)
+            val fname = u.substringBefore('?').substringAfterLast('/')
+            val folder = if (k == "video") "recordings" else "snapshots"
+            RecordingItem(fname, folder, k, u, 0L, ev.timestamp, 0L, customTitle = ev.title)
+        }.distinctBy { it.url }
+    }
+    val allFilteredSelected = remember(filteredEvents, selectedIds) {
+        filteredEvents.isNotEmpty() && filteredEvents.all { it.id in selectedIds }
+    }
+
+    val selectionDockBottom = if (navOnTop) 14.dp else dockPromptClearance
+    val effectiveListBottomPad = if (selectionMode) (selectionDockBottom + 144.dp).coerceAtLeast(bottomPad) else bottomPad
+
+    fun toggleSelectId(id: String) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
+
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedIds = emptySet()
+    }
+
+    fun runExportSelectedMedia() {
+        val mediaItems = selectedMediaRecordings
+        if (mediaItems.isEmpty() || busyActionText != null) return
+        busyActionText = "جاري حفظ ${mediaItems.size} في المعرض..."
+        scope.launch {
+            try {
+                if (mediaItems.size == 1) {
+                    val item = mediaItems.first()
+                    val (_, msg) = DoorRepository.exportMediaToGallery(ctx, cfg, item.url, item.kind == "video")
+                    onToast(msg)
+                } else {
+                    val (okCount, failCount) = DoorRepository.exportMediaBatchToGallery(ctx, cfg, mediaItems)
+                    onToast(
+                        if (failCount == 0) "تم حفظ $okCount عنصر في المعرض بنجاح"
+                        else "تم حفظ $okCount عنصر وتعذر $failCount"
+                    )
+                }
+            } finally {
+                busyActionText = null
+            }
+        }
+    }
+
+    fun runShareSelectedMedia() {
+        val mediaItems = selectedMediaRecordings
+        if (mediaItems.isEmpty() || busyActionText != null) return
+        busyActionText = "جاري تجهيز المشاركة..."
+        scope.launch {
+            try {
+                val uris = DoorRepository.prepareShareUris(ctx, cfg, mediaItems)
+                val allVids = mediaItems.all { it.kind == "video" }
+                val allPhotos = mediaItems.all { it.kind != "video" }
+                if (!launchMediaShareSheet(ctx, uris, allVids, allPhotos)) {
+                    onToast("تعذر تجهيز الملفات للمشاركة")
+                }
+            } finally {
+                busyActionText = null
+            }
+        }
+    }
+
+    fun openEventPreview(e: DoorEventItem) {
+        val u = EventsEngine.primaryMediaUrl(e) ?: return
+        val k = EventsEngine.primaryMediaKind(e)
+        val ep = TimeFormatters.resolveEpochSec(0L, e.timestamp)
+        val full12 = TimeFormatters.format12HourFull(e.timestamp, ep)
+        val fb = if (k == "video") e.snapshotUrl?.takeIf { it.isNotBlank() && it != u } else null
+        onPreview(MediaPreviewRequest("${e.title} — $full12", u, k, fallbackUrl = fb))
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 14.dp, top = topPad),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // 1) CLEAN HEADER WITH MULTI-SELECT TOGGLE + REFRESH
+            val showEventsSkeleton = !eventsViewState.ready || eventsIsFiltering || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && events.isEmpty())
+            PageHeader(
+                icon = AppIcons.Bell,
+                title = "الأحداث والتنبيهات",
+                subtitle = if (showEventsSkeleton) "جاري تحميل السجل..." else "${filteredEvents.size} حدث • $mediaCount بوسائط${if (suspiciousCount > 0) " • $suspiciousCount تنبيه مهم" else ""}",
+                action = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (filteredEvents.isNotEmpty() || selectionMode) {
+                            Surface(
+                                onClick = {
+                                    if (selectionMode) exitSelectionMode() else selectionMode = true
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selectionMode) p.accentEmerald else p.surface,
+                                border = BorderStroke(1.dp, if (selectionMode) Color.Transparent else p.border)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        if (selectionMode) AppIcons.Check else AppIcons.CheckSquare,
+                                        contentDescription = "تحديد متعدد",
+                                        tint = if (selectionMode) Color.White else p.textMain,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        if (selectionMode) "إنهاء" else "تحديد",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selectionMode) Color.White else p.textMain
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            )
+
+            // Busy progress banner (batch export / share / delete — RTL shimmer sweep, zero spinner)
+            if (busyActionText != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = p.accentEmerald.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .rtlButtonShimmer(busy = true, shape = RoundedCornerShape(10.dp), highlightAlpha = 0.24f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(AppIcons.Activity, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(14.dp))
+                        Text(busyActionText!!, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.accentEmerald)
+                    }
+                }
+            }
+
+            // 1B) COMPACT DAILY SECURITY SUMMARY STRIP (tap any metric to filter Today + Category)
+            if (!showEventsSkeleton && events.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = p.surface,
+                    border = BorderStroke(1.dp, p.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val metrics = listOf(
+                            Triple("suspicious", "مشبوه", todayStats[0] to p.dangerRed),
+                            Triple("face_unknown", "مجهول", todayStats[1] to p.warnAmber),
+                            Triple("face_known", "معروف", todayStats[2] to p.accentEmerald),
+                            Triple("door", "الباب", todayStats[3] to p.accentBlue)
+                        )
+                        metrics.forEach { (catKey, label, countAndColor) ->
+                            val (cnt, accent) = countAndColor
+                            val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
+                            val tint = if (cnt > 0 || isSelectedToday) accent else p.textMuted
+                            Surface(
+                                onClick = {
+                                    if (isSelectedToday) {
+                                        categoryFilter = "all"
+                                        dateRange = DateRangeFilter.ALL
+                                    } else {
+                                        categoryFilter = catKey
+                                        dateRange = DateRangeFilter.TODAY
+                                        selectedDayKey = null
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelectedToday) accent.copy(alpha = 0.14f) else p.surface2,
+                                border = BorderStroke(1.dp, if (isSelectedToday) accent.copy(alpha = 0.45f) else Color.Transparent),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(vertical = 5.dp, horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "$cnt",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = tint,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "$label اليوم",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isSelectedToday) tint else p.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) CLEAN SEARCH + CALENDAR BAR
+            val calendarActive = dateRange == DateRangeFilter.SPECIFIC_DAY && !selectedDayKey.isNullOrBlank()
+            LibrarySearchAndCalendarBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "ابحث في الأحداث أو التاريخ أو الوقت...",
+                calendarActive = calendarActive,
+                calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
+                onOpenCalendar = { showCalendarDialog = true },
+                onClearCalendar = {
+                    selectedDayKey = null
+                    dateRange = DateRangeFilter.ALL
+                }
+            )
+
+            // 3) CATEGORY PILLS (SINGLE CLEAN SCROLLABLE ROW WITH COUNTS)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(
+                    Triple("all", "الكل (${events.size})", null),
+                    Triple("suspicious", "مشبوه ($suspiciousCount)", AppIcons.ShieldAlert),
+                    Triple("face_unknown", "مجهولون ($unknownFaceCount)", AppIcons.FaceScan),
+                    Triple("face_known", "معروفون ($knownFaceCount)", AppIcons.Check),
+                    Triple("door", "الباب ($doorCount)", AppIcons.LockOpen),
+                    Triple("media", "بوسائط ($mediaCount)", AppIcons.Film)
+                ).forEach { (key, lbl, ic) ->
+                    val active = categoryFilter == key
+                    Surface(
+                        onClick = { categoryFilter = key },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (active) p.activePill else p.surface,
+                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (ic != null) {
+                                Icon(
+                                    imageVector = ic,
+                                    contentDescription = null,
+                                    tint = if (active) p.activePillText else when (key) {
+                                        "suspicious" -> p.dangerRed
+                                        "face_unknown" -> p.warnAmber
+                                        "face_known" -> p.accentBlue
+                                        "door" -> p.accentEmerald
+                                        else -> p.textMuted
+                                    },
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Text(
+                                text = lbl,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) p.activePillText else p.textMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (categoryFilter == "face_known" && eventRoleOptions.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    eventRoleOptions.forEach { roleOpt ->
+                        val activeRole = knownRoleFilter == roleOpt
+                        Surface(
+                            onClick = { knownRoleFilter = roleOpt },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (activeRole) p.accentBlue else p.surface,
+                            border = BorderStroke(1.dp, if (activeRole) Color.Transparent else p.border)
+                        ) {
+                            Text(
+                                text = roleOpt,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (activeRole) Color.White else p.textMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4) SIMPLIFIED SINGLE-ROW SORT + DATE + DAY/NIGHT + GROUPING BAR
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Clean 1-tap Sort Dropdown Pill
+                Box {
+                    val sortActive = sortMode != EventsSort.NEWEST
+                    Surface(
+                        onClick = { showSortMenu = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (sortActive) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
+                        border = BorderStroke(1.dp, if (sortActive) p.accentEmerald.copy(alpha = 0.6f) else p.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(AppIcons.Sliders, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.5.dp))
+                            Text(
+                                text = sortMode.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sortActive) p.accentEmerald else p.textMain
+                            )
+                            Icon(AppIcons.ChevronDown, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false },
+                        containerColor = p.surface
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            Column {
+                                EventsSort.entries.forEach { sm ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                sm.label,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (sortMode == sm) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (sortMode == sm) p.accentEmerald else p.textMain
+                                            )
+                                        },
+                                        trailingIcon = if (sortMode == sm) {
+                                            { Icon(AppIcons.Check, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(15.dp)) }
+                                        } else null,
+                                        onClick = {
+                                            sortMode = sm
+                                            showSortMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Quick date range pills (tap active chip to clear back to All)
+                listOf(
+                    DateRangeFilter.TODAY,
+                    DateRangeFilter.YESTERDAY,
+                    DateRangeFilter.LAST_7_DAYS
+                ).forEach { range ->
+                    val active = dateRange == range
+                    Surface(
+                        onClick = {
+                            if (active) {
+                                dateRange = DateRangeFilter.ALL
+                                selectedDayKey = null
+                            } else {
+                                dateRange = range
+                                selectedDayKey = null
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
+                        border = BorderStroke(1.dp, if (active) p.accentEmerald.copy(alpha = 0.6f) else p.border)
+                    ) {
+                        Text(
+                            text = range.label,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) p.accentEmerald else p.textMuted,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                        )
+                    }
+                }
+
+                // Day/Night quick filter cycler
+                val todIcon = when (timeOfDay) {
+                    TimeOfDayFilter.DAY -> AppIcons.Sun
+                    TimeOfDayFilter.NIGHT -> AppIcons.Moon
+                    TimeOfDayFilter.ALL -> AppIcons.Clock
+                }
+                val todActive = timeOfDay != TimeOfDayFilter.ALL
+                Surface(
+                    onClick = {
+                        timeOfDay = when (timeOfDay) {
+                            TimeOfDayFilter.ALL -> TimeOfDayFilter.DAY
+                            TimeOfDayFilter.DAY -> TimeOfDayFilter.NIGHT
+                            TimeOfDayFilter.NIGHT -> TimeOfDayFilter.ALL
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (todActive) p.accentBlue.copy(alpha = 0.14f) else p.surface,
+                    border = BorderStroke(1.dp, if (todActive) p.accentBlue.copy(alpha = 0.55f) else p.border)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(todIcon, contentDescription = null, tint = if (todActive) p.accentBlue else p.textMuted, modifier = Modifier.size(12.5.dp))
+                        Text(
+                            text = if (todActive) timeOfDay.label else "الوقت",
+                            fontSize = 11.sp,
+                            fontWeight = if (todActive) FontWeight.Bold else FontWeight.Medium,
+                            color = if (todActive) p.accentBlue else p.textMuted
+                        )
+                    }
+                }
+
+                // Group by Day toggle
+                Surface(
+                    onClick = { groupByDay = !groupByDay },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (groupByDay) p.surface2 else Color.Transparent,
+                    border = BorderStroke(1.dp, if (groupByDay) p.borderStrong else p.border)
+                ) {
+                    Text(
+                        text = "بالأيام",
+                        fontSize = 11.sp,
+                        fontWeight = if (groupByDay) FontWeight.Bold else FontWeight.Medium,
+                        color = if (groupByDay) p.textMain else p.textMuted,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                    )
+                }
+
+                if (hasActiveFilters) {
+                    Surface(
+                        onClick = {
+                            categoryFilter = "all"
+                            dateRange = DateRangeFilter.ALL
+                            selectedDayKey = null
+                            timeOfDay = TimeOfDayFilter.ALL
+                            searchQuery = ""
+                            sortMode = EventsSort.NEWEST
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.dangerRed.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = "مسح",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.dangerRed,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                        )
+                    }
+                }
+            }
+
+            // 5) LAZY LOADING EVENTS LIST (FRAME-0 RTL SHIMMER -> CROSSFADE -> INFINITE SCROLL)
+            SkeletonTransition(
+                isLoading = showEventsSkeleton,
+                modifier = Modifier.weight(1f),
+                skeleton = {
+                    EventsListSkeleton(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = 2.dp, bottom = effectiveListBottomPad)
+                    )
+                }
+            ) {
+                if (filteredEvents.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(bottom = effectiveListBottomPad),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(AppIcons.Bell, contentDescription = null, tint = p.textSubtle, modifier = Modifier.size(34.dp))
+                            Text(
+                                text = if (hasActiveFilters) "لا توجد أحداث مطابقة لخيارات البحث أو التصفية" else "لا توجد أحداث مسجلة بعد",
+                                color = p.textMuted,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center
+                            )
+                            if (hasActiveFilters) {
+                                OutlinedButton(
+                                    onClick = {
+                                        categoryFilter = "all"
+                                        dateRange = DateRangeFilter.ALL
+                                        selectedDayKey = null
+                                        timeOfDay = TimeOfDayFilter.ALL
+                                        searchQuery = ""
+                                        sortMode = EventsSort.NEWEST
+                                    },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("عرض كل الأحداث", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    CompositionLocalProvider(LocalScrollBusyProvider provides { listState.isScrollInProgress }) {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(top = 2.dp, bottom = effectiveListBottomPad),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxSize().imePadding()
+                        ) {
+                            if (groupByDay) {
+                                daySections.forEach { section ->
+                                    item(key = "ev_day_${section.dayKey}", contentType = "ev_day_header") {
+                                        val allInDaySelected = section.items.isNotEmpty() && section.items.all { it.id in selectedIds }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp, bottom = 2.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(AppIcons.Calendar, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(14.dp))
+                                                Text(
+                                                    text = section.arabicTitle,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = p.textMain
+                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = p.surface2,
+                                                    border = BorderStroke(1.dp, p.border)
+                                                ) {
+                                                    Text(
+                                                        text = "${section.items.size}",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = p.textMuted,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (selectionMode) {
+                                                Surface(
+                                                    onClick = {
+                                                        val ids = section.items.map { it.id }.toSet()
+                                                        selectedIds = if (allInDaySelected) selectedIds - ids else selectedIds + ids
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = if (allInDaySelected) p.accentEmerald.copy(alpha = 0.16f) else p.surface,
+                                                    border = BorderStroke(1.dp, if (allInDaySelected) p.accentEmerald else p.border)
+                                                ) {
+                                                    Text(
+                                                        text = if (allInDaySelected) "إلغاء اليوم" else "تحديد اليوم",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (allInDaySelected) p.accentEmerald else p.textMuted,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    items(
+                                        items = section.items,
+                                        key = { it.id },
+                                        contentType = { if (EventsEngine.hasMedia(it)) "ev_media_card" else "ev_text_card" }
+                                    ) { e ->
+                                        val resolvedFace = remember(e.id, e.faceId, e.personName, e.title, faces) {
+                                            PersonAnalyticsEngine.resolveFaceForEvent(e, faces)
+                                        }
+                                        val eventSug = e.suggestionId?.let { pendingSuggestionsMap[it] }
+                                        EventRowCard(
+                                            cfg = cfg,
+                                            event = e,
+                                            matchedFace = resolvedFace,
+                                            pendingSuggestion = eventSug,
+                                            suggestionBusy = eventSug != null && busySuggestionId == eventSug.id,
+                                            nowEpochSec = nowEpochSec,
+                                            selectionMode = selectionMode,
+                                            selected = e.id in selectedIds,
+                                            onTap = {
+                                                if (selectionMode) toggleSelectId(e.id)
+                                                else if (EventsEngine.hasMedia(e)) openEventPreview(e)
+                                            },
+                                            onLongPress = {
+                                                if (!selectionMode) selectionMode = true
+                                                toggleSelectId(e.id)
+                                            },
+                                            onOpenPersonProfile = resolvedFace?.let { f -> { onOpenPersonProfile(f.id) } },
+                                            onApproveSuggestion = eventSug?.let { sug ->
+                                                {
+                                                    if (busySuggestionId == null) {
+                                                        busySuggestionId = sug.id
+                                                        scope.launch {
+                                                            try {
+                                                                val (_, msg) = DoorRepository.approveLearningSuggestion(ctx, cfg, sug.id)
+                                                                onToast(msg)
+                                                                pendingSuggestionsMap = pendingSuggestionsMap - sug.id
+                                                                onRefresh()
+                                                            } finally {
+                                                                busySuggestionId = null
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDismissSuggestion = eventSug?.let { sug ->
+                                                {
+                                                    if (busySuggestionId == null) {
+                                                        busySuggestionId = sug.id
+                                                        scope.launch {
+                                                            try {
+                                                                DoorRepository.dismissLearningSuggestion(ctx, cfg, sug.id)
+                                                                pendingSuggestionsMap = pendingSuggestionsMap - sug.id
+                                                                onRefresh()
+                                                            } finally {
+                                                                busySuggestionId = null
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onPromoteUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank()) {
+                                                { promoteUnknownEvent = e }
+                                            } else null,
+                                            onMergeUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank() && faces.isNotEmpty() && DoorRepository.usesDirectCloud(cfg)) {
+                                                { mergeUnknownEvent = e }
+                                            } else null,
+                                            onCorrectPerson = if (
+                                                DoorRepository.usesDirectCloud(cfg) &&
+                                                EventsEngine.hasMedia(e) &&
+                                                (e.kind == "face_known" || e.kind == "face_unknown" || resolvedFace != null)
+                                            ) {
+                                                { correctPersonEvent = e }
+                                            } else null,
+                                            onDelete = { pendingDeleteEvents = listOf(e) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(
+                                    items = pageWindow.visibleItems,
+                                    key = { it.id },
+                                    contentType = { if (EventsEngine.hasMedia(it)) "ev_media_card" else "ev_text_card" }
+                                ) { e ->
+                                    val resolvedFace = remember(e.id, e.faceId, e.personName, e.title, faces) {
+                                        PersonAnalyticsEngine.resolveFaceForEvent(e, faces)
+                                    }
+                                    val eventSug = e.suggestionId?.let { pendingSuggestionsMap[it] }
+                                    EventRowCard(
+                                        cfg = cfg,
+                                        event = e,
+                                        matchedFace = resolvedFace,
+                                        pendingSuggestion = eventSug,
+                                        suggestionBusy = eventSug != null && busySuggestionId == eventSug.id,
+                                        nowEpochSec = nowEpochSec,
+                                        selectionMode = selectionMode,
+                                        selected = e.id in selectedIds,
+                                        onTap = {
+                                            if (selectionMode) toggleSelectId(e.id)
+                                            else if (EventsEngine.hasMedia(e)) openEventPreview(e)
+                                        },
+                                        onLongPress = {
+                                            if (!selectionMode) selectionMode = true
+                                            toggleSelectId(e.id)
+                                        },
+                                        onOpenPersonProfile = resolvedFace?.let { f -> { onOpenPersonProfile(f.id) } },
+                                        onApproveSuggestion = eventSug?.let { sug ->
+                                            {
+                                                if (busySuggestionId == null) {
+                                                    busySuggestionId = sug.id
+                                                    scope.launch {
+                                                        try {
+                                                            val (_, msg) = DoorRepository.approveLearningSuggestion(ctx, cfg, sug.id)
+                                                            onToast(msg)
+                                                            pendingSuggestionsMap = pendingSuggestionsMap - sug.id
+                                                            onRefresh()
+                                                        } finally {
+                                                            busySuggestionId = null
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onDismissSuggestion = eventSug?.let { sug ->
+                                            {
+                                                if (busySuggestionId == null) {
+                                                    busySuggestionId = sug.id
+                                                    scope.launch {
+                                                        try {
+                                                            DoorRepository.dismissLearningSuggestion(ctx, cfg, sug.id)
+                                                            pendingSuggestionsMap = pendingSuggestionsMap - sug.id
+                                                            onRefresh()
+                                                        } finally {
+                                                            busySuggestionId = null
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onPromoteUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank()) {
+                                            { promoteUnknownEvent = e }
+                                        } else null,
+                                        onMergeUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank() && faces.isNotEmpty() && DoorRepository.usesDirectCloud(cfg)) {
+                                            { mergeUnknownEvent = e }
+                                        } else null,
+                                        onCorrectPerson = if (
+                                            DoorRepository.usesDirectCloud(cfg) &&
+                                            EventsEngine.hasMedia(e) &&
+                                            (e.kind == "face_known" || e.kind == "face_unknown" || resolvedFace != null)
+                                        ) {
+                                            { correctPersonEvent = e }
+                                        } else null,
+                                        onDelete = { pendingDeleteEvents = listOf(e) }
+                                    )
+                                }
+                            }
+
+                            // Incremental scroll bottom RTL Shimmer placeholders (auto-loads next +12 events!)
+                            if (pageWindow.hasMore) {
+                                item(key = "events_load_more_shimmer", contentType = "ev_load_more_shimmer") {
+                                    LoadMoreSkeletonFooter(mode = LoadMoreSkeletonMode.EVENTS_LIST)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick Jump-to-Top Button (automatically clears above FloatingSelectionDock!)
+        if (showJumpTop) {
+            val motionScheme = MaterialTheme.motionScheme
+            val fabBottom = if (selectionMode) selectionDockBottom + 138.dp else bottomPad + 6.dp
+            Surface(
+                onClick = { scope.launch { AppMotion.scrollToIndex(listState, 0, motionScheme) } },
+                shape = CircleShape,
+                color = p.activePill,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = fabBottom)
+                    .size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(AppIcons.ArrowUp, contentDescription = "العودة للأعلى", tint = p.activePillText, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Bottom Floating Multi-Select Action Bar directly above FloatingNavDock!
+        FloatingSelectionDock(
+            visible = selectionMode,
+            selectedCount = selectedEventsList.size,
+            totalCount = filteredEvents.size,
+            allSelected = allFilteredSelected,
+            bottomClearance = selectionDockBottom,
+            onToggleSelectAll = {
+                selectedIds = if (allFilteredSelected) emptySet()
+                else filteredEvents.map { it.id }.toSet()
+            },
+            onExit = { exitSelectionMode() },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            val isBusyAction = busyActionText != null
+            val hasSel = selectedEventsList.isNotEmpty() && !isBusyAction
+            val hasMediaSel = selectedMediaRecordings.isNotEmpty() && !isBusyAction
+            SelectionActionChip(
+                icon = AppIcons.Save,
+                label = "للمعرض",
+                enabled = hasMediaSel,
+                busy = isBusyAction && busyActionText?.contains("المعرض") == true,
+                tint = p.accentEmerald,
+                onClick = { runExportSelectedMedia() },
+                modifier = Modifier.weight(1f)
+            )
+            SelectionActionChip(
+                icon = AppIcons.Share,
+                label = "مشاركة",
+                enabled = hasMediaSel,
+                busy = isBusyAction && busyActionText?.contains("المشاركة") == true,
+                tint = p.accentBlue,
+                onClick = { runShareSelectedMedia() },
+                modifier = Modifier.weight(1f)
+            )
+            SelectionActionChip(
+                icon = AppIcons.Trash,
+                label = "حذف (${selectedEventsList.size})",
+                enabled = hasSel,
+                busy = isBusyAction && busyActionText?.contains("حذف") == true,
+                tint = p.dangerRed,
+                danger = true,
+                onClick = { pendingDeleteEvents = selectedEventsList },
+                modifier = Modifier.weight(1.15f)
+            )
+        }
+    }
+
+    // Arabic Monthly Calendar Dialog
+    if (showCalendarDialog) {
+        ArabicMonthCalendarDialog(
+            dayCounts = dayCounts,
+            selectedDayKey = selectedDayKey,
+            nowEpochSec = nowEpochSec,
+            itemNoun = "حدث",
+            isLoading = !loadingState.initialLocalLoaded && events.isEmpty(),
+            onSelectDay = { key ->
+                selectedDayKey = key
+                dateRange = DateRangeFilter.SPECIFIC_DAY
+                showCalendarDialog = false
+            },
+            onClearDay = {
+                selectedDayKey = null
+                dateRange = DateRangeFilter.ALL
+                showCalendarDialog = false
+            },
+            onDismiss = { showCalendarDialog = false }
+        )
+    }
+
+    // 1-Tap Promote Unknown Visitor -> Known Face Dialog
+    promoteUnknownEvent?.let { targetEv ->
+        val snapUrl = targetEv.snapshotUrl
+        var enrollName by remember(targetEv.id) { mutableStateOf("") }
+        var enrollRole by remember(targetEv.id) { mutableStateOf("عائلة") }
+        var enrollingNow by remember(targetEv.id) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "حفظ الزائر كوجه معروف",
+            icon = AppIcons.FaceScan,
+            iconTint = p.accentEmerald,
+            confirmColor = p.accentEmerald,
+            confirmContentColor = Color.White,
+            confirmEnabled = enrollName.isNotBlank() && enrollRole.trim().isNotBlank(),
+            confirmBusy = enrollingNow,
+            confirmLabel = if (enrollingNow) "جاري الحفظ..." else "حفظ الوجه",
+            onDismiss = { if (!enrollingNow) promoteUnknownEvent = null },
+            onConfirm = {
+                if (enrollingNow || snapUrl.isNullOrBlank()) return@SmartActionDialog
+                enrollingNow = true
+                scope.launch {
+                    try {
+                        val (ok, msg) = DoorRepository.enrollFaceFromMediaUrl(
+                            ctx = ctx,
+                            cfg = cfg,
+                            mediaUrl = snapUrl,
+                            name = enrollName.trim(),
+                            role = FaceRoles.sanitizeRole(enrollRole)
+                        )
+                        onToast(msg)
+                        if (ok) {
+                            promoteUnknownEvent = null
+                            onRefresh()
+                        }
+                    } finally {
+                        enrollingNow = false
+                    }
+                }
+            }
+        ) {
+            if (!snapUrl.isNullOrBlank()) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = snapUrl,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(110.dp)
+                )
+            }
+            OutlinedTextField(
+                value = enrollName,
+                onValueChange = { if (it.length <= 40) enrollName = it },
+                label = { Text("اسم الشخص") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            FaceRoleSelector(
+                selectedRole = enrollRole,
+                onRoleChanged = { enrollRole = it },
+                enabled = !enrollingNow
+            )
+        }
+    }
+
+    // 1-Tap Merge Unknown Visitor Snapshot -> Existing Person Profile Dialog
+    mergeUnknownEvent?.let { targetEv ->
+        val snapUrl = targetEv.snapshotUrl
+        var selectedTargetId by remember(targetEv.id) { mutableStateOf<String?>(faces.firstOrNull()?.id) }
+        var mergingNow by remember(targetEv.id) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "دمج اللقطة مع شخص موجود",
+            icon = AppIcons.FaceScan,
+            iconTint = p.accentBlue,
+            confirmColor = p.accentBlue,
+            confirmContentColor = Color.White,
+            confirmEnabled = !selectedTargetId.isNullOrBlank(),
+            confirmBusy = mergingNow,
+            confirmLabel = if (mergingNow) "جاري الدمج..." else "دمج وإضافة",
+            onDismiss = { if (!mergingNow) mergeUnknownEvent = null },
+            onConfirm = {
+                val fid = selectedTargetId
+                if (mergingNow || snapUrl.isNullOrBlank() || fid.isNullOrBlank()) return@SmartActionDialog
+                mergingNow = true
+                scope.launch {
+                    try {
+                        val (ok, msg) = DoorRepository.mergeMediaUrlIntoFace(
+                            ctx = ctx,
+                            cfg = cfg,
+                            mediaUrl = snapUrl,
+                            targetFaceId = fid
+                        )
+                        onToast(msg)
+                        if (ok) {
+                            mergeUnknownEvent = null
+                            onRefresh()
+                        }
+                    } finally {
+                        mergingNow = false
+                    }
+                }
+            }
+        ) {
+            if (!snapUrl.isNullOrBlank()) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = snapUrl,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(92.dp)
+                )
+            }
+            Text("اختر الشخص المراد إضافة اللقطة لملفه:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMuted)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                faces.forEach { f ->
+                    val isSel = selectedTargetId == f.id
+                    Surface(
+                        onClick = { if (!mergingNow) selectedTargetId = f.id },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSel) p.accentBlue.copy(alpha = 0.14f) else p.surface2,
+                        border = BorderStroke(if (isSel) 1.5.dp else 1.dp, if (isSel) p.accentBlue else p.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MediaThumbnail(
+                                cfg = cfg,
+                                url = f.imageUrl,
+                                shape = CircleShape,
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(f.name, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${f.role} • ${f.sampleCount} عينة", fontSize = 10.sp, color = p.textSubtle, maxLines = 1)
+                            }
+                            if (isSel) {
+                                Icon(AppIcons.Check, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unified Active Correction Learning Dialog from EventsPage
+    correctPersonEvent?.let { targetEv ->
+        val curFace = remember(targetEv.id, targetEv.faceId, targetEv.personName, targetEv.title, faces) {
+            PersonAnalyticsEngine.resolveFaceForEvent(targetEv, faces)
+        }
+        val previewUrl = targetEv.snapshotUrl ?: targetEv.videoUrl
+        val previewIsVideo = targetEv.snapshotUrl.isNullOrBlank() && !targetEv.videoUrl.isNullOrBlank()
+        CorrectPersonAttributionDialog(
+            cfg = cfg,
+            faces = faces,
+            previewUrl = previewUrl,
+            previewIsVideo = previewIsVideo,
+            currentFaceId = curFace?.id ?: targetEv.faceId,
+            currentPersonName = curFace?.name ?: targetEv.personName ?: PersonAnalyticsEngine.extractPersonNameFromEvent(targetEv),
+            currentAvatarUrl = curFace?.imageUrl,
+            eventId = targetEv.id,
+            snapshotUrl = targetEv.snapshotUrl,
+            videoUrl = targetEv.videoUrl,
+            onDismiss = { correctPersonEvent = null },
+            onCorrected = { res ->
+                correctPersonEvent = null
+                onToast(res.message)
+                onRefresh()
+            },
+            onError = { msg -> onToast(msg) }
+        )
+    }
+
+    // Safety Confirmation Dialog (Single OR Batch Event Delete — guaranteed 12.dp spaced buttons + busy shimmer!)
+    if (pendingDeleteEvents.isNotEmpty()) {
+        val targets = pendingDeleteEvents
+        val isBatch = targets.size > 1
+        var deletingEvNow by remember(targets) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = if (isBatch) "تأكيد حذف ${targets.size} أحداث" else "تأكيد حذف الحدث",
+            icon = AppIcons.ShieldAlert,
+            isDanger = true,
+            confirmBusy = deletingEvNow,
+            bodyText = if (isBatch) "هل تريد حذف ${targets.size} أحداث محددة من السجل؟\nلا يمكن التراجع عن هذا الإجراء."
+            else "هل تريد حذف «${targets.first().title}» من سجل الأحداث؟",
+            onDismiss = { if (!deletingEvNow) pendingDeleteEvents = emptyList() },
+            confirmLabel = if (deletingEvNow) "جاري الحذف..." else if (isBatch) "نعم، احذف الكل" else "حذف",
+            onConfirm = {
+                if (deletingEvNow) return@SmartActionDialog
+                deletingEvNow = true
+                busyActionText = if (isBatch) "جاري حذف ${targets.size} أحداث..." else null
+                scope.launch {
+                    try {
+                        val (okCnt, failCnt) = DoorRepository.deleteEventsBatch(ctx, cfg, targets.map { it.id })
+                        if (selectionMode) {
+                            selectedIds = selectedIds - targets.map { it.id }.toSet()
+                            if (selectedIds.isEmpty()) selectionMode = false
+                        }
+                        onToast(
+                            when {
+                                failCnt == 0 && okCnt == 1 -> "تم حذف الحدث"
+                                failCnt == 0 -> "تم حذف $okCnt أحداث بنجاح"
+                                okCnt > 0 -> "تم حذف $okCnt وتعذر حذف $failCnt"
+                                else -> "تعذر حذف الحدث"
+                            }
+                        )
+                        pendingDeleteEvents = emptyList()
+                        onRefresh()
+                    } finally {
+                        deletingEvNow = false
+                        busyActionText = null
+                    }
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Unified Frame-0 RTL Active Correction Learning Dialog (`SmartActionDialog`) shared by BOTH
+ * `EventsPage` (`EventRowCard`) and `RecordingsPage` (`RecordingGridCard` `DropdownMenu`).
+ * Supports selecting an existing Person Profile OR creating a brand-new Person Profile directly,
+ * unlearning any misattributed auto-learned sample from the wrong profile and boosting the verified target!
+ */
+@Composable
+internal fun CorrectPersonAttributionDialog(
+    cfg: ServerConfig,
+    faces: List<FaceItem>,
+    previewUrl: String?,
+    previewIsVideo: Boolean = false,
+    currentFaceId: String? = null,
+    currentPersonName: String? = null,
+    currentAvatarUrl: String? = null,
+    eventId: String? = null,
+    snapshotUrl: String? = null,
+    videoUrl: String? = null,
+    onDismiss: () -> Unit,
+    onCorrected: (FaceAttributionCorrectionResult) -> Unit,
+    onError: (String) -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val candidateFaces = remember(faces, currentFaceId) {
+        faces.filter { it.id != currentFaceId }
+    }
+    var createNewMode by remember(eventId, snapshotUrl, videoUrl) { mutableStateOf(candidateFaces.isEmpty()) }
+    var searchFilter by remember(eventId, snapshotUrl, videoUrl) { mutableStateOf("") }
+    var selectedTargetId by remember(eventId, snapshotUrl, videoUrl, candidateFaces) {
+        mutableStateOf(candidateFaces.firstOrNull()?.id)
+    }
+    var newName by remember(eventId, snapshotUrl, videoUrl) { mutableStateOf("") }
+    var newRole by remember(eventId, snapshotUrl, videoUrl) { mutableStateOf("عائلة") }
+    var busySaving by remember(eventId, snapshotUrl, videoUrl) { mutableStateOf(false) }
+
+    val filteredFaces = remember(faces, searchFilter) {
+        val q = searchFilter.trim().lowercase()
+        if (q.isEmpty()) faces
+        else faces.filter {
+            it.name.lowercase().contains(q) || it.role.lowercase().contains(q)
+        }
+    }
+
+    val canConfirm = if (createNewMode) {
+        newName.trim().isNotBlank() && newRole.trim().isNotBlank()
+    } else {
+        !selectedTargetId.isNullOrBlank() && selectedTargetId != currentFaceId
+    }
+
+    SmartActionDialog(
+        title = "تصحيح الشخص والتعلم النشط",
+        icon = AppIcons.FaceScan,
+        iconTint = p.accentEmerald,
+        confirmColor = p.accentEmerald,
+        confirmContentColor = Color.White,
+        confirmEnabled = canConfirm,
+        confirmBusy = busySaving,
+        confirmLabel = if (busySaving) "جاري التصحيح..." else "تأكيد التصحيح",
+        onDismiss = { if (!busySaving) onDismiss() },
+        onConfirm = {
+            if (busySaving || !canConfirm) return@SmartActionDialog
+            busySaving = true
+            scope.launch {
+                try {
+                    val res = DoorRepository.correctFaceAttribution(
+                        ctx = ctx,
+                        cfg = cfg,
+                        eventId = eventId,
+                        snapshotUrl = snapshotUrl,
+                        videoUrl = videoUrl,
+                        wrongFaceId = currentFaceId,
+                        targetFaceId = if (createNewMode) null else selectedTargetId,
+                        createNewName = if (createNewMode) newName.trim() else null,
+                        createNewRole = FaceRoles.sanitizeRole(newRole)
+                    )
+                    if (res.ok) {
+                        onCorrected(res)
+                    } else {
+                        onError(res.message)
+                    }
+                } finally {
+                    busySaving = false
+                }
+            }
+        }
+    ) {
+        // 1) Media preview + currently attributed identity pill
+        if (!previewUrl.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(98.dp)
+                    .clip(RoundedCornerShape(12.dp))
+            ) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = previewUrl,
+                    isVideo = previewIsVideo,
+                    showVideoPlayOverlay = previewIsVideo,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.Black.copy(alpha = 0.76f),
+                    border = BorderStroke(
+                        0.9.dp,
+                        if (!currentPersonName.isNullOrBlank()) p.warnAmber.copy(alpha = 0.72f) else p.borderStrong
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (!currentAvatarUrl.isNullOrBlank()) {
+                            MediaThumbnail(
+                                cfg = cfg,
+                                url = currentAvatarUrl,
+                                shape = CircleShape,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = if (!currentPersonName.isNullOrBlank()) "الحالي: $currentPersonName" else "الحالي: غير محدد / مجهول",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2) Concentric 2-Mode Selector (Existing Profile vs Create New Person) — exact 18/6/12 geometry
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = p.surface2,
+            border = BorderStroke(1.dp, p.border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                listOf(false to "شخص مسجل", true to "تسجيل كشخص جديد").forEach { (isNew, lbl) ->
+                    val sel = createNewMode == isNew
+                    Surface(
+                        onClick = { if (!busySaving) createNewMode = isNew },
+                        shape = RoundedCornerShape(11.dp),
+                        color = if (sel) p.activePill else Color.Transparent,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = lbl,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (sel) p.activePillText else p.textMuted,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!createNewMode) {
+            if (faces.size >= 6) {
+                OutlinedTextField(
+                    value = searchFilter,
+                    onValueChange = { if (it.length <= 32) searchFilter = it },
+                    placeholder = { Text("ابحث بالاسم أو الصفة...", fontSize = 11.5.sp) },
+                    leadingIcon = { Icon(AppIcons.Search, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (filteredFaces.isEmpty()) {
+                Text(
+                    text = if (faces.isEmpty()) "لا توجد ملفات شخصية بعد — اختر «تسجيل كشخص جديد»" else "لا توجد نتائج مطابقة للبحث",
+                    fontSize = 11.5.sp,
+                    color = p.textMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 215.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    filteredFaces.forEach { f ->
+                        val isCurrent = f.id == currentFaceId
+                        val isSel = !isCurrent && selectedTargetId == f.id
+                        Surface(
+                            onClick = { if (!busySaving && !isCurrent) selectedTargetId = f.id },
+                            shape = RoundedCornerShape(12.dp),
+                            color = when {
+                                isCurrent -> p.surface2.copy(alpha = 0.55f)
+                                isSel -> p.accentEmerald.copy(alpha = 0.14f)
+                                else -> p.surface2
+                            },
+                            border = BorderStroke(
+                                if (isSel) 1.5.dp else 1.dp,
+                                when {
+                                    isCurrent -> p.border.copy(alpha = 0.5f)
+                                    isSel -> p.accentEmerald
+                                    else -> p.border
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                MediaThumbnail(
+                                    cfg = cfg,
+                                    url = f.imageUrl,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = f.name,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.5.sp,
+                                        color = if (isCurrent) p.textSubtle else p.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${f.role} • ${f.sampleCount} عينة • تعلّم ${f.learningPercent}%",
+                                        fontSize = 10.sp,
+                                        color = p.textSubtle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isCurrent) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = p.warnAmber.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = "الحالي",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.warnAmber,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                } else if (isSel) {
+                                    Icon(AppIcons.Check, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { if (it.length <= 40) newName = it },
+                label = { Text("اسم الشخص الجديد") },
+                singleLine = true,
+                enabled = !busySaving,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            FaceRoleSelector(
+                selectedRole = newRole,
+                onRoleChanged = { newRole = it },
+                enabled = !busySaving
+            )
+        }
+        Text(
+            text = "سيتم تنظيف الخطأ من الملف السابق وإضافة هذه اللقطة كعينة مؤكدة عالية الأولوية لتحسين دقة التعرف.",
+            fontSize = 10.sp,
+            color = p.textSubtle,
+            lineHeight = 14.sp
+        )
+    }
+}
+
+/**
+ * Unified clickable Person Profile badge (avatar + person name) rendered inside both EventsPage and RecordingsPage
+ * thumbnail boxes so tapping opens PersonProfileScreen directly with consistent design across the entire app.
+ */
+@Composable
+internal fun PersonProfileBadgeOverlay(
+    cfg: ServerConfig,
+    personName: String,
+    avatarUrl: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val p = LocalAppPalette.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = Color.Black.copy(alpha = 0.76f),
+        border = BorderStroke(0.9.dp, p.accentEmerald.copy(alpha = 0.72f)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                start = if (compact) 3.dp else 4.dp,
+                end = if (compact) 6.dp else 7.dp,
+                top = 2.dp,
+                bottom = 2.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (!avatarUrl.isNullOrBlank()) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = avatarUrl,
+                    shape = CircleShape,
+                    modifier = Modifier.size(if (compact) 16.dp else 18.dp)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(if (compact) 16.dp else 18.dp)
+                        .clip(CircleShape)
+                        .background(p.accentEmerald.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(AppIcons.FaceScan, contentDescription = null, tint = Color.White, modifier = Modifier.size(10.dp))
+                }
+            }
+            Text(
+                text = personName,
+                fontSize = if (compact) 8.5.sp else 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EventRowCard(
+    cfg: ServerConfig,
+    event: DoorEventItem,
+    matchedFace: FaceItem? = null,
+    pendingSuggestion: FaceLearningSuggestion? = null,
+    suggestionBusy: Boolean = false,
+    nowEpochSec: Long,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onOpenPersonProfile: (() -> Unit)? = null,
+    onApproveSuggestion: (() -> Unit)? = null,
+    onDismissSuggestion: (() -> Unit)? = null,
+    onPromoteUnknown: (() -> Unit)? = null,
+    onMergeUnknown: (() -> Unit)? = null,
+    onCorrectPerson: (() -> Unit)? = null,
+    onDelete: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val hasMedia = EventsEngine.hasMedia(event)
+    val isVideo = EventsEngine.hasVideo(event)
+    val epochSec = remember(event.id, event.timestamp) { TimeFormatters.resolveEpochSec(0L, event.timestamp) }
+    val timeShort = remember(event.id, event.timestamp, epochSec) { TimeFormatters.format12HourShort(event.timestamp, epochSec) }
+    val relBucket = nowEpochSec / 60L
+    val relAr = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
+
+    val accentColor = when {
+        event.severity == "critical" || event.kind.startsWith("suspicious") -> p.dangerRed
+        event.severity == "warning" || event.kind == "doorbell_ring" -> p.warnAmber
+        event.kind == "night_watch_start" || event.kind == "night_watch_end" -> p.accentBlue
+        event.kind.startsWith("face") -> p.accentBlue
+        event.kind.startsWith("door") -> p.accentEmerald
+        else -> p.textMuted
+    }
+    val semanticIcon = when {
+        event.kind.startsWith("suspicious") || event.severity == "critical" -> AppIcons.ShieldAlert
+        event.kind == "doorbell_ring" -> AppIcons.Bell
+        event.kind == "night_watch_start" || event.kind == "night_watch_end" -> AppIcons.Moon
+        event.kind.startsWith("face") -> AppIcons.FaceScan
+        event.kind == "door_open" -> AppIcons.LockOpen
+        event.kind == "door_close" -> AppIcons.Lock
+        event.kind == "device_restart" || event.kind == "session_flush" -> AppIcons.Refresh
+        event.kind == "motion" -> AppIcons.Activity
+        isVideo -> AppIcons.Video
+        hasMedia -> AppIcons.Image
+        else -> AppIcons.Bell
+    }
+    val categoryLabel = EventsEngine.categoryArabicLabel(event.kind, event.severity)
+
+    val borderColor = when {
+        selected -> p.accentEmerald
+        event.severity == "critical" -> p.dangerRed.copy(alpha = 0.48f)
+        event.severity == "warning" -> p.warnAmber.copy(alpha = 0.45f)
+        else -> p.border
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) (if (p.isDark) Color(0xFF13261F) else Color(0xFFECFDF5)) else p.surface,
+        border = BorderStroke(if (selected) 1.6.dp else 1.dp, borderColor),
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onTap,
+                onLongClick = onLongPress
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Visual Thumbnail OR Clean Semantic Badge (ZERO black empty boxes!)
+            Box(
+                modifier = Modifier
+                    .size(width = 84.dp, height = 60.dp)
+                    .clip(RoundedCornerShape(12.dp))
+            ) {
+                if (hasMedia) {
+                    val primaryUrl = if (isVideo) event.videoUrl else event.snapshotUrl
+                    val fallbackUrl = if (isVideo) event.snapshotUrl else event.videoUrl
+                    MediaThumbnail(
+                        cfg = cfg,
+                        url = primaryUrl,
+                        isVideo = isVideo,
+                        fallbackUrl = fallbackUrl,
+                        fallbackIsVideo = !isVideo,
+                        rejectBlankFrame = true,
+                        showVideoPlayOverlay = isVideo,
+                        emptyContent = {
+                            EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Crisp Photo / Video Type Indicator Badge (lightweight Box avoids Material Surface overhead per row!)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isVideo) p.accentEmerald.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.68f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isVideo) AppIcons.Video else AppIcons.Image,
+                            contentDescription = if (isVideo) "فيديو" else "صورة",
+                            tint = Color.White,
+                            modifier = Modifier.size(10.5.dp)
+                        )
+                    }
+                } else {
+                    EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
+                }
+
+                // Clickable Person Profile badge inside Event thumbnail box (opens PersonProfileScreen!)
+                if (matchedFace != null && onOpenPersonProfile != null && !selectionMode) {
+                    PersonProfileBadgeOverlay(
+                        cfg = cfg,
+                        personName = matchedFace.name,
+                        avatarUrl = matchedFace.imageUrl,
+                        onClick = onOpenPersonProfile,
+                        compact = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 3.dp, vertical = 3.dp)
+                            .widthIn(max = 78.dp)
+                    )
+                }
+
+                // Multi-select checkbox overlay
+                if (selectionMode) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (selected) p.accentEmerald else Color.Black.copy(alpha = 0.55f),
+                        border = BorderStroke(1.5.dp, Color.White),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                            .size(20.dp)
+                    ) {
+                        if (selected) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.Check, contentDescription = "محدد", tint = Color.White, modifier = Modifier.size(12.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Event Text Content
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(accentColor)
+                    )
+                    Text(
+                        text = event.title,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = p.textMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = timeShort,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.textSubtle,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    text = event.details,
+                    fontSize = 11.5.sp,
+                    color = p.textMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 15.5.sp
+                )
+                val knownRoleTag = remember(event.id, event.kind, event.title, event.details) {
+                    FaceRoles.extractRoleFromKnownEvent(event)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (!knownRoleTag.isNullOrBlank()) {
+                        FaceRoleBadge(role = knownRoleTag)
+                    }
+                    Text(
+                        text = relAr,
+                        fontSize = 10.sp,
+                        color = p.textSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (hasMedia && !selectionMode) {
+                        Text("•", fontSize = 10.sp, color = p.textSubtle)
+                        Text(
+                            text = if (isVideo) "اضغط لتشغيل الفيديو" else "اضغط لمعاينة الصورة",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isVideo) p.accentEmerald else p.accentBlue,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (pendingSuggestion != null && onApproveSuggestion != null && onDismissSuggestion != null && !selectionMode) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.08f),
+                        border = BorderStroke(0.9.dp, p.accentBlue.copy(alpha = 0.42f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "تم رصد لقطة جديدة — هل تود إضافتها لتعزيز دقة التعرف؟",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.textMain,
+                                lineHeight = 14.sp
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    onClick = { if (!suggestionBusy) onApproveSuggestion() },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = p.accentEmerald,
+                                    modifier = Modifier.rtlButtonShimmer(busy = suggestionBusy, shape = RoundedCornerShape(8.dp))
+                                ) {
+                                    Text(
+                                        text = if (suggestionBusy) "جاري الإضافة..." else "إضافة للتعلم",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Surface(
+                                    onClick = { if (!suggestionBusy) onDismissSuggestion() },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = p.surface2,
+                                    border = BorderStroke(1.dp, p.border)
+                                ) {
+                                    Text(
+                                        text = "تجاهل",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = p.textMuted,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if ((onPromoteUnknown != null || onMergeUnknown != null || onCorrectPerson != null) && !selectionMode) {
+                    Row(
+                        modifier = Modifier
+                            .padding(top = 3.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (onCorrectPerson != null) {
+                            Surface(
+                                onClick = onCorrectPerson,
+                                shape = RoundedCornerShape(999.dp),
+                                color = p.warnAmber.copy(alpha = if (p.isDark) 0.18f else 0.11f),
+                                border = BorderStroke(0.85.dp, p.warnAmber.copy(alpha = 0.45f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(AppIcons.Edit, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(11.dp))
+                                    Text(
+                                        text = "تصحيح الشخص",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = p.warnAmber
+                                    )
+                                }
+                            }
+                        }
+                        if (onPromoteUnknown != null) {
+                            Surface(
+                                onClick = onPromoteUnknown,
+                                shape = RoundedCornerShape(999.dp),
+                                color = p.accentEmerald.copy(alpha = if (p.isDark) 0.18f else 0.11f),
+                                border = BorderStroke(0.85.dp, p.accentEmerald.copy(alpha = 0.42f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(AppIcons.Plus, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(11.dp))
+                                    Text(
+                                        text = "شخص جديد",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = p.accentEmerald
+                                    )
+                                }
+                            }
+                        }
+                        if (onMergeUnknown != null) {
+                            Surface(
+                                onClick = onMergeUnknown,
+                                shape = RoundedCornerShape(999.dp),
+                                color = p.accentBlue.copy(alpha = if (p.isDark) 0.18f else 0.11f),
+                                border = BorderStroke(0.85.dp, p.accentBlue.copy(alpha = 0.42f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(11.dp))
+                                    Text(
+                                        text = "دمج مع شخص",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = p.accentBlue
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!selectionMode) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(AppIcons.Trash, contentDescription = "حذف", tint = p.textSubtle, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventSemanticThumbPlaceholder(
+    icon: ImageVector,
+    label: String,
+    accent: Color
+) {
+    val p = LocalAppPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(accent.copy(alpha = if (p.isDark) 0.16f else 0.10f))
+            .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier.padding(horizontal = 4.dp)
+        ) {
+            Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(20.dp))
+            Text(
+                text = label,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+// ==================== PAGE 3: PROFESSIONAL RECORDINGS LIBRARY ====================
+@Immutable
+private data class RecordingsViewSnapshot(
+    val ready: Boolean = false,
+    val isFiltering: Boolean = false,
+    val lastFilterKey: String = "",
+    val filteredItems: List<RecordingItem> = emptyList(),
+    val pagedItems: List<RecordingItem> = emptyList(),
+    val daySections: List<DayRecordingSection> = emptyList(),
+    val filteredPhotos: Int = 0,
+    val filteredVideos: Int = 0,
+    val filteredBytes: Long = 0L
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun RecordingsPage(
+    cfg: ServerConfig,
+    recordings: List<RecordingItem>,
+    faces: List<FaceItem> = emptyList(),
+    nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    topPad: Dp,
+    bottomPad: Dp,
+    dockPromptClearance: Dp = 88.dp,
+    navOnTop: Boolean = false,
+    initialFilter: String? = null,
+    onConsumeInitialFilter: () -> Unit = {},
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onRefresh: () -> Unit,
+    onPreview: (MediaPreviewRequest) -> Unit,
+    onOpenPersonProfile: (String) -> Unit = {},
+    onToast: (String) -> Unit = {}
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    val facesById = remember(faces) { faces.associateBy { it.id } }
+
+    var kindFilter by remember { mutableStateOf(initialFilter ?: "all") }
+    var dateRange by remember { mutableStateOf(DateRangeFilter.ALL) }
+    var selectedDayKey by remember { mutableStateOf<String?>(null) }
+    var timeOfDay by remember { mutableStateOf(TimeOfDayFilter.ALL) }
+    var sortMode by remember { mutableStateOf(RecordingsSort.NEWEST) }
+    var groupByDay by remember { mutableStateOf(true) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showCalendarDialog by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+
+    // Progressive lazy window: renders 12 items initially (6 rows) and loads +12 seamlessly with bottom Shimmer
+    var visibleLimit by remember { mutableIntStateOf(12) }
+
+    // Multi-selection & single/batch action state
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var busyActionText by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteItems by remember { mutableStateOf<List<RecordingItem>>(emptyList()) }
+    var renamingItem by remember { mutableStateOf<RecordingItem?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    var detailsItem by remember { mutableStateOf<RecordingItem?>(null) }
+    var correctPersonRec by remember { mutableStateOf<RecordingItem?>(null) }
+
+    LaunchedEffect(initialFilter) {
+        if (initialFilter != null) {
+            kindFilter = initialFilter
+            onConsumeInitialFilter()
+        }
+    }
+
+    // Prune stale URLs from selection whenever recordings refresh
+    LaunchedEffect(recordings) {
+        val valid = recordings.map { it.url }.toHashSet()
+        val pruned = selectedUrls.filter { it in valid }.toSet()
+        if (pruned.size != selectedUrls.size) selectedUrls = pruned
+    }
+
+    // Reset lazy pagination window when filters/sort change
+    LaunchedEffect(kindFilter, dateRange, selectedDayKey, timeOfDay, searchQuery, sortMode) {
+        visibleLimit = 12
+    }
+
+    var debouncedQuery by remember { mutableStateOf(searchQuery) }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank()) {
+            debouncedQuery = ""
+        } else {
+            delay(180L)
+            debouncedQuery = searchQuery
+        }
+    }
+    val filterTimeKey = remember(nowEpochSec, dateRange) {
+        if (dateRange == DateRangeFilter.ALL) 0L else (nowEpochSec / 3600L) * 3600L
+    }
+
+    val totalPhotos = remember(recordings) { recordings.count { it.kind != "video" } }
+    val totalVideos = remember(recordings) { recordings.count { it.kind == "video" } }
+    var dayCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    LaunchedEffect(recordings) {
+        dayCounts = withContext(Dispatchers.Default) { RecordingsEngine.countByDay(recordings) }
+    }
+
+    // 1) Off-thread Filter + Sort + Stats ONLY when source/filters change (ZERO re-sorting on scroll pagination!)
+    var recFilterReady by remember { mutableStateOf(false) }
+    var recIsFiltering by remember { mutableStateOf(false) }
+    var recLastFilterKey by remember { mutableStateOf("") }
+    var recFilteredBundle by remember { mutableStateOf(RecordingsViewSnapshot()) }
+    LaunchedEffect(recordings, kindFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
+        val nextKey = "$kindFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode"
+        if (recFilterReady && recLastFilterKey != nextKey && recordings.size > 24) {
+            recIsFiltering = true
+        }
+        val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        val bundle = withContext(Dispatchers.Default) {
+            val filtered = RecordingsEngine.filterAndSort(
+                recordings, kindFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, snapNow
+            )
+            val fPhotos = filtered.count { it.kind != "video" }
+            val fVideos = filtered.size - fPhotos
+            val fBytes = filtered.sumOf { it.sizeBytes }
+            RecordingsViewSnapshot(
+                ready = true,
+                isFiltering = false,
+                lastFilterKey = nextKey,
+                filteredItems = filtered,
+                filteredPhotos = fPhotos,
+                filteredVideos = fVideos,
+                filteredBytes = fBytes
+            )
+        }
+        recFilteredBundle = bundle
+        recLastFilterKey = nextKey
+        recIsFiltering = false
+        recFilterReady = true
+    }
+
+    // 2) Fast O(k) Off-thread Pagination + Day Grouping slice when visibleLimit or groupByDay changes
+    var recViewState by remember { mutableStateOf(RecordingsViewSnapshot()) }
+    LaunchedEffect(recFilteredBundle, visibleLimit, groupByDay, recFilterReady) {
+        if (!recFilterReady) return@LaunchedEffect
+        val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+        val computed = withContext(Dispatchers.Default) {
+            val paged = recFilteredBundle.filteredItems.take(visibleLimit)
+            val sections = if (groupByDay) RecordingsEngine.groupByDay(paged, snapNow) else emptyList()
+            recFilteredBundle.copy(
+                ready = true,
+                isFiltering = false,
+                pagedItems = paged,
+                daySections = sections
+            )
+        }
+        recViewState = computed
+    }
+
+    val filteredItems = recViewState.filteredItems
+    val filteredPhotos = recViewState.filteredPhotos
+    val filteredVideos = recViewState.filteredVideos
+    val filteredBytes = recViewState.filteredBytes
+    val pagedItems = recViewState.pagedItems
+    val daySections = recViewState.daySections
+
+    // Automatic incremental infinite-scroll load-more with bottom RTL Shimmer placeholders (+12 per batch, cancellation-safe!)
+    val shouldLoadMore by remember(filteredItems.size, visibleLimit, recViewState.ready) {
+        derivedStateOf {
+            val totalLoaded = gridState.layoutInfo.totalItemsCount
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            recViewState.ready && filteredItems.size > visibleLimit && totalLoaded > 0 && lastVisible >= totalLoaded - 4
+        }
+    }
+    LaunchedEffect(shouldLoadMore, visibleLimit, filteredItems.size) {
+        if (!shouldLoadMore) return@LaunchedEffect
+        delay(85L) // Gives bottom LoadMoreSkeletonFooter 1 smooth shimmer beat before inserting next 12 cards
+        val next = (visibleLimit + 12).coerceAtMost(filteredItems.size)
+        if (next > visibleLimit) visibleLimit = next
+    }
+
+    val showJumpTop by remember {
+        derivedStateOf { gridState.firstVisibleItemIndex >= 4 }
+    }
+
+    val selectedItemsList = remember(filteredItems, recordings, selectedUrls) {
+        val byUrl = recordings.associateBy { it.url }
+        selectedUrls.mapNotNull { byUrl[it] }
+    }
+    val allFilteredSelected = remember(filteredItems, selectedUrls) {
+        filteredItems.isNotEmpty() && filteredItems.all { it.url in selectedUrls }
+    }
+    val hasActiveFilters = kindFilter != "all" || dateRange != DateRangeFilter.ALL || timeOfDay != TimeOfDayFilter.ALL || searchQuery.isNotBlank()
+
+    fun toggleSelectUrl(url: String) {
+        selectedUrls = if (url in selectedUrls) selectedUrls - url else selectedUrls + url
+    }
+
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedUrls = emptySet()
+    }
+
+    fun startRename(item: RecordingItem) {
+        renamingItem = item
+        renameInput = item.customTitle ?: RecordingsEngine.displayTitleFor(item)
+    }
+
+    fun runExport(items: List<RecordingItem>) {
+        if (items.isEmpty() || busyActionText != null) return
+        busyActionText = "جاري حفظ ${items.size} في المعرض..."
+        scope.launch {
+            try {
+                if (items.size == 1) {
+                    val item = items.first()
+                    val (_, msg) = DoorRepository.exportMediaToGallery(ctx, cfg, item.url, item.kind == "video")
+                    onToast(msg)
+                } else {
+                    val (okCount, failCount) = DoorRepository.exportMediaBatchToGallery(ctx, cfg, items)
+                    onToast(
+                        if (failCount == 0) "تم حفظ $okCount عنصر في معرض الهاتف بنجاح"
+                        else "تم حفظ $okCount عنصر وتعذر $failCount"
+                    )
+                }
+            } finally {
+                busyActionText = null
+            }
+        }
+    }
+
+    fun runShare(items: List<RecordingItem>) {
+        if (items.isEmpty() || busyActionText != null) return
+        busyActionText = "جاري تجهيز المشاركة..."
+        scope.launch {
+            try {
+                val uris = DoorRepository.prepareShareUris(ctx, cfg, items)
+                val allVids = items.all { it.kind == "video" }
+                val allPhotos = items.all { it.kind != "video" }
+                if (!launchMediaShareSheet(ctx, uris, allVids, allPhotos)) {
+                    onToast("تعذر تجهيز الملفات للمشاركة")
+                }
+            } finally {
+                busyActionText = null
+            }
+        }
+    }
+
+    val selectionDockBottom = if (navOnTop) 14.dp else dockPromptClearance
+    val effectiveGridBottomPad = if (selectionMode) (selectionDockBottom + 144.dp).coerceAtLeast(bottomPad) else bottomPad
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 14.dp, top = topPad),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // 1) CLEAN HEADER WITH MULTI-SELECT TOGGLE (Selection Bar docks cleanly at Bottom above FloatingNavDock!)
+            val showRecSkeleton = !recViewState.ready || recIsFiltering || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && recordings.isEmpty())
+            PageHeader(
+                icon = AppIcons.Film,
+                title = "مكتبة التسجيلات",
+                subtitle = if (showRecSkeleton) "جاري تحميل المكتبة..." else "${filteredItems.size} عنصر • $filteredPhotos صورة • $filteredVideos فيديو • ${RecordingsEngine.formatSize(filteredBytes)}",
+                action = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (filteredItems.isNotEmpty() || selectionMode) {
+                            Surface(
+                                onClick = {
+                                    if (selectionMode) exitSelectionMode() else selectionMode = true
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selectionMode) p.accentEmerald else p.surface,
+                                border = BorderStroke(1.dp, if (selectionMode) Color.Transparent else p.border)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        if (selectionMode) AppIcons.Check else AppIcons.CheckSquare,
+                                        contentDescription = "تحديد متعدد",
+                                        tint = if (selectionMode) Color.White else p.textMain,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        if (selectionMode) "إنهاء" else "تحديد",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selectionMode) Color.White else p.textMain
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            )
+
+            // Busy progress banner (for batch export / share / delete — RTL shimmer sweep, zero spinner)
+            if (busyActionText != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = p.accentEmerald.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .rtlButtonShimmer(busy = true, shape = RoundedCornerShape(10.dp), highlightAlpha = 0.24f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(AppIcons.Activity, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(14.dp))
+                        Text(busyActionText!!, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.accentEmerald)
+                    }
+                }
+            }
+
+            // 2) CLEAN SEARCH + CALENDAR BAR (matching EventsPage design)
+            val calendarActive = dateRange == DateRangeFilter.SPECIFIC_DAY && !selectedDayKey.isNullOrBlank()
+            LibrarySearchAndCalendarBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "بحث بالاسم، التاريخ، الوقت...",
+                calendarActive = calendarActive,
+                calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
+                onOpenCalendar = { showCalendarDialog = true },
+                onClearCalendar = {
+                    selectedDayKey = null
+                    dateRange = DateRangeFilter.ALL
+                }
+            )
+
+            // 3) CLEAN TYPE PILLS ROW
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(
+                    Triple("all", "الكل (${recordings.size})", null),
+                    Triple("video", "فيديو ($totalVideos)", AppIcons.Video),
+                    Triple("photo", "صور ($totalPhotos)", AppIcons.Image)
+                ).forEach { (k, lbl, ic) ->
+                    val active = kindFilter == k
+                    Surface(
+                        onClick = { kindFilter = k },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (active) p.activePill else p.surface,
+                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (ic != null) {
+                                Icon(
+                                    imageVector = ic,
+                                    contentDescription = null,
+                                    tint = if (active) p.activePillText else if (k == "video") p.accentEmerald else p.accentBlue,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Text(
+                                text = lbl,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) p.activePillText else p.textMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4) SIMPLIFIED SINGLE-ROW SORT + DATE + DAY/NIGHT + GROUPING BAR (matching EventsPage!)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Clean 1-tap Sort Dropdown Pill
+                Box {
+                    val sortActive = sortMode != RecordingsSort.NEWEST
+                    Surface(
+                        onClick = { showSortMenu = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (sortActive) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
+                        border = BorderStroke(1.dp, if (sortActive) p.accentEmerald.copy(alpha = 0.6f) else p.border)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(AppIcons.Sliders, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.5.dp))
+                            Text(
+                                text = sortMode.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sortActive) p.accentEmerald else p.textMain
+                            )
+                            Icon(AppIcons.ChevronDown, contentDescription = null, tint = if (sortActive) p.accentEmerald else p.textMuted, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false },
+                        containerColor = p.surface
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            Column {
+                                RecordingsSort.entries.forEach { sm ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                sm.label,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (sortMode == sm) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (sortMode == sm) p.accentEmerald else p.textMain
+                                            )
+                                        },
+                                        trailingIcon = if (sortMode == sm) {
+                                            { Icon(AppIcons.Check, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(15.dp)) }
+                                        } else null,
+                                        onClick = {
+                                            sortMode = sm
+                                            showSortMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Quick date range chips (tap active to reset)
+                listOf(
+                    DateRangeFilter.TODAY,
+                    DateRangeFilter.YESTERDAY,
+                    DateRangeFilter.LAST_7_DAYS
+                ).forEach { range ->
+                    val active = dateRange == range
+                    Surface(
+                        onClick = {
+                            if (active) {
+                                dateRange = DateRangeFilter.ALL
+                                selectedDayKey = null
+                            } else {
+                                dateRange = range
+                                selectedDayKey = null
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) p.accentEmerald.copy(alpha = 0.14f) else p.surface,
+                        border = BorderStroke(1.dp, if (active) p.accentEmerald.copy(alpha = 0.6f) else p.border)
+                    ) {
+                        Text(
+                            text = range.label,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) p.accentEmerald else p.textMuted,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                        )
+                    }
+                }
+
+                // Day/Night quick filter cycler
+                val todIcon = when (timeOfDay) {
+                    TimeOfDayFilter.DAY -> AppIcons.Sun
+                    TimeOfDayFilter.NIGHT -> AppIcons.Moon
+                    TimeOfDayFilter.ALL -> AppIcons.Clock
+                }
+                val todActive = timeOfDay != TimeOfDayFilter.ALL
+                Surface(
+                    onClick = {
+                        timeOfDay = when (timeOfDay) {
+                            TimeOfDayFilter.ALL -> TimeOfDayFilter.DAY
+                            TimeOfDayFilter.DAY -> TimeOfDayFilter.NIGHT
+                            TimeOfDayFilter.NIGHT -> TimeOfDayFilter.ALL
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (todActive) p.accentBlue.copy(alpha = 0.14f) else p.surface,
+                    border = BorderStroke(1.dp, if (todActive) p.accentBlue.copy(alpha = 0.55f) else p.border)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = todIcon,
+                            contentDescription = null,
+                            tint = if (todActive) p.accentBlue else p.textMuted,
+                            modifier = Modifier.size(12.5.dp)
+                        )
+                        Text(
+                            text = if (todActive) timeOfDay.label else "الوقت",
+                            fontSize = 11.sp,
+                            fontWeight = if (todActive) FontWeight.Bold else FontWeight.Medium,
+                            color = if (todActive) p.accentBlue else p.textMuted
+                        )
+                    }
+                }
+
+                // Toggle grouping by Day sections
+                Surface(
+                    onClick = { groupByDay = !groupByDay },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (groupByDay) p.surface2 else Color.Transparent,
+                    border = BorderStroke(1.dp, if (groupByDay) p.borderStrong else p.border)
+                ) {
+                    Text(
+                        text = "بالأيام",
+                        fontSize = 11.sp,
+                        fontWeight = if (groupByDay) FontWeight.Bold else FontWeight.Medium,
+                        color = if (groupByDay) p.textMain else p.textMuted,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                    )
+                }
+
+                if (hasActiveFilters || sortMode != RecordingsSort.NEWEST) {
+                    Surface(
+                        onClick = {
+                            kindFilter = "all"
+                            dateRange = DateRangeFilter.ALL
+                            selectedDayKey = null
+                            timeOfDay = TimeOfDayFilter.ALL
+                            searchQuery = ""
+                            sortMode = RecordingsSort.NEWEST
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.dangerRed.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = "مسح",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.dangerRed,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.5.dp)
+                        )
+                    }
+                }
+            }
+
+            // 5) LAZY LOADING GRID (FRAME-0 RTL SHIMMER -> CROSSFADE -> 60/120FPS INFINITE SCROLL GRID)
+            SkeletonTransition(
+                isLoading = showRecSkeleton,
+                modifier = Modifier.weight(1f),
+                skeleton = {
+                    RecordingsGridSkeleton(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = 2.dp, bottom = effectiveGridBottomPad)
+                    )
+                }
+            ) {
+                if (filteredItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(bottom = effectiveGridBottomPad),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(AppIcons.Film, contentDescription = null, tint = p.textSubtle, modifier = Modifier.size(34.dp))
+                            Text(
+                                text = if (hasActiveFilters) "لا توجد لقطات مطابقة لخيارات البحث أو التاريخ" else "لا توجد تسجيلات أو لقطات محفوظة بعد",
+                                color = p.textMuted,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center
+                            )
+                            if (hasActiveFilters) {
+                                OutlinedButton(
+                                    onClick = {
+                                        kindFilter = "all"
+                                        dateRange = DateRangeFilter.ALL
+                                        selectedDayKey = null
+                                        timeOfDay = TimeOfDayFilter.ALL
+                                        searchQuery = ""
+                                    },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("إعادة ضبط الفلاتر", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    CompositionLocalProvider(LocalScrollBusyProvider provides { gridState.isScrollInProgress }) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(2),
+                            contentPadding = PaddingValues(top = 2.dp, bottom = effectiveGridBottomPad),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize().imePadding()
+                        ) {
+                            if (groupByDay) {
+                                daySections.forEach { section ->
+                                    item(
+                                        key = "day_hdr_${section.dayKey}",
+                                        span = { GridItemSpan(maxLineSpan) },
+                                        contentType = "rec_day_header"
+                                    ) {
+                                        val allInDaySelected = section.items.isNotEmpty() && section.items.all { it.url in selectedUrls }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp, bottom = 2.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(AppIcons.Calendar, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(14.dp))
+                                                Text(
+                                                    text = section.arabicTitle,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = p.textMain
+                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = p.surface2,
+                                                    border = BorderStroke(1.dp, p.border)
+                                                ) {
+                                                    Text(
+                                                        text = "${section.items.size}",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = p.textMuted,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (selectionMode) {
+                                                Surface(
+                                                    onClick = {
+                                                        val urls = section.items.map { it.url }.toSet()
+                                                        selectedUrls = if (allInDaySelected) selectedUrls - urls else selectedUrls + urls
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = if (allInDaySelected) p.accentEmerald.copy(alpha = 0.16f) else p.surface,
+                                                    border = BorderStroke(1.dp, if (allInDaySelected) p.accentEmerald else p.border)
+                                                ) {
+                                                    Text(
+                                                        text = if (allInDaySelected) "إلغاء اليوم" else "تحديد اليوم",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (allInDaySelected) p.accentEmerald else p.textMuted,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    items(
+                                        items = section.items,
+                                        key = { it.url },
+                                        contentType = { if (it.kind == "video") "rec_video_card" else "rec_photo_card" }
+                                    ) { rec ->
+                                        val linkedFace = rec.faceId?.let { facesById[it] }
+                                        RecordingGridCard(
+                                            cfg = cfg,
+                                            rec = rec,
+                                            linkedFace = linkedFace,
+                                            nowEpochSec = nowEpochSec,
+                                            selectionMode = selectionMode,
+                                            selected = rec.url in selectedUrls,
+                                            onTap = {
+                                                if (selectionMode) {
+                                                    toggleSelectUrl(rec.url)
+                                                } else {
+                                                    val lbl = RecordingsEngine.displayTitleFor(rec)
+                                                    val ep = TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
+                                                    val full12 = TimeFormatters.format12HourFull(rec.modifiedAt, ep)
+                                                    onPreview(MediaPreviewRequest("$lbl — $full12", rec.url, rec.kind))
+                                                }
+                                            },
+                                            onLongPress = {
+                                                if (!selectionMode) selectionMode = true
+                                                toggleSelectUrl(rec.url)
+                                            },
+                                            onOpenPersonProfile = (linkedFace?.id ?: rec.faceId)?.takeIf { it.isNotBlank() }?.let { fid ->
+                                                { onOpenPersonProfile(fid) }
+                                            },
+                                            onCorrectPerson = if (DoorRepository.usesDirectCloud(cfg)) {
+                                                { correctPersonRec = rec }
+                                            } else null,
+                                            onRename = { startRename(rec) },
+                                            onExport = { runExport(listOf(rec)) },
+                                            onShare = { runShare(listOf(rec)) },
+                                            onDetails = { detailsItem = rec },
+                                            onDelete = { pendingDeleteItems = listOf(rec) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(
+                                    items = pagedItems,
+                                    key = { it.url },
+                                    contentType = { if (it.kind == "video") "rec_video_card" else "rec_photo_card" }
+                                ) { rec ->
+                                    val linkedFace = rec.faceId?.let { facesById[it] }
+                                    RecordingGridCard(
+                                        cfg = cfg,
+                                        rec = rec,
+                                        linkedFace = linkedFace,
+                                        nowEpochSec = nowEpochSec,
+                                        selectionMode = selectionMode,
+                                        selected = rec.url in selectedUrls,
+                                        onTap = {
+                                            if (selectionMode) {
+                                                toggleSelectUrl(rec.url)
+                                            } else {
+                                                val lbl = RecordingsEngine.displayTitleFor(rec)
+                                                val ep = TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
+                                                val full12 = TimeFormatters.format12HourFull(rec.modifiedAt, ep)
+                                                onPreview(MediaPreviewRequest("$lbl — $full12", rec.url, rec.kind))
+                                            }
+                                        },
+                                        onLongPress = {
+                                            if (!selectionMode) selectionMode = true
+                                            toggleSelectUrl(rec.url)
+                                        },
+                                        onOpenPersonProfile = (linkedFace?.id ?: rec.faceId)?.takeIf { it.isNotBlank() }?.let { fid ->
+                                            { onOpenPersonProfile(fid) }
+                                        },
+                                        onCorrectPerson = if (DoorRepository.usesDirectCloud(cfg)) {
+                                            { correctPersonRec = rec }
+                                        } else null,
+                                        onRename = { startRename(rec) },
+                                        onExport = { runExport(listOf(rec)) },
+                                        onShare = { runShare(listOf(rec)) },
+                                        onDetails = { detailsItem = rec },
+                                        onDelete = { pendingDeleteItems = listOf(rec) }
+                                    )
+                                }
+                            }
+
+                            // Incremental scroll bottom RTL Shimmer placeholder (auto-loads next +12 batch on scroll!)
+                            if (filteredItems.size > visibleLimit) {
+                                item(
+                                    key = "rec_load_more_shimmer",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "rec_load_more_shimmer"
+                                ) {
+                                    LoadMoreSkeletonFooter(mode = LoadMoreSkeletonMode.GRID_MEDIA)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick Jump-to-Top Floating Button when scrolled down (automatically clears above FloatingSelectionDock!)
+        if (showJumpTop) {
+            val motionScheme = MaterialTheme.motionScheme
+            val fabBottom = if (selectionMode) selectionDockBottom + 138.dp else bottomPad + 6.dp
+            Surface(
+                onClick = { scope.launch { AppMotion.scrollToIndex(gridState, 0, motionScheme) } },
+                shape = CircleShape,
+                color = p.activePill,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, bottom = fabBottom)
+                    .size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(AppIcons.ArrowUp, contentDescription = "العودة للأعلى", tint = p.activePillText, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Bottom Floating Multi-Select Action Bar directly above FloatingNavDock!
+        FloatingSelectionDock(
+            visible = selectionMode,
+            selectedCount = selectedUrls.size,
+            totalCount = filteredItems.size,
+            allSelected = allFilteredSelected,
+            bottomClearance = selectionDockBottom,
+            onToggleSelectAll = {
+                selectedUrls = if (allFilteredSelected) emptySet()
+                else filteredItems.map { it.url }.toSet()
+            },
+            onExit = { exitSelectionMode() },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            val isRecBusy = busyActionText != null
+            val canRename = selectedItemsList.size == 1 && !isRecBusy
+            val hasSel = selectedItemsList.isNotEmpty() && !isRecBusy
+            SelectionActionChip(
+                icon = AppIcons.Edit,
+                label = "تسمية",
+                enabled = canRename,
+                tint = p.textMain,
+                onClick = { selectedItemsList.firstOrNull()?.let { startRename(it) } },
+                modifier = Modifier.weight(1f)
+            )
+            SelectionActionChip(
+                icon = AppIcons.Save,
+                label = "للمعرض",
+                enabled = hasSel,
+                busy = isRecBusy && busyActionText?.contains("المعرض") == true,
+                tint = p.accentEmerald,
+                onClick = { runExport(selectedItemsList) },
+                modifier = Modifier.weight(1f)
+            )
+            SelectionActionChip(
+                icon = AppIcons.Share,
+                label = "مشاركة",
+                enabled = hasSel,
+                busy = isRecBusy && busyActionText?.contains("المشاركة") == true,
+                tint = p.accentBlue,
+                onClick = { runShare(selectedItemsList) },
+                modifier = Modifier.weight(1f)
+            )
+            SelectionActionChip(
+                icon = AppIcons.Trash,
+                label = "حذف (${selectedItemsList.size})",
+                enabled = hasSel,
+                busy = isRecBusy && busyActionText?.contains("حذف") == true,
+                tint = p.dangerRed,
+                danger = true,
+                onClick = { pendingDeleteItems = selectedItemsList },
+                modifier = Modifier.weight(1.15f)
+            )
+        }
+    }
+
+    // ==================== ARABIC MONTHLY CALENDAR DIALOG ====================
+    if (showCalendarDialog) {
+        ArabicMonthCalendarDialog(
+            dayCounts = dayCounts,
+            selectedDayKey = selectedDayKey,
+            nowEpochSec = nowEpochSec,
+            isLoading = !loadingState.initialLocalLoaded && recordings.isEmpty(),
+            onSelectDay = { key ->
+                selectedDayKey = key
+                dateRange = DateRangeFilter.SPECIFIC_DAY
+                showCalendarDialog = false
+            },
+            onClearDay = {
+                selectedDayKey = null
+                dateRange = DateRangeFilter.ALL
+                showCalendarDialog = false
+            },
+            onDismiss = { showCalendarDialog = false }
+        )
+    }
+
+    // ==================== RENAME DIALOG ====================
+    renamingItem?.let { target ->
+        var renamingRecNow by remember(target.url) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "إعادة تسمية اللقطة",
+            icon = AppIcons.Edit,
+            iconTint = p.accentBlue,
+            confirmBusy = renamingRecNow,
+            onDismiss = { if (!renamingRecNow) renamingItem = null },
+            confirmLabel = if (renamingRecNow) "جاري الحفظ..." else "حفظ الاسم",
+            onConfirm = {
+                if (renamingRecNow) return@SmartActionDialog
+                renamingRecNow = true
+                val draft = renameInput
+                scope.launch {
+                    try {
+                        val (ok, msg) = DoorRepository.renameMedia(ctx, target.url, draft)
+                        onToast(msg)
+                        renamingItem = null
+                        if (ok) onRefresh()
+                    } finally {
+                        renamingRecNow = false
+                    }
+                }
+            }
+        ) {
+            OutlinedTextField(
+                value = renameInput,
+                onValueChange = { if (it.length <= 80) renameInput = it },
+                label = { Text("الاسم الجديد") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "${renameInput.length}/80 • اترك الحقل فارغاً لاستعادة الاسم الافتراضي",
+                fontSize = 11.sp,
+                color = p.textMuted
+            )
+            if (!target.customTitle.isNullOrBlank()) {
+                TextButton(
+                    onClick = { renameInput = "" },
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("استعادة الاسم الافتراضي", fontSize = 11.5.sp, color = p.accentBlue)
+                }
+            }
+        }
+    }
+
+    // ==================== SAFETY CONFIRMATION DIALOG BEFORE DELETE ====================
+    if (pendingDeleteItems.isNotEmpty()) {
+        val targets = pendingDeleteItems
+        val isBatch = targets.size > 1
+        val vCount = targets.count { it.kind == "video" }
+        val pCount = targets.size - vCount
+        val bodyMsg = if (isBatch) {
+            "هل أنت متأكد من حذف ${targets.size} عناصر نهائياً ($vCount فيديو و $pCount صورة)؟\nلا يمكن التراجع عن هذا الإجراء بعد التنفيذ."
+        } else {
+            val lbl = RecordingsEngine.displayTitleFor(targets.first())
+            "هل أنت متأكد من حذف «$lbl» نهائياً؟\nلا يمكن التراجع عن هذا الإجراء بعد التنفيذ."
+        }
+        var deletingRecNow by remember(targets) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = if (isBatch) "تأكيد حذف ${targets.size} عناصر" else "تأكيد الحذف النهائي",
+            icon = AppIcons.ShieldAlert,
+            isDanger = true,
+            confirmBusy = deletingRecNow,
+            bodyText = bodyMsg,
+            onDismiss = { if (!deletingRecNow) pendingDeleteItems = emptyList() },
+            confirmLabel = if (deletingRecNow) "جاري الحذف..." else if (isBatch) "نعم، احذف الكل" else "نعم، احذف",
+            onConfirm = {
+                if (deletingRecNow) return@SmartActionDialog
+                deletingRecNow = true
+                busyActionText = "جاري حذف ${targets.size}..."
+                scope.launch {
+                    try {
+                        val (okCnt, failCnt) = DoorRepository.deleteMediaBatch(ctx, cfg, targets.map { it.url })
+                        if (selectionMode) {
+                            selectedUrls = selectedUrls - targets.map { it.url }.toSet()
+                            if (selectedUrls.isEmpty()) selectionMode = false
+                        }
+                        onToast(
+                            when {
+                                failCnt == 0 && okCnt == 1 -> "تم حذف الملف بنجاح"
+                                failCnt == 0 -> "تم حذف $okCnt عنصر بنجاح"
+                                else -> "تم حذف $okCnt وتعذر حذف $failCnt"
+                            }
+                        )
+                        pendingDeleteItems = emptyList()
+                        onRefresh()
+                    } finally {
+                        deletingRecNow = false
+                        busyActionText = null
+                    }
+                }
+            }
+        )
+    }
+
+    // ==================== FILE DETAILS DIALOG ====================
+    detailsItem?.let { item ->
+        val ep = TimeFormatters.resolveEpochSec(item.modifiedUnix, item.modifiedAt)
+        val full12 = TimeFormatters.format12HourFull(item.modifiedAt, ep)
+        val relAr = TimeFormatters.formatArabicRelativeTime(ep, nowEpochSec)
+        val isVid = item.kind == "video"
+        SmartActionDialog(
+            title = "تفاصيل اللقطة",
+            icon = if (isVid) AppIcons.Video else AppIcons.Image,
+            iconTint = if (isVid) p.accentEmerald else p.accentBlue,
+            onDismiss = { detailsItem = null },
+            confirmLabel = "إغلاق",
+            dismissLabel = null,
+            onConfirm = { detailsItem = null }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                DetailKvRow("الاسم:", RecordingsEngine.displayTitleFor(item))
+                DetailKvRow("النوع:", if (isVid) "مقطع فيديو" else "لقطة صورة")
+                DetailKvRow("التوقيت:", full12)
+                DetailKvRow("منذ:", relAr)
+                DetailKvRow("الحجم:", RecordingsEngine.formatSize(item.sizeBytes))
+                DetailKvRow("اسم الملف:", item.filename)
+                DetailKvRow("مكان الحفظ:", if (DoorRepository.usesDirectCloud(cfg)) "على الهاتف" else "على الكمبيوتر")
+            }
+        }
+    }
+
+    // Unified Active Correction Learning Dialog from RecordingsPage DropdownMenu
+    correctPersonRec?.let { targetRec ->
+        val curFace = targetRec.faceId?.let { facesById[it] }
+        val isVid = targetRec.kind == "video"
+        CorrectPersonAttributionDialog(
+            cfg = cfg,
+            faces = faces,
+            previewUrl = targetRec.url,
+            previewIsVideo = isVid,
+            currentFaceId = curFace?.id ?: targetRec.faceId,
+            currentPersonName = curFace?.name ?: targetRec.personName,
+            currentAvatarUrl = curFace?.imageUrl?.takeIf { it.isNotBlank() } ?: targetRec.faceImageUrl,
+            eventId = null,
+            snapshotUrl = if (!isVid) targetRec.url else null,
+            videoUrl = if (isVid) targetRec.url else null,
+            onDismiss = { correctPersonRec = null },
+            onCorrected = { res ->
+                correctPersonRec = null
+                onToast(res.message)
+                onRefresh()
+            },
+            onError = { msg -> onToast(msg) }
+        )
+    }
+}
+
+@Composable
+private fun DetailKvRow(label: String, value: String) {
+    val p = LocalAppPalette.current
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.textMuted)
+        Spacer(Modifier.width(8.dp))
+        Text(value, fontSize = 11.5.sp, color = p.textMain, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End)
+    }
+}
+
+@Composable
+private fun SelectionActionChip(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    tint: Color,
+    danger: Boolean = false,
+    busy: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    val effTint = if (enabled || busy) tint else p.textSubtle.copy(alpha = 0.45f)
+    Surface(
+        onClick = { if (enabled && !busy) onClick() },
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            !enabled && !busy -> p.surface2.copy(alpha = 0.55f)
+            danger -> p.dangerRed.copy(alpha = 0.12f)
+            else -> p.surface2
+        },
+        border = BorderStroke(
+            1.dp,
+            when {
+                !enabled && !busy -> p.border.copy(alpha = 0.45f)
+                danger -> p.dangerRed.copy(alpha = 0.45f)
+                else -> p.border
+            }
+        ),
+        modifier = modifier.rtlButtonShimmer(busy = busy, shape = RoundedCornerShape(10.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(icon, contentDescription = label, tint = effTint, modifier = Modifier.size(15.dp))
+            Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = effTint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RecordingGridCard(
+    cfg: ServerConfig,
+    rec: RecordingItem,
+    linkedFace: FaceItem? = null,
+    nowEpochSec: Long,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onOpenPersonProfile: (() -> Unit)? = null,
+    onCorrectPerson: (() -> Unit)? = null,
+    onRename: () -> Unit,
+    onExport: () -> Unit,
+    onShare: () -> Unit,
+    onDetails: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val isVid = rec.kind == "video"
+    val lbl = remember(rec.url, rec.customTitle, rec.filename, rec.kind) { RecordingsEngine.displayTitleFor(rec) }
+    val epochSec = remember(rec.modifiedUnix, rec.modifiedAt) { TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt) }
+    val timePart = remember(rec.modifiedAt, epochSec) { TimeFormatters.format12HourShort(rec.modifiedAt, epochSec) }
+    val relBucket = nowEpochSec / 60L
+    val relPart = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
+    val sizeStr = remember(rec.sizeBytes) { RecordingsEngine.formatSize(rec.sizeBytes) }
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(15.dp),
+        color = if (selected) (if (p.isDark) Color(0xFF13261F) else Color(0xFFECFDF5)) else p.surface,
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) p.accentEmerald else p.border
+        ),
+        shadowElevation = 0.dp,
+        modifier = Modifier.combinedClickable(
+            onClick = onTap,
+            onLongClick = onLongPress
+        )
+    ) {
+        Column {
+            Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = rec.url,
+                    isVideo = isVid,
+                    showVideoPlayOverlay = !selectionMode,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Top-Start: Selection Checkbox (in select mode) OR Video/Photo Icon Badge (in normal mode)
+                if (selectionMode) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (selected) p.accentEmerald else Color.Black.copy(alpha = 0.55f),
+                        border = BorderStroke(1.5.dp, if (selected) Color.White else Color.White.copy(alpha = 0.8f)),
+                        modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(22.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (selected) {
+                                Icon(AppIcons.Check, contentDescription = "محدد", tint = Color.White, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isVid) p.accentEmerald.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.72f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isVid) AppIcons.Video else AppIcons.Image,
+                            contentDescription = if (isVid) "فيديو" else "صورة",
+                            tint = Color.White,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = if (isVid) "فيديو" else "صورة",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                // Top-End: 12-hour capture timestamp (lightweight Box — zero Material Surface overhead per card!)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.74f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = timePart,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+
+                // Bottom-Start: Arabic relative time badge
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.66f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = relPart,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = 0.94f)
+                    )
+                }
+
+                // Bottom-End: Clickable Person Profile badge (identical to EventsPage — opens PersonProfileScreen!)
+                val badgePersonName = linkedFace?.name ?: rec.personName
+                val badgeAvatarUrl = linkedFace?.imageUrl?.takeIf { it.isNotBlank() } ?: rec.faceImageUrl
+                if (!badgePersonName.isNullOrBlank() && onOpenPersonProfile != null && !selectionMode) {
+                    PersonProfileBadgeOverlay(
+                        cfg = cfg,
+                        personName = badgePersonName,
+                        avatarUrl = badgeAvatarUrl,
+                        onClick = onOpenPersonProfile,
+                        compact = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .widthIn(max = 104.dp)
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 7.dp, bottom = 7.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isVid) AppIcons.Video else AppIcons.Image,
+                        contentDescription = if (isVid) "فيديو" else "صورة",
+                        tint = if (isVid) p.accentEmerald else p.accentBlue,
+                        modifier = Modifier.size(13.5.dp)
+                    )
+                    Text(
+                        text = lbl,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        color = p.textMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!selectionMode) {
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(AppIcons.MoreVertical, contentDescription = "خيارات", tint = p.textMuted, modifier = Modifier.size(15.dp))
+                            }
+                            if (menuExpanded) {
+                                DropdownMenu(
+                                    expanded = true,
+                                    onDismissRequest = { menuExpanded = false },
+                                    containerColor = p.surface
+                                ) {
+                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                        Column {
+                                            if (onOpenPersonProfile != null && !(linkedFace?.name ?: rec.personName).isNullOrBlank()) {
+                                                DropdownMenuItem(
+                                                    text = { Text("الملف الشخصي (${linkedFace?.name ?: rec.personName})", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald) },
+                                                    leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
+                                                    onClick = { menuExpanded = false; onOpenPersonProfile() }
+                                                )
+                                            }
+                                            if (onCorrectPerson != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("تصحيح الشخص", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.warnAmber) },
+                                                    leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(16.dp)) },
+                                                    onClick = { menuExpanded = false; onCorrectPerson() }
+                                                )
+                                            }
+                                            if ((onOpenPersonProfile != null && !(linkedFace?.name ?: rec.personName).isNullOrBlank()) || onCorrectPerson != null) {
+                                                HorizontalDivider(color = p.border)
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("إعادة تسمية", fontSize = 12.5.sp, color = p.textMain) },
+                                                leadingIcon = { Icon(AppIcons.Edit, contentDescription = null, tint = p.textMain, modifier = Modifier.size(16.dp)) },
+                                                onClick = { menuExpanded = false; onRename() }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("حفظ في المعرض", fontSize = 12.5.sp, color = p.textMain) },
+                                                leadingIcon = { Icon(AppIcons.Save, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
+                                                onClick = { menuExpanded = false; onExport() }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("مشاركة", fontSize = 12.5.sp, color = p.textMain) },
+                                                leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(16.dp)) },
+                                                onClick = { menuExpanded = false; onShare() }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("تفاصيل الملف", fontSize = 12.5.sp, color = p.textMain) },
+                                                leadingIcon = { Icon(AppIcons.Info, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp)) },
+                                                onClick = { menuExpanded = false; onDetails() }
+                                            )
+                                            HorizontalDivider(color = p.border)
+                                            DropdownMenuItem(
+                                                text = { Text("حذف", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.dangerRed) },
+                                                leadingIcon = { Icon(AppIcons.Trash, contentDescription = null, tint = p.dangerRed, modifier = Modifier.size(16.dp)) },
+                                                onClick = { menuExpanded = false; onDelete() }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, end = 3.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isVid) "فيديو" else "صورة",
+                        fontSize = 10.sp,
+                        color = if (isVid) p.accentEmerald else p.accentBlue,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Text(sizeStr, fontSize = 10.sp, color = p.textSubtle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArabicMonthCalendarDialog(
+    dayCounts: Map<String, Int>,
+    selectedDayKey: String?,
+    nowEpochSec: Long,
+    itemNoun: String = "لقطة",
+    isLoading: Boolean = false,
+    onSelectDay: (String) -> Unit,
+    onClearDay: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val emptyPluralNoun = if (itemNoun == "حدث") "أحداث" else "لقطات"
+    val initialCal = remember(selectedDayKey, nowEpochSec) {
+        Calendar.getInstance().apply {
+            if (selectedDayKey != null && selectedDayKey.length == 10) {
+                val y = selectedDayKey.substring(0, 4).toIntOrNull()
+                val m = selectedDayKey.substring(5, 7).toIntOrNull()
+                if (y != null && m != null) {
+                    set(Calendar.YEAR, y)
+                    set(Calendar.MONTH, (m - 1).coerceIn(0, 11))
+                    set(Calendar.DAY_OF_MONTH, 1)
+                }
+            } else {
+                timeInMillis = nowEpochSec * 1000L
+            }
+        }
+    }
+    var viewYear by remember { mutableStateOf(initialCal.get(Calendar.YEAR)) }
+    var viewMonth by remember { mutableStateOf(initialCal.get(Calendar.MONTH) + 1) } // 1..12
+
+    val cells = remember(viewYear, viewMonth, dayCounts, nowEpochSec) {
+        RecordingsEngine.buildCalendarMonth(viewYear, viewMonth, dayCounts, nowEpochSec)
+    }
+    val activeDaysInMonth = remember(cells) { cells.count { it.itemCount > 0 } }
+    val totalInMonth = remember(cells) { cells.sumOf { it.itemCount } }
+
+    fun shiftMonth(delta: Int) {
+        var m = viewMonth + delta
+        var y = viewYear
+        while (m < 1) { m += 12; y -= 1 }
+        while (m > 12) { m -= 12; y += 1 }
+        viewYear = y
+        viewMonth = m
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        // Triple-layer RTL guard (Theme + Activity attachBaseContext + Dialog View + CompositionLocal) -> ZERO Frame-0 LTR flash!
+        val dlgView = LocalView.current
+        SideEffect {
+            if (dlgView.layoutDirection != View.LAYOUT_DIRECTION_RTL) {
+                dlgView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.borderStrong),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Month navigation header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = { shiftMonth(-1) },
+                            shape = CircleShape,
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.ChevronRight, contentDescription = "الشهر السابق", tint = p.textMain, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = RecordingsEngine.arabicMonthYearTitle(viewYear, viewMonth),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = p.textMain
+                            )
+                            if (isLoading) {
+                                SkeletonTextLine(width = 112.dp, height = 11.dp)
+                            } else {
+                                Text(
+                                    text = if (totalInMonth > 0) "$totalInMonth $itemNoun في $activeDaysInMonth يوم" else "لا توجد $emptyPluralNoun في هذا الشهر",
+                                    fontSize = 11.sp,
+                                    color = if (totalInMonth > 0) p.accentEmerald else p.textMuted
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = { shiftMonth(1) },
+                            shape = CircleShape,
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.ChevronLeft, contentDescription = "الشهر التالي", tint = p.textMain, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
+                    // Weekday headers (Saturday -> Friday)
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        RecordingsEngine.calendarWeekdayHeaders.forEach { dayName ->
+                            Text(
+                                text = dayName,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = p.textSubtle,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    // Month grid rows (or RTL skeleton grid while data initializes)
+                    if (isLoading) {
+                        CalendarGridSkeleton()
+                    } else {
+                        val rows = cells.chunked(7)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            rows.forEach { week ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    week.forEach { cell ->
+                                        if (cell.dayOfMonth == 0) {
+                                            Spacer(modifier = Modifier.weight(1f).height(42.dp))
+                                        } else {
+                                            val isSelected = selectedDayKey == cell.dayKey
+                                            val hasItems = cell.itemCount > 0
+                                            Surface(
+                                                onClick = { onSelectDay(cell.dayKey) },
+                                                shape = RoundedCornerShape(11.dp),
+                                                color = when {
+                                                    isSelected -> p.activePill
+                                                    hasItems -> p.accentEmerald.copy(alpha = 0.12f)
+                                                    else -> Color.Transparent
+                                                },
+                                                border = when {
+                                                    isSelected -> null
+                                                    cell.isToday -> BorderStroke(1.4.dp, p.accentEmerald)
+                                                    hasItems -> BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.35f))
+                                                    else -> null
+                                                },
+                                                modifier = Modifier.weight(1f).height(42.dp)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Center
+                                                ) {
+                                                    Text(
+                                                        text = "${cell.dayOfMonth}",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isSelected || cell.isToday || hasItems) FontWeight.Bold else FontWeight.Medium,
+                                                        color = when {
+                                                            isSelected -> p.activePillText
+                                                            hasItems -> p.textMain
+                                                            else -> p.textMuted
+                                                        }
+                                                    )
+                                                    if (hasItems) {
+                                                        Text(
+                                                            text = "${cell.itemCount}",
+                                                            fontSize = 8.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (isSelected) p.activePillText.copy(alpha = 0.85f) else p.accentEmerald
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Footer quick actions (uniform 10.dp spacing & balanced 40.dp height)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSelectDay(RecordingsEngine.offsetDayKey(nowEpochSec, 0)) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.borderStrong),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(40.dp)
+                        ) {
+                            Text("اليوم", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onClearDay,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.borderStrong),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(40.dp)
+                        ) {
+                            Text("كل الأيام", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain, maxLines = 1)
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text("إغلاق", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== PAGE 4: UNIFIED SECURITY HUB (Faces + Schedules + Suspicious) ====================
+enum class SecurityHubTab(val label: String, val icon: ImageVector) {
+    FACES("الوجوه", AppIcons.FaceScan),
+    SCHEDULES("الجدولة", AppIcons.CalendarClock),
+    SUSPICIOUS("المشبوه", AppIcons.ShieldAlert)
+}
+
+@Composable
+internal fun SecurityHubPage(
+    cfg: ServerConfig,
+    faces: List<FaceItem>,
+    fullConfig: JSONObject?,
+    schedules: List<ScheduleItem>,
+    suspiciousActive: Boolean,
+    activeTab: SecurityHubTab,
+    onSelectTab: (SecurityHubTab) -> Unit,
+    topPad: Dp,
+    bottomPad: Dp,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onPushLiveFrame: () -> Unit,
+    onOpenPersonProfile: (String) -> Unit = {},
+    onToast: (String) -> Unit,
+    onRefresh: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val syncStatus by FaceSyncManager.status.collectAsState()
+
+    val headerSubtitle = when (activeTab) {
+        SecurityHubTab.FACES -> "التعرف على أفراد العائلة والضيوف"
+        SecurityHubTab.SCHEDULES -> "تسجيل تلقائي حسب الأوقات والأيام"
+        SecurityHubTab.SUSPICIOUS -> "تنبيه وتسجيل تلقائي عند أي نشاط مريب"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(top = topPad)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            PageHeader(
+                icon = AppIcons.ShieldCheck,
+                title = "مركز الأمان",
+                subtitle = headerSubtitle,
+                action = {
+                    if (activeTab == SecurityHubTab.FACES) {
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
+                                    if (msg.isNotBlank()) onToast(msg)
+                                    onRefresh()
+                                }
+                            },
+                            enabled = !syncStatus.syncing,
+                            modifier = Modifier.rtlButtonShimmer(busy = syncStatus.syncing, shape = CircleShape)
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = "مزامنة الوجوه", tint = p.textMain, modifier = Modifier.size(19.dp))
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.rtlButtonShimmer(busy = loadingState.isManualRefreshing, shape = CircleShape)
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = "تحديث", tint = p.textMuted, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            )
+
+            // Pinned 3-Tab Segmented Switcher: الوجوه | الجدولة | المشبوه (exact concentric 20/8/12)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                shadowElevation = if (p.isDark) 0.dp else 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SecurityHubTab.entries.forEach { tab ->
+                        val selected = activeTab == tab
+                        Surface(
+                            onClick = { onSelectTab(tab) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) p.activePill else Color.Transparent,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box {
+                                    Icon(
+                                        imageVector = tab.icon,
+                                        contentDescription = tab.label,
+                                        tint = if (selected) p.activePillText else p.textMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    if (tab == SecurityHubTab.SUSPICIOUS && suspiciousActive && !selected) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .align(Alignment.TopEnd)
+                                                .clip(CircleShape)
+                                                .background(p.dangerRed)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = if (selected) p.activePillText else p.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Direct sub-tab switch (zero dual-FBO Crossfade stutter!)
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (activeTab) {
+                SecurityHubTab.FACES -> FacesPage(
+                    cfg = cfg,
+                    faces = faces,
+                    topPad = 2.dp,
+                    bottomPad = bottomPad,
+                    loadingState = loadingState,
+                    onPushLiveFrame = onPushLiveFrame,
+                    onOpenPersonProfile = onOpenPersonProfile,
+                    onToast = onToast,
+                    onRefresh = onRefresh,
+                    showHeader = false
+                )
+
+                SecurityHubTab.SCHEDULES -> SchedulesPage(
+                    cfg = cfg,
+                    fullConfig = fullConfig,
+                    schedules = schedules,
+                    topPad = 2.dp,
+                    bottomPad = bottomPad,
+                    loadingState = loadingState,
+                    onToast = onToast,
+                    onRefresh = onRefresh,
+                    showHeader = false
+                )
+
+                SecurityHubTab.SUSPICIOUS -> SecurityPage(
+                    cfg = cfg,
+                    fullConfig = fullConfig,
+                    topPad = 2.dp,
+                    bottomPad = bottomPad,
+                    loadingState = loadingState,
+                    onToast = onToast,
+                    onRefresh = onRefresh,
+                    showHeader = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FaceRoleBadge(
+    role: String,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    val clean = role.trim().ifBlank { "عائلة" }
+    val (bg, fg, borderCol) = when (clean) {
+        "عائلة" -> Triple(p.accentEmerald.copy(alpha = 0.14f), p.accentEmerald, Color.Transparent)
+        "موثوق" -> Triple(p.accentBlue.copy(alpha = 0.14f), p.accentBlue, Color.Transparent)
+        "ضيف" -> Triple(p.warnAmber.copy(alpha = 0.15f), p.warnAmber, Color.Transparent)
+        "جار" -> Triple(p.accentEmerald.copy(alpha = 0.10f), p.accentEmerald, p.accentEmerald.copy(alpha = 0.28f))
+        "توصيل / خدمات" -> Triple(p.accentBlue.copy(alpha = 0.10f), p.accentBlue, p.accentBlue.copy(alpha = 0.28f))
+        else -> Triple(p.surface2, p.textMain, p.borderStrong)
+    }
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = bg,
+        border = if (borderCol != Color.Transparent) BorderStroke(0.8.dp, borderCol) else null,
+        modifier = modifier
+    ) {
+        Text(
+            text = clean,
+            fontSize = 10.sp,
+            color = fg,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+internal fun FaceRoleSelector(
+    selectedRole: String,
+    onRoleChanged: (String) -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    var customMode by remember { mutableStateOf(selectedRole.isNotBlank() && !FaceRoles.isBuiltIn(selectedRole)) }
+    var customText by remember { mutableStateOf(if (customMode) selectedRole else "") }
+
+    // Keep state synchronized when caller resets selectedRole back to a built-in default (e.g. after save)
+    LaunchedEffect(selectedRole) {
+        if (FaceRoles.isBuiltIn(selectedRole)) {
+            customMode = false
+        } else if (selectedRole.isNotBlank()) {
+            customMode = true
+            customText = selectedRole
+        }
+    }
+
+    val row1 = listOf("عائلة", "موثوق", "ضيف")
+    val row2 = listOf("جار", "توصيل / خدمات", FaceRoles.CUSTOM_ROLE_OPTION)
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(row1, row2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                rowItems.forEach { opt ->
+                    val isCustomBtn = opt == FaceRoles.CUSTOM_ROLE_OPTION
+                    val active = if (isCustomBtn) customMode else (!customMode && selectedRole == opt)
+                    Surface(
+                        onClick = {
+                            if (!enabled) return@Surface
+                            if (isCustomBtn) {
+                                customMode = true
+                                onRoleChanged(customText.trim())
+                            } else {
+                                customMode = false
+                                onRoleChanged(opt)
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (active) p.activePill else p.surface2,
+                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                            Text(
+                                text = opt,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) p.activePillText else p.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (customMode) {
+            OutlinedTextField(
+                value = customText,
+                onValueChange = { raw ->
+                    val limited = raw.take(FaceRoles.MAX_ROLE_LENGTH)
+                    customText = limited
+                    onRoleChanged(limited.trim())
+                },
+                label = { Text("اكتب اسم العلاقة (مثلاً: سائق، طبيب، حارس)") },
+                singleLine = true,
+                enabled = enabled,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+internal fun FaceBatchProgressCard(
+    progress: FaceBatchImportProgress,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    val fraction = if (progress.total > 0) {
+        (progress.processed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = p.surface2,
+        border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .rtlButtonShimmer(busy = progress.active, shape = RoundedCornerShape(14.dp), highlightAlpha = 0.14f)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (progress.active) {
+                        "جاري تحليل ${progress.processed} من ${progress.total} صورة..."
+                    } else {
+                        "اكتمل تحليل ${progress.total} صورة"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textMain
+                )
+                Text(
+                    text = "${(fraction * 100f).toInt()}%",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.accentEmerald
+                )
+            }
+            LinearProgressIndicator(
+                progress = { fraction },
+                color = p.accentEmerald,
+                trackColor = p.border,
+                gapSize = 0.dp,
+                drawStopIndicator = {},
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = p.accentEmerald.copy(alpha = 0.14f),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "مقبولة: ${progress.accepted}",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.accentEmerald,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = p.accentBlue.copy(alpha = 0.14f),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "مكررة: ${progress.duplicateSkipped}",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.accentBlue,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = p.warnAmber.copy(alpha = 0.14f),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "مستبعدة: ${progress.rejected}",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.warnAmber,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ==================== SUB-TAB 4A: FACES ====================
+@Composable
+fun FacesPage(
+    cfg: ServerConfig,
+    faces: List<FaceItem>,
+    topPad: Dp,
+    bottomPad: Dp,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onPushLiveFrame: () -> Unit,
+    onOpenPersonProfile: (String) -> Unit = {},
+    onToast: (String) -> Unit,
+    onRefresh: () -> Unit,
+    showHeader: Boolean = true
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val syncStatus by FaceSyncManager.status.collectAsState()
+    val liveAiOverlay by OnDeviceVisionEngine.overlayState.collectAsState()
+    var showAddFaceDialog by remember { mutableStateOf(false) }
+    var showTransferDialog by remember { mutableStateOf(false) }
+    var transferTabIsImport by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newRole by remember { mutableStateOf("عائلة") }
+    var saving by remember { mutableStateOf(false) }
+    var sharePin by remember { mutableStateOf("") }
+    var showSharePin by remember { mutableStateOf(false) }
+    var facePinBusy by remember { mutableStateOf(false) }
+    var importBlob by remember { mutableStateOf("") }
+    var pendingFacesExportReAuth by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingDeleteFace by remember { mutableStateOf<FaceItem?>(null) }
+    var editingFace by remember { mutableStateOf<FaceItem?>(null) }
+    var angleTargetFaceId by remember { mutableStateOf<String?>(null) }
+    var batchProgress by remember { mutableStateOf(FaceBatchImportProgress()) }
+    var batchActiveTargetId by remember { mutableStateOf<String?>(null) }
+    var roleFilter by remember { mutableStateOf("الكل") }
+    val filterRoleOptions = remember(faces) { FaceRoles.collectFilterRoles(faces) }
+    val totalSamplesCount = remember(faces) { faces.sumOf { it.sampleCount } }
+    val avgLearningPercent = remember(faces) {
+        if (faces.isEmpty()) 0 else faces.map { it.learningPercent }.average().toInt().coerceIn(0, 100)
+    }
+    var visibleFaceLimit by remember { mutableIntStateOf(12) }
+    var facesListReady by remember { mutableStateOf(false) }
+    var filteredFaces by remember { mutableStateOf<List<FaceItem>>(emptyList()) }
+
+    LaunchedEffect(roleFilter) {
+        visibleFaceLimit = 12
+    }
+    LaunchedEffect(faces, roleFilter) {
+        filteredFaces = withContext(Dispatchers.Default) {
+            if (roleFilter == "الكل") faces else faces.filter { it.role == roleFilter }
+        }
+        facesListReady = true
+    }
+    val pagedFaces = remember(filteredFaces, visibleFaceLimit) { filteredFaces.take(visibleFaceLimit) }
+    val hasMoreFaces = filteredFaces.size > visibleFaceLimit
+    val shouldLoadMoreFaces by remember(hasMoreFaces, visibleFaceLimit, facesListReady) {
+        derivedStateOf {
+            val totalLoaded = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            facesListReady && hasMoreFaces && totalLoaded > 0 && lastVisible >= totalLoaded - 3
+        }
+    }
+    LaunchedEffect(shouldLoadMoreFaces, visibleFaceLimit, filteredFaces.size) {
+        if (!shouldLoadMoreFaces) return@LaunchedEffect
+        delay(85L)
+        val next = (visibleFaceLimit + 12).coerceAtMost(filteredFaces.size)
+        if (next > visibleFaceLimit) visibleFaceLimit = next
+    }
+
+    fun runBatchAnglesImport(fid: String, uris: List<Uri>) {
+        if (uris.isEmpty() || fid.isBlank()) return
+        saving = true
+        batchActiveTargetId = fid
+        batchProgress = FaceBatchImportProgress(active = true, processed = 0, total = uris.size)
+        scope.launch {
+            try {
+                val summary = DoorRepository.importFaceBatchFromUris(
+                    ctx = ctx,
+                    cfg = cfg,
+                    uris = uris,
+                    targetFaceId = fid,
+                    onProgress = { prog -> batchProgress = prog }
+                )
+                onToast(summary.message)
+                if (summary.ok) {
+                    onRefresh()
+                    editingFace?.let { cur ->
+                        if (cur.id == fid && summary.finalSampleCount > 0) {
+                            editingFace = cur.copy(
+                                sampleCount = summary.finalSampleCount,
+                                learningPercent = summary.learningPercent.takeIf { it > 0 } ?: cur.learningPercent
+                            )
+                        }
+                    }
+                }
+            } finally {
+                saving = false
+                batchProgress = batchProgress.copy(active = false)
+                batchActiveTargetId = null
+            }
+        }
+    }
+
+    fun runBatchNewFaceImport(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (newName.isBlank()) {
+            onToast("أدخل الاسم أولاً قبل اختيار الصور")
+            return
+        }
+        saving = true
+        batchActiveTargetId = "__new__"
+        batchProgress = FaceBatchImportProgress(active = true, processed = 0, total = uris.size)
+        scope.launch {
+            try {
+                val summary = DoorRepository.importFaceBatchFromUris(
+                    ctx = ctx,
+                    cfg = cfg,
+                    uris = uris,
+                    targetFaceId = null,
+                    newFaceName = newName.trim(),
+                    newFaceRole = newRole,
+                    onProgress = { prog -> batchProgress = prog }
+                )
+                onToast(summary.message)
+                if (summary.ok) {
+                    newName = ""
+                    newRole = "عائلة"
+                    showAddFaceDialog = false
+                    onRefresh()
+                }
+            } finally {
+                saving = false
+                batchProgress = batchProgress.copy(active = false)
+                batchActiveTargetId = null
+            }
+        }
+    }
+
+    val importBundleFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        facePinBusy = true
+        scope.launch {
+            try {
+                val pinClean = sharePin.trim()
+                if (pinClean.isNotEmpty()) {
+                    val (ok, msg) = withContext(Dispatchers.Default) {
+                        FaceSyncManager.importEncryptedBundleFromUri(ctx, uri, pinClean)
+                    }
+                    onToast(msg)
+                    if (ok) {
+                        importBlob = ""
+                        sharePin = ""
+                        showTransferDialog = false
+                        onRefresh()
+                    }
+                } else {
+                    val txt = withContext(Dispatchers.IO) {
+                        runCatching {
+                            ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }.getOrNull()
+                    }
+                    if (!txt.isNullOrBlank()) {
+                        importBlob = txt.trim()
+                        onToast("تم تحميل الملف — أدخل رمز الحماية ثم اضغط «استيراد ودمج»")
+                    } else {
+                        onToast("تعذر قراءة ملف نقل الوجوه")
+                    }
+                }
+            } finally {
+                facePinBusy = false
+            }
+        }
+    }
+
+    val addAngleMultiPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(100)
+    ) { uris: List<Uri> ->
+        val fid = angleTargetFaceId
+        angleTargetFaceId = null
+        if (uris.isEmpty() || fid.isNullOrBlank()) return@rememberLauncherForActivityResult
+        runBatchAnglesImport(fid, uris)
+    }
+
+    val addAngleDocFallbackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        val fid = angleTargetFaceId
+        angleTargetFaceId = null
+        if (uris.isEmpty() || fid.isNullOrBlank()) return@rememberLauncherForActivityResult
+        runBatchAnglesImport(fid, uris)
+    }
+
+    val galleryMultiPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(100)
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        runBatchNewFaceImport(uris)
+    }
+
+    val galleryDocFallbackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        runBatchNewFaceImport(uris)
+    }
+
+    fun launchMultiPhotoGallery(forFaceId: String?) {
+        if (forFaceId != null) {
+            angleTargetFaceId = forFaceId
+            runCatching {
+                addAngleMultiPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }.onFailure {
+                runCatching { addAngleDocFallbackPicker.launch(arrayOf("image/*")) }
+                    .onFailure { onToast("تعذر فتح معرض الصور") }
+            }
+        } else {
+            runCatching {
+                galleryMultiPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }.onFailure {
+                runCatching { galleryDocFallbackPicker.launch(arrayOf("image/*")) }
+                    .onFailure { onToast("تعذر فتح معرض الصور") }
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalScrollBusyProvider provides { listState.isScrollInProgress }) {
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(start = 14.dp, end = 14.dp, top = topPad),
+        contentPadding = PaddingValues(bottom = bottomPad),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (showHeader) {
+            item(key = "faces_header", contentType = "faces_header") {
+                PageHeader(
+                    icon = AppIcons.FaceScan,
+                    title = "الوجوه المحفوظة",
+                    subtitle = "التعرف على أفراد العائلة والضيوف",
+                    action = {
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
+                                    if (msg.isNotBlank()) onToast(msg)
+                                    onRefresh()
+                                }
+                            },
+                            enabled = !syncStatus.syncing,
+                            modifier = Modifier.rtlButtonShimmer(busy = syncStatus.syncing, shape = CircleShape)
+                        ) {
+                            Icon(AppIcons.Refresh, contentDescription = "مزامنة مع البيسي", tint = p.textMain, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                )
+            }
+        }
+
+        // 1) Sleek Top Side-by-Side Action Row (20/8/12 concentric geometry): "إضافة وجه جديد" + "نقل الوجوه"
+        item(key = "faces_top_actions", contentType = "faces_actions") {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = { showAddFaceDialog = true },
+                        enabled = !saving,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = p.activePill,
+                            contentColor = p.activePillText
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .rtlButtonShimmer(busy = saving, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Plus, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "إضافة وجه جديد",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { showTransferDialog = true },
+                        enabled = !facePinBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.borderStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = p.surface2,
+                            contentColor = p.textMain
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .rtlButtonShimmer(busy = facePinBusy, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Share, contentDescription = null, tint = p.textMain, modifier = Modifier.size(15.5.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "نقل الوجوه",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.textMain,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2) Compact Live Face Learning Status Card (Engine readiness, enrolled count, samples, DB strength)
+        item(key = "faces_learning_status", contentType = "faces_learning") {
+            val isDirect = DoorRepository.usesDirectCloud(cfg)
+            val engineActive = !isDirect || (cfg.onDeviceAiEnabled && (FaceAiEngine.isReady() || liveAiOverlay.aiReady))
+            val engineStatusLabel = when {
+                !isDirect -> "عبر الكمبيوتر"
+                !cfg.onDeviceAiEnabled -> "متوقف"
+                engineActive -> "المحرك نشط"
+                else -> "جاهز محلياً"
+            }
+            val engineStatusTint = when {
+                isDirect && !cfg.onDeviceAiEnabled -> p.warnAmber
+                engineActive -> p.accentEmerald
+                else -> p.accentBlue
+            }
+            val strengthTierLabel = when {
+                faces.isEmpty() -> "بانتظار التسجيل"
+                avgLearningPercent >= 85 -> "قوة ممتازة"
+                avgLearningPercent >= 65 -> "قوة جيدة جداً"
+                avgLearningPercent >= 40 -> "قوة متوسطة"
+                else -> "أضف زوايا أكثر"
+            }
+            val strengthBarColor = when {
+                avgLearningPercent >= 85 -> p.accentEmerald
+                avgLearningPercent >= 55 -> p.accentBlue
+                else -> p.warnAmber
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                modifier = Modifier.rtlButtonShimmer(
+                    busy = syncStatus.syncing,
+                    shape = RoundedCornerShape(20.dp),
+                    highlightAlpha = 0.14f
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                AppIcons.Sparkles,
+                                contentDescription = null,
+                                tint = engineStatusTint,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "حالة التعلم الحي للوجوه",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = p.textMain,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = engineStatusTint.copy(alpha = 0.14f),
+                                border = BorderStroke(0.8.dp, engineStatusTint.copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(engineStatusTint)
+                                    )
+                                    Text(
+                                        text = engineStatusLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = engineStatusTint
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    if (!syncStatus.syncing) {
+                                        scope.launch {
+                                            val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
+                                            if (msg.isNotBlank()) onToast(msg)
+                                            onRefresh()
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = p.surface2,
+                                border = BorderStroke(1.dp, p.border),
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .rtlButtonShimmer(busy = syncStatus.syncing, shape = CircleShape)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        AppIcons.Refresh,
+                                        contentDescription = "مزامنة مع الكمبيوتر",
+                                        tint = p.textMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            Triple("الأشخاص", "${faces.size}", p.textMain),
+                            Triple("العينات المتعلمة", "$totalSamplesCount", p.accentBlue),
+                            Triple("قوة القاعدة", if (faces.isEmpty()) "0%" else "$avgLearningPercent%", strengthBarColor)
+                        ).forEach { (lbl, valueTxt, valCol) ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = p.surface2,
+                                border = BorderStroke(1.dp, p.border),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = valueTxt,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = valCol,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 10.sp,
+                                        color = p.textSubtle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (syncStatus.syncing) "جاري المزامنة..." else syncStatus.lastSyncedLabel,
+                                fontSize = 10.5.sp,
+                                color = p.textSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = strengthTierLabel,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = strengthBarColor
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { (avgLearningPercent / 100f).coerceIn(0f, 1f) },
+                            color = strengthBarColor,
+                            trackColor = p.surface2,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                        )
+                    }
+                }
+            }
+        }
+
+        val showFacesSkeleton = !facesListReady || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing || syncStatus.syncing) && faces.isEmpty())
+        if (showFacesSkeleton) {
+            item(key = "faces_skel_list", contentType = "faces_skel") {
+                FacesListSkeleton(rowCount = 4)
+            }
+        } else {
+            if (!cfg.onDeviceAiEnabled && DoorRepository.usesDirectCloud(cfg)) {
+                item(key = "faces_ai_disabled_warn", contentType = "faces_warn") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = p.warnAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                        border = BorderStroke(1.dp, p.warnAmber.copy(alpha = 0.42f))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(AppIcons.ShieldAlert, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "التعرف الذكي على الوجوه متوقف في الإعدادات — فعّله للرصد التلقائي أثناء البث",
+                                fontSize = 11.5.sp,
+                                color = p.textMain,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                }
+            }
+            if (faces.isNotEmpty()) {
+                item(key = "faces_role_filter", contentType = "faces_filter") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        filterRoleOptions.forEach { roleOpt ->
+                            val cnt = if (roleOpt == "الكل") faces.size else faces.count { it.role == roleOpt }
+                            val sel = roleFilter == roleOpt
+                            Surface(
+                                onClick = { roleFilter = roleOpt },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) p.activePill else p.surface,
+                                border = BorderStroke(1.dp, if (sel) Color.Transparent else p.border)
+                            ) {
+                                Text(
+                                    text = "$roleOpt ($cnt)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (sel) p.activePillText else p.textMuted,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (filteredFaces.isEmpty()) {
+                item(key = "faces_empty", contentType = "faces_empty") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            if (faces.isEmpty()) "لا توجد وجوه مسجلة بعد" else "لا توجد وجوه في تصنيف «$roleFilter»",
+                            color = p.textMuted,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            } else {
+                items(pagedFaces, key = { it.id }, contentType = { "face_row" }) { f ->
+                    val epochSec = remember(f.id, f.createdAt) { TimeFormatters.resolveEpochSec(0L, f.createdAt) }
+                    val time12 = remember(f.id, f.createdAt, epochSec) { TimeFormatters.format12HourFull(f.createdAt, epochSec) }
+                    val relAr = remember(f.id, epochSec) { TimeFormatters.formatArabicRelativeTime(epochSec) }
+                    val learnPct = f.learningPercent.coerceIn(0, 100)
+                    val learnColor = when {
+                        learnPct >= 85 -> p.accentEmerald
+                        learnPct >= 55 -> p.accentBlue
+                        else -> p.warnAmber
+                    }
+                    val learnHint = when {
+                        learnPct < 70 -> "أضف زوايا أكثر لرفع الدقة"
+                        learnPct < 90 -> "دقة جيدة جداً"
+                        else -> "تعلم ممتاز"
+                    }
+                    Surface(
+                        onClick = { onOpenPersonProfile(f.id) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = p.surface,
+                        border = BorderStroke(1.dp, p.border)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                MediaThumbnail(
+                                    cfg = cfg,
+                                    url = f.imageUrl,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(50.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            f.name,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = p.textMain,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        FaceRoleBadge(role = f.role)
+                                        Surface(shape = RoundedCornerShape(999.dp), color = p.accentBlue.copy(alpha = 0.13f)) {
+                                            Text(
+                                                text = if (f.sampleCount == 1) "عينة 1" else "${f.sampleCount} عينة",
+                                                fontSize = 10.sp,
+                                                color = p.accentBlue,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        if (f.pendingSuggestionsCount > 0) {
+                                            Surface(shape = RoundedCornerShape(999.dp), color = p.accentEmerald.copy(alpha = 0.16f)) {
+                                                Text(
+                                                    text = "اقتراح ${f.pendingSuggestionsCount}",
+                                                    fontSize = 9.5.sp,
+                                                    color = p.accentEmerald,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text("$time12 • $relAr", fontSize = 10.5.sp, color = p.textSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (DoorRepository.usesDirectCloud(cfg)) {
+                                    IconButton(
+                                        onClick = { editingFace = f },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(AppIcons.Edit, contentDescription = "تعديل الوجه", tint = p.textMuted, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { pendingDeleteFace = f },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(AppIcons.Trash, contentDescription = "حذف", tint = p.dangerRed, modifier = Modifier.size(17.dp))
+                                }
+                            }
+
+                            // Per-Face Learning Progress Strip (`نسبة التعلم: X%` + contextual tip)
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "نسبة التعلم: $learnPct%",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = learnColor
+                                    )
+                                    Text(
+                                        text = learnHint,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (learnPct < 70) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (learnPct < 70 && DoorRepository.usesDirectCloud(cfg)) p.accentBlue else p.textSubtle,
+                                        modifier = if (learnPct < 70 && DoorRepository.usesDirectCloud(cfg)) {
+                                            Modifier.clickable { editingFace = f }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { learnPct / 100f },
+                                    color = learnColor,
+                                    trackColor = p.surface2,
+                                    gapSize = 0.dp,
+                                    drawStopIndicator = {},
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                )
+                            }
+                        }
+                    }
+                }
+                if (hasMoreFaces) {
+                    item(key = "faces_load_more_shimmer", contentType = "faces_load_more") {
+                        LoadMoreSkeletonFooter(mode = LoadMoreSkeletonMode.FACES_LIST)
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    // Step-up Re-Auth Gate for exporting sensitive encrypted face database
+    pendingFacesExportReAuth?.let { onOk ->
+        ReAuthGateDialog(
+            title = "تأكيد نقل قاعدة الوجوه",
+            subtitle = "تحقق من هويتك قبل تصدير قاعدة الوجوه المشفّرة",
+            onDismiss = { pendingFacesExportReAuth = null },
+            onVerified = {
+                pendingFacesExportReAuth = null
+                onOk()
+            }
+        )
+    }
+
+    // Add New Face SmartActionDialog (Multi-Select up to 30 Photos + Live Camera + Expanded/Custom Roles)
+    if (showAddFaceDialog) {
+        val isBatchNew = batchProgress.active && batchActiveTargetId == "__new__"
+        val addBusy = saving || isBatchNew
+        val canSubmitNew = newName.trim().isNotBlank() && newRole.trim().isNotBlank()
+        SmartActionDialog(
+            title = "إضافة وجه جديد",
+            icon = AppIcons.FaceScan,
+            iconTint = p.accentEmerald,
+            confirmColor = p.activePill,
+            confirmContentColor = p.activePillText,
+            confirmEnabled = canSubmitNew,
+            confirmBusy = addBusy,
+            confirmLabel = if (addBusy) "جاري المعالجة..." else "اختيار صور للتعلم",
+            dismissLabel = "إغلاق",
+            onDismiss = { if (!addBusy) showAddFaceDialog = false },
+            onConfirm = {
+                if (addBusy) return@SmartActionDialog
+                if (!canSubmitNew) {
+                    onToast("أدخل الاسم والعلاقة أولاً")
+                    return@SmartActionDialog
+                }
+                launchMultiPhotoGallery(forFaceId = null)
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { if (it.length <= 40) newName = it },
+                    label = { Text("الاسم (مثلاً: خليل)") },
+                    singleLine = true,
+                    enabled = !addBusy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("تصنيف العلاقة", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMuted)
+                FaceRoleSelector(
+                    selectedRole = newRole,
+                    onRoleChanged = { newRole = it },
+                    enabled = !addBusy
+                )
+                Text(
+                    text = "يمكنك اختيار صورة واحدة أو عدة صور بوضعيات وإضاءات مختلفة في نقرة واحدة بلا حد أقصى للعينات لرفع دقة التعرف.",
+                    fontSize = 11.sp,
+                    color = p.textSubtle,
+                    lineHeight = 16.sp
+                )
+                OutlinedButton(
+                    onClick = {
+                        if (newName.isBlank()) {
+                            onToast("أدخل الاسم أولاً")
+                            return@OutlinedButton
+                        }
+                        saving = true
+                        onPushLiveFrame()
+                        scope.launch {
+                            try {
+                                delay(450)
+                                val (ok, msg) = DoorRepository.enrollLiveFace(
+                                    ctx, cfg, newName.trim(), FaceRoles.sanitizeRole(newRole)
+                                )
+                                onToast(msg)
+                                if (ok) {
+                                    newName = ""
+                                    newRole = "عائلة"
+                                    showAddFaceDialog = false
+                                    onRefresh()
+                                }
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    },
+                    enabled = !addBusy && canSubmitNew,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, p.borderStrong),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .rtlButtonShimmer(busy = saving && !isBatchNew, shape = RoundedCornerShape(12.dp))
+                ) {
+                    Icon(AppIcons.Camera, contentDescription = null, tint = p.textMain, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("التقاط مباشر من الكاميرا", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                }
+                if (isBatchNew) {
+                    FaceBatchProgressCard(progress = batchProgress)
+                }
+            }
+        }
+    }
+
+    // Cross-Device PIN Face Transfer & PC LAN Sync SmartActionDialog
+    if (showTransferDialog) {
+        val runProtectedExport: (() -> Unit) -> Unit = { action ->
+            val lockCfg = AppLockManager.settings.value
+            if (lockCfg.enabled && lockCfg.requireAuthForSecrets) {
+                pendingFacesExportReAuth = action
+            } else {
+                action()
+            }
+        }
+        val detectedValidBundle = remember(importBlob) {
+            SecurityCrypto.sanitizeBundleToken(
+                importBlob,
+                listOf(
+                    FaceTransferEngine.BUNDLE_PREFIX_V3,
+                    FaceTransferEngine.BUNDLE_PREFIX_V2,
+                    FaceTransferEngine.BUNDLE_PREFIX_V1
+                )
+            ) != null
+        }
+
+        SmartActionDialog(
+            title = "نقل ومزامنة الوجوه",
+            icon = AppIcons.Share,
+            iconTint = p.accentBlue,
+            confirmColor = p.activePill,
+            confirmContentColor = p.activePillText,
+            confirmEnabled = if (transferTabIsImport) {
+                importBlob.isNotBlank() && sharePin.trim().isNotEmpty()
+            } else {
+                faces.isNotEmpty() && SecurityCrypto.normalizePinDigits(sharePin).length >= SecurityCrypto.MIN_PIN_LENGTH
+            },
+            confirmBusy = facePinBusy,
+            confirmLabel = when {
+                facePinBusy && transferTabIsImport -> "جاري الدمج..."
+                facePinBusy -> "جاري التشفير..."
+                transferTabIsImport -> "استيراد ودمج الوجوه"
+                else -> "نسخ رمز النقل"
+            },
+            dismissLabel = "إغلاق",
+            onDismiss = { if (!facePinBusy) showTransferDialog = false },
+            onConfirm = {
+                if (facePinBusy) return@SmartActionDialog
+                if (!transferTabIsImport) {
+                    val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
+                    if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
+                        onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
+                        return@SmartActionDialog
+                    }
+                    runProtectedExport {
+                        facePinBusy = true
+                        scope.launch {
+                            try {
+                                val (ok, codeOrErr) = withContext(Dispatchers.Default) {
+                                    FaceSyncManager.exportEncryptedBundleResult(ctx, pinNorm)
+                                }
+                                if (!ok) {
+                                    onToast(codeOrErr)
+                                } else {
+                                    val copied = copySensitiveToClipboard(ctx, "SmartDoorCam Encrypted Faces", codeOrErr)
+                                    if (copied) {
+                                        onToast("تم نسخ رمز نقل الوجوه المضغوط (${faces.size} وجه) — الصقه في الهاتف الآخر")
+                                    } else {
+                                        onToast("الحزمة كبيرة للحافظة — اضغط «مشاركة كملف مشفّر (.sdcf)»")
+                                    }
+                                }
+                            } finally {
+                                facePinBusy = false
+                            }
+                        }
+                    }
+                } else {
+                    if (importBlob.isBlank()) {
+                        onToast("الصق رمز النقل أو اختر ملف .sdcf أولاً")
+                        return@SmartActionDialog
+                    }
+                    if (sharePin.trim().isEmpty()) {
+                        onToast("أدخل رمز الحماية (PIN) أولاً")
+                        return@SmartActionDialog
+                    }
+                    facePinBusy = true
+                    scope.launch {
+                        try {
+                            val (ok, msg) = withContext(Dispatchers.Default) {
+                                FaceSyncManager.importEncryptedBundle(ctx, importBlob, sharePin.trim())
+                            }
+                            onToast(msg)
+                            if (ok) {
+                                importBlob = ""
+                                sharePin = ""
+                                showTransferDialog = false
+                                onRefresh()
+                            }
+                        } finally {
+                            facePinBusy = false
+                        }
+                    }
+                }
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Concentric 20/8/12 Export | Import Segmented Switcher
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = p.surface2,
+                    border = BorderStroke(1.dp, p.border)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(false to "تصدير (إرسال)", true to "استيراد (دمج)").forEach { (isImp, lbl) ->
+                            val sel = transferTabIsImport == isImp
+                            Surface(
+                                onClick = { if (!facePinBusy) transferTabIsImport = isImp },
+                                shape = RoundedCornerShape(11.dp),
+                                color = if (sel) p.activePill else Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = lbl,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (sel) p.activePillText else p.textMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = sharePin,
+                    onValueChange = { if (it.length <= 32) sharePin = it },
+                    label = { Text("رمز الحماية (6+ خانات)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    visualTransformation = if (showSharePin) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showSharePin = !showSharePin }) {
+                            Text(if (showSharePin) "إخفاء" else "إظهار", fontSize = 11.sp)
+                        }
+                    },
+                    singleLine = true,
+                    enabled = !facePinBusy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (!transferTabIsImport) {
+                    Text(
+                        text = "يتم ضغط وتشفير جميع الوجوه (${faces.size}) وزواياها ($totalSamplesCount عينة) محلياً بتشفير AES-256-GCM قبل النقل.",
+                        fontSize = 11.sp,
+                        color = p.textSubtle,
+                        lineHeight = 16.sp
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
+                            if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
+                                onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
+                                return@OutlinedButton
+                            }
+                            runProtectedExport {
+                                facePinBusy = true
+                                scope.launch {
+                                    try {
+                                        val (file, msg) = withContext(Dispatchers.Default) {
+                                            FaceSyncManager.exportEncryptedBundleToShareFile(ctx, pinNorm)
+                                        }
+                                        if (file == null) {
+                                            onToast(msg)
+                                        } else {
+                                            val uri = androidx.core.content.FileProvider.getUriForFile(
+                                                ctx,
+                                                "${ctx.packageName}.fileprovider",
+                                                file
+                                            )
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/octet-stream"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "SmartDoorCam Encrypted Faces")
+                                                clipData = ClipData.newUri(ctx.contentResolver, "SmartDoorCam Faces", uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                ctx.startActivity(
+                                                    Intent.createChooser(shareIntent, "مشاركة ملف الوجوه المشفّر").apply {
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                )
+                                            }.onFailure {
+                                                onToast("تعذر فتح نافذة المشاركة")
+                                            }
+                                        }
+                                    } finally {
+                                        facePinBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !facePinBusy && faces.isNotEmpty(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .rtlButtonShimmer(busy = facePinBusy, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("مشاركة كملف مشفّر (.sdcf)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
+                                if (msg.isNotBlank()) onToast(msg)
+                                onRefresh()
+                            }
+                        },
+                        enabled = !syncStatus.syncing && !facePinBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.borderStrong),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .rtlButtonShimmer(busy = syncStatus.syncing, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Refresh, contentDescription = null, tint = p.textMain, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (syncStatus.syncing) "جاري المزامنة مع الكمبيوتر..." else "مزامنة فورية مع الكمبيوتر (Wi-Fi)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textMain
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val clip = readTextFromClipboard(ctx)
+                                if (clip.isNullOrBlank()) {
+                                    onToast("الحافظة فارغة — انسخ رمز النقل أولاً")
+                                } else {
+                                    importBlob = clip
+                                    onToast("تم لصق رمز النقل من الحافظة")
+                                }
+                            },
+                            enabled = !facePinBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                        ) {
+                            Text("لصق من الحافظة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    importBundleFilePicker.launch(arrayOf("*/*"))
+                                }.onFailure {
+                                    onToast("تعذر فتح مستعرض الملفات")
+                                }
+                            },
+                            enabled = !facePinBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                        ) {
+                            Text("استيراد ملف (.sdcf)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = importBlob,
+                        onValueChange = { importBlob = it },
+                        label = { Text("رمز النقل المشفّر (SDCF3 / SDCF2)") },
+                        maxLines = 3,
+                        enabled = !facePinBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (importBlob.isNotBlank()) {
+                        Text(
+                            text = if (detectedValidBundle) {
+                                "تم التعرف على حزمة نقل وجوه صالحة (${importBlob.length} حرف) — جاهزة للدمج"
+                            } else {
+                                "تأكد من لصق الرمز كاملاً بدءاً من SDCF3: أو SDCF2:"
+                            },
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (detectedValidBundle) p.accentEmerald else p.warnAmber
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Edit Face Metadata & Multi-Angle Batch Sample Dialog
+    editingFace?.let { targetFace ->
+        val liveTarget = faces.firstOrNull { it.id == targetFace.id } ?: targetFace
+        var editName by remember(targetFace.id) { mutableStateOf(targetFace.name) }
+        var editRole by remember(targetFace.id) { mutableStateOf(targetFace.role) }
+        var updatingFace by remember(targetFace.id) { mutableStateOf(false) }
+        val isBatchImportingThis = batchProgress.active && batchActiveTargetId == targetFace.id
+        val dialogBusy = updatingFace || isBatchImportingThis
+        SmartActionDialog(
+            title = "تعديل بيانات الوجه",
+            icon = AppIcons.Edit,
+            iconTint = p.accentEmerald,
+            confirmColor = p.activePill,
+            confirmContentColor = p.activePillText,
+            confirmEnabled = editName.isNotBlank() && editRole.trim().isNotBlank() && !isBatchImportingThis,
+            confirmBusy = dialogBusy,
+            confirmLabel = when {
+                isBatchImportingThis -> "جاري استيراد الصور..."
+                updatingFace -> "جاري الحفظ..."
+                else -> "حفظ التعديلات"
+            },
+            onDismiss = { if (!dialogBusy) editingFace = null },
+            onConfirm = {
+                if (dialogBusy) return@SmartActionDialog
+                updatingFace = true
+                scope.launch {
+                    try {
+                        val (ok, msg) = DoorRepository.updateFaceMetadata(
+                            ctx, cfg, targetFace.id, editName.trim(), FaceRoles.sanitizeRole(editRole)
+                        )
+                        onToast(msg)
+                        if (ok) {
+                            editingFace = null
+                            onRefresh()
+                        }
+                    } finally {
+                        updatingFace = false
+                    }
+                }
+            }
+        ) {
+            OutlinedTextField(
+                value = editName,
+                onValueChange = { if (it.length <= 40) editName = it },
+                label = { Text("الاسم") },
+                singleLine = true,
+                enabled = !dialogBusy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+            FaceRoleSelector(
+                selectedRole = editRole,
+                onRoleChanged = { editRole = it },
+                enabled = !dialogBusy
+            )
+            OutlinedButton(
+                onClick = { launchMultiPhotoGallery(forFaceId = targetFace.id) },
+                enabled = !dialogBusy,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+                    .rtlButtonShimmer(busy = isBatchImportingThis, shape = RoundedCornerShape(12.dp))
+            ) {
+                Icon(AppIcons.Image, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "استيراد صور وزوايا إضافية (${liveTarget.sampleCount} عينة حالياً)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.accentBlue
+                )
+            }
+            if (isBatchImportingThis) {
+                FaceBatchProgressCard(progress = batchProgress)
+            }
+        }
+    }
+
+    pendingDeleteFace?.let { targetFace ->
+        var deletingFaceNow by remember(targetFace.id) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "تأكيد حذف الوجه",
+            icon = AppIcons.ShieldAlert,
+            isDanger = true,
+            confirmBusy = deletingFaceNow,
+            bodyText = "هل تريد حذف وجه «${targetFace.name}» من قاعدة التعرف المحلي؟",
+            onDismiss = { if (!deletingFaceNow) pendingDeleteFace = null },
+            confirmLabel = if (deletingFaceNow) "جاري الحذف..." else "حذف",
+            onConfirm = {
+                if (deletingFaceNow) return@SmartActionDialog
+                deletingFaceNow = true
+                scope.launch {
+                    try {
+                        DoorRepository.deleteFace(ctx, cfg, targetFace.id)
+                        pendingDeleteFace = null
+                        onRefresh()
+                        onToast("تم حذف الوجه")
+                    } finally {
+                        deletingFaceNow = false
+                    }
+                }
+            }
+        )
+    }
+
+}
+
+// ==================== PAGE 5: SCHEDULES ====================
+@Composable
+fun SchedulesPage(
+    cfg: ServerConfig,
+    fullConfig: JSONObject?,
+    schedules: List<ScheduleItem>,
+    topPad: Dp,
+    bottomPad: Dp,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onToast: (String) -> Unit,
+    onRefresh: () -> Unit,
+    showHeader: Boolean = true
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var newName by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf("video") }
+    var startTime by remember { mutableStateOf("22:00") }
+    var endTime by remember { mutableStateOf("06:00") }
+    var intervalSec by remember { mutableStateOf("30") }
+    var retDays by remember { mutableStateOf("14") }
+    var selectedDays by remember { mutableStateOf(setOf(0, 1, 2, 3, 4, 5, 6)) }
+    var togglingScheduleId by remember { mutableStateOf<String?>(null) }
+    var savingSchedule by remember { mutableStateOf(false) }
+    var pendingDeleteSchedule by remember { mutableStateOf<ScheduleItem?>(null) }
+
+    val dayChips = listOf(
+        0 to "الإثنين", 1 to "الثلاثاء", 2 to "الأربعاء", 3 to "الخميس",
+        4 to "الجمعة", 5 to "السبت", 6 to "الأحد"
+    )
+
+    val listState = rememberLazyListState()
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(start = 14.dp, end = 14.dp, top = topPad),
+        contentPadding = PaddingValues(bottom = bottomPad),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (showHeader) {
+            item(key = "sch_header", contentType = "sch_header") {
+                PageHeader(
+                    icon = AppIcons.CalendarClock,
+                    title = "جدولة التسجيل",
+                    subtitle = "تسجيل تلقائي حسب الأوقات والأيام"
+                )
+            }
+        }
+
+        if (fullConfig == null || (!loadingState.initialLocalLoaded && schedules.isEmpty())) {
+            item(key = "sch_skeleton", contentType = "sch_skel") {
+                ScheduleFormSkeleton()
+            }
+        } else {
+            item(key = "sch_form", contentType = "sch_form") {
+                Surface(shape = RoundedCornerShape(18.dp), color = p.surface, border = BorderStroke(1.dp, p.border)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("إضافة جدول جديد", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = p.textMain)
+                        OutlinedTextField(
+                            value = newName,
+                            onValueChange = { newName = it },
+                            label = { Text("اسم الجدول") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("video" to "فيديو", "photo" to "صور").forEach { (k, lbl) ->
+                                val active = mode == k
+                                Surface(
+                                    onClick = { mode = k },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (active) p.activePill else p.surface2,
+                                    border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(if (k == "video") AppIcons.Video else AppIcons.Image, contentDescription = null, tint = if (active) p.activePillText else p.textMuted, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (active) p.activePillText else p.textMuted)
+                                    }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = startTime, onValueChange = { startTime = it },
+                                label = { Text("وقت البداية") },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = endTime, onValueChange = { endTime = it },
+                                label = { Text("وقت النهاية") },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text("أيام الأسبوع النشطة", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMuted)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(dayChips.take(4), dayChips.drop(4)).forEach { rowDays ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    rowDays.forEach { (dayIdx, dayLbl) ->
+                                        val active = dayIdx in selectedDays
+                                        Surface(
+                                            onClick = {
+                                                selectedDays = if (active) selectedDays - dayIdx else selectedDays + dayIdx
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (active) p.activePill else p.surface2,
+                                            border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = dayLbl,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (active) p.activePillText else p.textMuted,
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = intervalSec, onValueChange = { intervalSec = it },
+                                label = { Text("الفاصل / المدة (ث)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = retDays, onValueChange = { retDays = it },
+                                label = { Text("الحفظ (أيام)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                if (savingSchedule) return@Button
+                                val fc = fullConfig
+                                if (!TimeFormatters.isValidHhMm(startTime) || !TimeFormatters.isValidHhMm(endTime)) {
+                                    onToast("أدخل الوقت بصيغة صحيحة مثل 22:00")
+                                    return@Button
+                                }
+                                if (selectedDays.isEmpty()) {
+                                    onToast("اختر يوماً واحداً على الأقل")
+                                    return@Button
+                                }
+                                val iv = intervalSec.trim().toIntOrNull()?.coerceIn(5, 600) ?: 30
+                                val rd = retDays.trim().toIntOrNull()?.coerceIn(1, 180) ?: 14
+                                val daysSorted = selectedDays.sorted()
+                                val scheduleName = newName.trim().ifBlank { "جدول تسجيل ذكي" }
+                                val modeNow = mode
+                                val startNow = startTime.trim()
+                                val endNow = endTime.trim()
+                                savingSchedule = true
+                                scope.launch {
+                                    try {
+                                        val clone = withContext(Dispatchers.Default) {
+                                            val c = JSONObject(fc.toString())
+                                            val arr = c.optJSONArray("schedules") ?: JSONArray()
+                                            arr.put(
+                                                JSONObject()
+                                                    .put("id", "sch-${System.currentTimeMillis()}")
+                                                    .put("name", scheduleName)
+                                                    .put("enabled", true)
+                                                    .put("mode", modeNow)
+                                                    .put("start_time", startNow)
+                                                    .put("end_time", endNow)
+                                                    .put("days", JSONArray(daysSorted))
+                                                    .put("interval_seconds", iv)
+                                                    .put("clip_duration_seconds", iv.coerceAtLeast(15))
+                                                    .put("retention_days", rd)
+                                            )
+                                            c.put("schedules", arr)
+                                            c
+                                        }
+                                        if (DoorRepository.saveFullConfig(ctx, cfg, clone)) {
+                                            newName = ""
+                                            onRefresh()
+                                            onToast("تمت إضافة الجدول بنجاح")
+                                        } else {
+                                            onToast("تعذر حفظ الجدول — تحقق من الاتصال")
+                                        }
+                                    } finally {
+                                        savingSchedule = false
+                                    }
+                                }
+                            },
+                            enabled = !savingSchedule,
+                            colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .rtlButtonShimmer(busy = savingSchedule, shape = RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(AppIcons.Plus, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (savingSchedule) "جاري الحفظ..." else "حفظ الجدول", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (schedules.isEmpty()) {
+                item(key = "sch_empty", contentType = "sch_empty") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                        Text("لا توجد جداول تسجيل حالياً", color = p.textMuted, fontSize = 13.sp)
+                    }
+                }
+            } else {
+            items(schedules, key = { it.id }, contentType = { "sch_row" }) { s ->
+                val start12 = remember(s.id, s.startTime) { TimeFormatters.format12HourHm(s.startTime) }
+                val end12 = remember(s.id, s.endTime) { TimeFormatters.format12HourHm(s.endTime) }
+                val daysAr = remember(s.id, s.days) { TimeFormatters.formatDaysArabic(s.days) }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = p.surface,
+                    border = BorderStroke(1.dp, p.border),
+                    modifier = Modifier.rtlButtonShimmer(
+                        busy = togglingScheduleId == s.id,
+                        shape = RoundedCornerShape(14.dp),
+                        highlightAlpha = 0.16f
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(s.name, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textMain)
+                            Text(
+                                "${if (s.mode == "video") "فيديو" else "صور"} • $start12 – $end12",
+                                fontSize = 11.5.sp, color = p.textMuted
+                            )
+                            Text(
+                                "$daysAr • كل ${s.intervalSeconds}ث • حفظ ${s.retentionDays} يوم",
+                                fontSize = 10.5.sp, color = p.textSubtle
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Switch(
+                                checked = s.enabled,
+                                enabled = togglingScheduleId != s.id,
+                                onCheckedChange = { checked ->
+                                    if (togglingScheduleId != null) return@Switch
+                                    val fc = fullConfig
+                                    togglingScheduleId = s.id
+                                    scope.launch {
+                                        try {
+                                            val clone = withContext(Dispatchers.Default) {
+                                                val c = JSONObject(fc.toString())
+                                                val arr = c.optJSONArray("schedules") ?: return@withContext null
+                                                for (i in 0 until arr.length()) {
+                                                    val o = arr.optJSONObject(i) ?: continue
+                                                    if (o.optString("id") == s.id) o.put("enabled", checked)
+                                                }
+                                                c
+                                            } ?: return@launch
+                                            if (DoorRepository.saveFullConfig(ctx, cfg, clone)) onRefresh()
+                                            else onToast("تعذر تحديث حالة الجدول")
+                                        } finally {
+                                            togglingScheduleId = null
+                                        }
+                                    }
+                                }
+                            )
+                            IconButton(
+                                onClick = { pendingDeleteSchedule = s },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(AppIcons.Trash, contentDescription = "حذف", tint = p.dangerRed, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    pendingDeleteSchedule?.let { targetSch ->
+        var deletingSchNow by remember(targetSch.id) { mutableStateOf(false) }
+        SmartActionDialog(
+            title = "تأكيد حذف الجدول",
+            icon = AppIcons.ShieldAlert,
+            isDanger = true,
+            confirmBusy = deletingSchNow,
+            bodyText = "هل تريد حذف جدول «${targetSch.name}»؟",
+            onDismiss = { if (!deletingSchNow) pendingDeleteSchedule = null },
+            confirmLabel = if (deletingSchNow) "جاري الحذف..." else "حذف",
+            onConfirm = {
+                if (deletingSchNow) return@SmartActionDialog
+                val fc = fullConfig ?: run {
+                    pendingDeleteSchedule = null
+                    return@SmartActionDialog
+                }
+                deletingSchNow = true
+                scope.launch {
+                    try {
+                        val clone = withContext(Dispatchers.Default) {
+                            val c = JSONObject(fc.toString())
+                            val arr = c.optJSONArray("schedules") ?: return@withContext null
+                            val nextArr = JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                if (o.optString("id") != targetSch.id) nextArr.put(o)
+                            }
+                            c.put("schedules", nextArr)
+                            c
+                        } ?: return@launch
+                        if (DoorRepository.saveFullConfig(ctx, cfg, clone)) {
+                            pendingDeleteSchedule = null
+                            onRefresh()
+                            onToast("تم حذف الجدول")
+                        } else {
+                            pendingDeleteSchedule = null
+                            onToast("تعذر حذف الجدول")
+                        }
+                    } finally {
+                        deletingSchNow = false
+                    }
+                }
+            }
+        )
+    }
+
+}
+
+// ==================== PAGE 6: SUSPICIOUS BEHAVIOR ====================
+@Composable
+fun SecurityPage(
+    cfg: ServerConfig,
+    fullConfig: JSONObject?,
+    topPad: Dp,
+    bottomPad: Dp,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onToast: (String) -> Unit,
+    onRefresh: () -> Unit,
+    showHeader: Boolean = true
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val rules = remember(fullConfig) { fullConfig?.optJSONObject("suspicious_rules") }
+    var savingRules by remember { mutableStateOf(false) }
+    var rulesDirty by remember { mutableStateOf(false) }
+    var enabled by remember { mutableStateOf(rules?.optBoolean("enabled", true) ?: true) }
+    var nightWatchEnabled by remember { mutableStateOf(rules?.optBoolean("night_watch_enabled", true) ?: true) }
+    var repeatWinMin by remember { mutableStateOf((rules?.optInt("repeated_window_minutes", 60) ?: 60).toString()) }
+    var loiterSec by remember { mutableStateOf((rules?.optInt("loiter_seconds", 15) ?: 15).toString()) }
+    var autoRecSec by remember { mutableStateOf((rules?.optInt("auto_record_seconds", 20) ?: 20).toString()) }
+    var preBufSec by remember { mutableStateOf((rules?.optInt("pre_buffer_seconds", 12) ?: 12).toString()) }
+    var repLimit by remember { mutableStateOf((rules?.optInt("repeated_visits_limit", 3) ?: 3).toString()) }
+    var nightStart by remember { mutableStateOf(rules?.optString("night_start", "00:00") ?: "00:00") }
+    var nightEnd by remember { mutableStateOf(rules?.optString("night_end", "05:30") ?: "05:30") }
+    var faceThreshVal by remember { mutableStateOf((rules?.optDouble("face_match_threshold", 0.36) ?: 0.36).toFloat()) }
+    var tamperThreshVal by remember { mutableStateOf(rules?.optInt("tamper_dark_threshold", 16) ?: 16) }
+
+    // Hydrate from server/local config ONLY when user doesn't have unsaved draft edits (prevents 60s poll wipes!)
+    LaunchedEffect(rules) {
+        if (rules != null && !rulesDirty) {
+            enabled = rules.optBoolean("enabled", true)
+            nightWatchEnabled = rules.optBoolean("night_watch_enabled", true)
+            repeatWinMin = rules.optInt("repeated_window_minutes", 60).toString()
+            loiterSec = rules.optInt("loiter_seconds", 15).toString()
+            autoRecSec = rules.optInt("auto_record_seconds", 20).toString()
+            preBufSec = rules.optInt("pre_buffer_seconds", 12).toString()
+            repLimit = rules.optInt("repeated_visits_limit", 3).toString()
+            nightStart = rules.optString("night_start", "00:00")
+            nightEnd = rules.optString("night_end", "05:30")
+            faceThreshVal = rules.optDouble("face_match_threshold", 0.36).toFloat()
+            tamperThreshVal = rules.optInt("tamper_dark_threshold", 16)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 14.dp, end = 14.dp, top = topPad, bottom = bottomPad),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (showHeader) {
+            PageHeader(
+                icon = AppIcons.ShieldAlert,
+                title = "قواعد السلوك المشبوه",
+                subtitle = "تنبيه وتسجيل تلقائي عند أي نشاط مريب"
+            )
+        }
+
+        SkeletonTransition(
+            isLoading = fullConfig == null || !loadingState.initialLocalLoaded,
+            skeleton = { SuspiciousRulesSkeleton() }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // Quick Alert Snooze Card (mutes non-critical motion/known-face alerts for 15m/1h; critical alerts stay active!)
+            var snoozeRemMin by remember { mutableStateOf(AlertSnoozeManager.remainingMinutes(ctx)) }
+            Surface(shape = RoundedCornerShape(18.dp), color = p.surface, border = BorderStroke(1.dp, if (snoozeRemMin > 0) p.warnAmber.copy(alpha = 0.5f) else p.border)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("كتم التنبيهات غير الحرجة مؤقتاً", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = p.textMain)
+                            Text(
+                                text = if (snoozeRemMin > 0) "التنبيهات الاعتيادية مكتومة (متبقي $snoozeRemMin دقيقة)" else "لا يؤثر على تنبيهات الجرس أو السلوك المشبوه الحرج",
+                                fontSize = 11.sp,
+                                color = if (snoozeRemMin > 0) p.warnAmber else p.textMuted
+                            )
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = {
+                                AlertSnoozeManager.snoozeForMinutes(ctx, 15)
+                                snoozeRemMin = AlertSnoozeManager.remainingMinutes(ctx)
+                                onToast("تم كتم التنبيهات غير الحرجة لمدة 15 دقيقة")
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("15 دقيقة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                AlertSnoozeManager.snoozeForMinutes(ctx, 60)
+                                snoozeRemMin = AlertSnoozeManager.remainingMinutes(ctx)
+                                onToast("تم كتم التنبيهات غير الحرجة لمدة ساعة")
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("ساعة واحدة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            }
+                        }
+                        if (snoozeRemMin > 0) {
+                            Surface(
+                                onClick = {
+                                    AlertSnoozeManager.cancelSnooze(ctx)
+                                    snoozeRemMin = 0
+                                    onToast("تم استئناف جميع التنبيهات")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = p.accentEmerald.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.45f)),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text("إلغاء الكتم", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(shape = RoundedCornerShape(18.dp), color = p.surface, border = BorderStroke(1.dp, p.border)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("التسجيل التلقائي عند الاشتباه", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = p.textMain)
+                        Switch(checked = enabled, onCheckedChange = { enabled = it; rulesDirty = true })
+                    }
+                    HorizontalDivider(color = p.border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("المراقبة الليلية", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = p.textMain)
+                        Switch(checked = nightWatchEnabled, onCheckedChange = { nightWatchEnabled = it; rulesDirty = true })
+                    }
+                    HorizontalDivider(color = p.border)
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = loiterSec, onValueChange = { loiterSec = it; rulesDirty = true },
+                            label = { Text("مدة الوقوف (ثانية)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = autoRecSec, onValueChange = { autoRecSec = it; rulesDirty = true },
+                            label = { Text("مدة التسجيل (ثانية)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = preBufSec, onValueChange = { preBufSec = it; rulesDirty = true },
+                            label = { Text("التسجيل المسبق (ثانية)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = repLimit, onValueChange = { repLimit = it; rulesDirty = true },
+                            label = { Text("مرات التكرار") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = repeatWinMin, onValueChange = { repeatWinMin = it; rulesDirty = true },
+                            label = { Text("نافذة التكرار (دقيقة)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(value = nightStart, onValueChange = { nightStart = it; rulesDirty = true }, label = { Text("بداية الليل") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = nightEnd, onValueChange = { nightEnd = it; rulesDirty = true }, label = { Text("نهاية الليل") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f))
+                    }
+
+                    // Intuitive Arabic Presets for Face Recognition Strictness (replaces raw technical float!)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("دقة التعرف على الوجوه", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("${(faceThreshVal * 100).toInt()}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald)
+                        }
+                        val facePresets = remember { listOf("مرنة" to 0.32f, "متوازنة" to 0.36f, "صارمة" to 0.42f) }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            facePresets.forEach { (lbl, presetVal) ->
+                                val selected = kotlin.math.abs(faceThreshVal - presetVal) < 0.025f
+                                Surface(
+                                    onClick = { faceThreshVal = presetVal; rulesDirty = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) p.activePill else p.surface2,
+                                    border = BorderStroke(1.dp, if (selected) Color.Transparent else p.border),
+                                    modifier = Modifier.weight(1f).height(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = lbl,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) p.activePillText else p.textMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Intuitive Arabic Presets for Lens Tamper Sensitivity (replaces raw integer!)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("حساسية رصد تغطية العدسة", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                        val tamperPresets = remember { listOf("منخفضة" to 10, "متوسطة" to 16, "عالية" to 24) }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            tamperPresets.forEach { (lbl, presetVal) ->
+                                val selected = when (presetVal) {
+                                    10 -> tamperThreshVal <= 12
+                                    24 -> tamperThreshVal >= 21
+                                    else -> tamperThreshVal in 13..20
+                                }
+                                Surface(
+                                    onClick = { tamperThreshVal = presetVal; rulesDirty = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) p.activePill else p.surface2,
+                                    border = BorderStroke(1.dp, if (selected) Color.Transparent else p.border),
+                                    modifier = Modifier.weight(1f).height(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = lbl,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) p.activePillText else p.textMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (savingRules) return@Button
+                            val fc = fullConfig
+                            if (!TimeFormatters.isValidHhMm(nightStart) || !TimeFormatters.isValidHhMm(nightEnd)) {
+                                onToast("أدخل وقت الليل بصيغة صحيحة مثل 00:00")
+                                return@Button
+                            }
+                            val safeLoiter = (loiterSec.trim().toIntOrNull() ?: 15).coerceIn(5, 180)
+                            val safeAutoRec = (autoRecSec.trim().toIntOrNull() ?: 20).coerceIn(5, 120)
+                            val safePreBuf = (preBufSec.trim().toIntOrNull() ?: 12).coerceIn(3, 30)
+                            val safeRepLimit = (repLimit.trim().toIntOrNull() ?: 3).coerceIn(2, 20)
+                            val safeRepWin = (repeatWinMin.trim().toIntOrNull() ?: 60).coerceIn(10, 360)
+                            val safeTamper = tamperThreshVal.coerceIn(5, 50)
+                            val safeFace = faceThreshVal.toDouble().coerceIn(0.20, 0.80)
+
+                            val enNow = enabled
+                            val nwNow = nightWatchEnabled
+                            val nsNow = nightStart.trim()
+                            val neNow = nightEnd.trim()
+                            savingRules = true
+                            scope.launch {
+                                try {
+                                    val clone = withContext(Dispatchers.Default) {
+                                        val c = JSONObject(fc.toString())
+                                        val nextRules = JSONObject()
+                                            .put("enabled", enNow)
+                                            .put("loiter_seconds", safeLoiter)
+                                            .put("night_watch_enabled", nwNow)
+                                            .put("night_start", nsNow)
+                                            .put("night_end", neNow)
+                                            .put("repeated_visits_limit", safeRepLimit)
+                                            .put("repeated_window_minutes", safeRepWin)
+                                            .put("tamper_dark_threshold", safeTamper)
+                                            .put("auto_record_seconds", safeAutoRec)
+                                            .put("pre_buffer_seconds", safePreBuf)
+                                            .put("face_match_threshold", safeFace)
+                                        c.put("suspicious_rules", nextRules)
+                                        c
+                                    }
+                                    if (DoorRepository.saveFullConfig(ctx, cfg, clone)) {
+                                        rulesDirty = false
+                                        onRefresh()
+                                        onToast("تم حفظ قواعد السلوك المشبوه")
+                                    } else {
+                                        onToast("تعذر حفظ القواعد")
+                                    }
+                                } finally {
+                                    savingRules = false
+                                }
+                            }
+                        },
+                        enabled = !savingRules,
+                        colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .rtlButtonShimmer(busy = savingRules, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (savingRules) "جاري الحفظ..." else "حفظ قواعد الأمان", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            }
+        }
+    }
+
+}
+
+// ==================== PAGE 7: TABBED STANDALONE CLOUD, APPEARANCE, LAN SYNC & DOOR SETTINGS ====================
+enum class SettingsTab(val label: String, val icon: ImageVector) {
+    CONNECTION("الاتصال", AppIcons.Wifi),
+    CLOUD("الربط", AppIcons.ShieldAlert),
+    DOOR("الباب", AppIcons.Lock),
+    POWER("الطاقة", AppIcons.Power),
+    APPEARANCE("المظهر", AppIcons.Sun),
+    UPDATES("التحديثات", AppIcons.Download)
+}
+
+@Composable
+internal fun SettingsSectionCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String? = null,
+    badge: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val p = LocalAppPalette.current
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.border),
+        shadowElevation = if (p.isDark) 0.dp else 1.5.dp
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.surface2,
+                        border = BorderStroke(1.dp, p.border),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(icon, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(17.dp))
+                        }
+                    }
+                    Column {
+                        Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = p.textMain)
+                        if (!subtitle.isNullOrBlank()) {
+                            Text(subtitle, fontSize = 11.sp, color = p.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                badge?.invoke()
+            }
+            HorizontalDivider(color = p.border.copy(alpha = 0.7f))
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun SettingSwitchRow(
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val p = LocalAppPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .rtlButtonShimmer(busy = busy, shape = RoundedCornerShape(10.dp), highlightAlpha = 0.16f),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textMain)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, fontSize = 11.sp, color = p.textMuted, lineHeight = 15.sp)
+            }
+        }
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+internal fun SettingsPage(
+    cfg: ServerConfig,
+    fullConfig: JSONObject?,
+    health: HealthStatus?,
+    topPad: Dp,
+    bottomPad: Dp,
+    initialTab: SettingsTab? = null,
+    loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    onConsumeInitialTab: () -> Unit = {},
+    onSaveLocal: (ServerConfig, Boolean) -> Unit,
+    onSaveServerConfig: (JSONObject) -> Unit,
+    onPauseStream: () -> Unit = {},
+    onRefresh: () -> Unit = {},
+    onToast: (String) -> Unit = {}
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val netKind by NetworkStateMonitor.networkKind.collectAsState()
+
+    var activeTab by remember { mutableStateOf(initialTab ?: SettingsTab.CONNECTION) }
+    LaunchedEffect(initialTab) {
+        if (initialTab != null) {
+            activeTab = initialTab
+            onConsumeInitialTab()
+        }
+    }
+    var confirmRebootDialog by remember { mutableStateOf(false) }
+    var togglingDp by remember { mutableStateOf<String?>(null) }
+    var discoveringLan by remember { mutableStateOf(false) }
+    var tlsPinTick by remember { mutableStateOf(0) }
+
+    var opMode by remember(cfg.operationMode) { mutableStateOf(cfg.operationMode) }
+    var url by remember(cfg.serverUrl) { mutableStateOf(cfg.serverUrl) }
+    var token by remember(cfg.apiToken) { mutableStateOf(cfg.apiToken) }
+    var showApiToken by remember { mutableStateOf(false) }
+    var holdSafe by remember(cfg.safeHoldToOpen) { mutableStateOf(cfg.safeHoldToOpen) }
+    var confirmCell by remember(cfg.confirmOnCellular) { mutableStateOf(cfg.confirmOnCellular) }
+    var alertsOn by remember(cfg.alertsEnabled) { mutableStateOf(cfg.alertsEnabled) }
+    var notifyPeople by remember(cfg.notifyPeopleFaces) { mutableStateOf(cfg.notifyPeopleFaces) }
+    var notifySecurity by remember(cfg.notifyMotionAndSecurity) { mutableStateOf(cfg.notifyMotionAndSecurity) }
+    var notifyNight by remember(cfg.notifyNightWatch) { mutableStateOf(cfg.notifyNightWatch) }
+    var notifyScheduled by remember(cfg.notifyScheduledCaptures) { mutableStateOf(cfg.notifyScheduledCaptures) }
+    var notifyPhotos by remember(cfg.notifyShowPhotos) { mutableStateOf(cfg.notifyShowPhotos) }
+    var powerSave by remember(cfg.powerSaveMode) { mutableStateOf(cfg.powerSaveMode) }
+    var autoDisconnectMin by remember(cfg.autoDisconnectMinutes) { mutableStateOf(cfg.autoDisconnectMinutes) }
+    var preferRelay by remember(cfg.preferTurnRelay) { mutableStateOf(cfg.preferTurnRelay) }
+    var testingNotif by remember { mutableStateOf(false) }
+    var onDevAi by remember(cfg.onDeviceAiEnabled) { mutableStateOf(cfg.onDeviceAiEnabled) }
+    var cloudPoll by remember(cfg.cloudPollSeconds) { mutableStateOf(cfg.cloudPollSeconds) }
+    var bgHeadlessAi by remember(cfg.backgroundHeadlessAiEnabled) { mutableStateOf(cfg.backgroundHeadlessAiEnabled) }
+    var bgHeadlessCell by remember(cfg.backgroundHeadlessAllowCellular) { mutableStateOf(cfg.backgroundHeadlessAllowCellular) }
+    var bgHeadlessPvOnly by remember(cfg.backgroundHeadlessPeopleVehiclesOnly) { mutableStateOf(cfg.backgroundHeadlessPeopleVehiclesOnly) }
+    var bgHeadlessMinBat by remember(cfg.backgroundHeadlessMinBatteryPct) { mutableStateOf(cfg.backgroundHeadlessMinBatteryPct) }
+    var testingBgBurst by remember { mutableStateOf(false) }
+    var lastManualTestMsg by remember { mutableStateOf<String?>(null) }
+    var exactAlarmGranted by remember {
+        mutableStateOf(
+            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                (ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
+        )
+    }
+    val settingsLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(settingsLifecycleOwner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                exactAlarmGranted = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                    (ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
+            }
+        }
+        settingsLifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { settingsLifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+    val burstStatus by HeadlessBurstCoordinator.status.collectAsState()
+    var silentClose by remember(cfg.silentCloseEnabled) { mutableStateOf(cfg.silentCloseEnabled) }
+    var connMode by remember(cfg.connectionMode) { mutableStateOf(cfg.connectionMode) }
+    var darkMode by remember(cfg.darkMode) { mutableStateOf(cfg.darkMode) }
+    var navPos by remember(cfg.navBarPosition) { mutableStateOf(cfg.navBarPosition) }
+    var disableAnimations by remember(cfg.disableAnimations) { mutableStateOf(cfg.disableAnimations) }
+    var autoCheckUpdates by remember(cfg.autoCheckUpdates) { mutableStateOf(cfg.autoCheckUpdates) }
+    var pulsarInstant by remember(cfg.pulsarInstantEnabled) { mutableStateOf(cfg.pulsarInstantEnabled) }
+    var doorbellFullScreen by remember(cfg.doorbellFullScreenEnabled) { mutableStateOf(cfg.doorbellFullScreenEnabled) }
+    var doorbellTimeoutSec by remember(cfg.doorbellRingTimeoutSec) { mutableStateOf(cfg.doorbellRingTimeoutSec) }
+
+    // Hardware-encrypted Tuya Direct Cloud credentials (loaded via O(1) RAM cache or off main thread!)
+    var credsLoaded by remember { mutableStateOf(SecureCredentialsStore.peekCachedCredentials() != null) }
+    var loadedCreds by remember { mutableStateOf(SecureCredentialsStore.peekCachedCredentials() ?: TuyaCredentials()) }
+    var tEndpoint by remember { mutableStateOf(loadedCreds.endpoint) }
+    var tAccessId by remember { mutableStateOf(loadedCreds.accessId) }
+    var tAccessSecret by remember { mutableStateOf(loadedCreds.accessSecret) }
+    var tUid by remember { mutableStateOf(loadedCreds.uid) }
+    var tDeviceId by remember { mutableStateOf(loadedCreds.deviceId) }
+    var tOpenScene by remember { mutableStateOf(loadedCreds.openSceneId) }
+    var showTuyaFields by remember { mutableStateOf(!loadedCreds.isConfigured()) }
+    var savingTuya by remember { mutableStateOf(false) }
+    var savingDoorClose by remember { mutableStateOf(false) }
+    var provPin by remember { mutableStateOf("") }
+    var showProvPin by remember { mutableStateOf(false) }
+    var provPinBusy by remember { mutableStateOf(false) }
+    var importCredsText by remember { mutableStateOf("") }
+    var pendingSecretsReAuth by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
+
+    fun runWithSecretsReAuth(title: String, subtitle: String, action: () -> Unit) {
+        val lockCfg = AppLockManager.settings.value
+        if (lockCfg.enabled && lockCfg.requireAuthForSecrets) {
+            pendingSecretsReAuth = Triple(title, subtitle, action)
+        } else {
+            action()
+        }
+    }
+
+    if (pendingSecretsReAuth != null) {
+        val (reTitle, reSub, reAction) = pendingSecretsReAuth!!
+        ReAuthGateDialog(
+            title = reTitle,
+            subtitle = reSub,
+            onDismiss = { pendingSecretsReAuth = null },
+            onVerified = {
+                pendingSecretsReAuth = null
+                reAction()
+            }
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        if (SecureCredentialsStore.peekCachedCredentials() == null) {
+            val loaded = withContext(Dispatchers.IO) { SecureCredentialsStore.load(ctx) }
+            loadedCreds = loaded
+            tEndpoint = loaded.endpoint
+            tAccessId = loaded.accessId
+            tAccessSecret = loaded.accessSecret
+            tUid = loaded.uid
+            tDeviceId = loaded.deviceId
+            tOpenScene = loaded.openSceneId
+            showTuyaFields = !loaded.isConfigured()
+            credsLoaded = true
+        }
+    }
+
+    var pinnedTlsHex by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(url, tlsPinTick) {
+        pinnedTlsHex = withContext(Dispatchers.IO) { LanTlsTrust.getLanTlsPin(ctx, url) }
+    }
+
+    val dc = remember(fullConfig) { fullConfig?.optJSONObject("door_close") }
+    var doorCloseDirty by remember { mutableStateOf(false) }
+    var closeEnabled by remember { mutableStateOf(dc?.optBoolean("enabled", loadedCreds.doorCloseEnabled) ?: loadedCreds.doorCloseEnabled) }
+    var closeDevId by remember { mutableStateOf(dc?.optString("device_id", tDeviceId) ?: tDeviceId) }
+    var closeDpCode by remember { mutableStateOf(dc?.optString("dp_code", "accessory_lock2") ?: "accessory_lock2") }
+    LaunchedEffect(dc) {
+        if (dc != null && !doorCloseDirty) {
+            closeEnabled = dc.optBoolean("enabled", loadedCreds.doorCloseEnabled)
+            closeDevId = dc.optString("device_id", tDeviceId)
+            closeDpCode = dc.optString("dp_code", "accessory_lock2")
+        }
+    }
+
+    fun buildCurrentCfg(): ServerConfig = ServerConfig(
+        serverUrl = url,
+        apiToken = token,
+        safeHoldToOpen = holdSafe,
+        alertsEnabled = alertsOn,
+        connectionMode = connMode,
+        darkMode = darkMode,
+        navBarPosition = navPos,
+        operationMode = opMode,
+        confirmOnCellular = confirmCell,
+        onDeviceAiEnabled = onDevAi,
+        cloudPollSeconds = cloudPoll,
+        silentCloseEnabled = silentClose,
+        notifyPeopleFaces = notifyPeople,
+        notifyMotionAndSecurity = notifySecurity,
+        notifyNightWatch = notifyNight,
+        notifyScheduledCaptures = notifyScheduled,
+        notifyShowPhotos = notifyPhotos,
+        powerSaveMode = powerSave,
+        autoDisconnectMinutes = autoDisconnectMin,
+        preferTurnRelay = preferRelay,
+        backgroundHeadlessAiEnabled = bgHeadlessAi,
+        backgroundHeadlessAllowCellular = bgHeadlessCell,
+        backgroundHeadlessPeopleVehiclesOnly = bgHeadlessPvOnly,
+        backgroundHeadlessMinBatteryPct = bgHeadlessMinBat,
+        disableAnimations = disableAnimations,
+        autoCheckUpdates = autoCheckUpdates,
+        pulsarInstantEnabled = pulsarInstant,
+        doorbellFullScreenEnabled = doorbellFullScreen,
+        doorbellRingTimeoutSec = doorbellTimeoutSec
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 14.dp, end = 14.dp, top = topPad)
+    ) {
+        // Compact Header + Pinned 6-Tab Concentric Segmented Bar (20/8/12)
+        PageHeader(
+            icon = AppIcons.Settings,
+            title = "الإعدادات",
+            subtitle = "الاتصال، الربط، الباب، الطاقة، المظهر، والتحديثات"
+        )
+        Spacer(Modifier.height(10.dp))
+
+        val showUpdatesDot by remember {
+            AppUpdateDownloader.state.map { it.hasAvailableUpdate }.distinctUntilChanged()
+        }.collectAsState(initial = AppUpdateDownloader.state.value.hasAvailableUpdate)
+
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = p.surface,
+            border = BorderStroke(1.dp, p.border),
+            shadowElevation = if (p.isDark) 0.dp else 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                SettingsTab.entries.forEach { tab ->
+                    val selected = activeTab == tab
+                    Surface(
+                        onClick = { activeTab = tab },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) p.activePill else Color.Transparent,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 1.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box {
+                                Icon(
+                                    imageVector = if (tab == SettingsTab.APPEARANCE && darkMode) AppIcons.Moon else tab.icon,
+                                    contentDescription = tab.label,
+                                    tint = if (selected) p.activePillText else p.textMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                if (tab == SettingsTab.UPDATES && showUpdatesDot && !selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .align(Alignment.TopEnd)
+                                            .clip(CircleShape)
+                                            .background(p.accentEmerald)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = tab.label,
+                                fontSize = 9.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (selected) p.activePillText else p.textMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Instant direct sub-tab switching with clean scroll-to-top per tab (zero dual-FBO Crossfade overhead!)
+        val settingsScrollState = rememberScrollState()
+        LaunchedEffect(activeTab) { settingsScrollState.scrollTo(0) }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .imePadding()
+                    .verticalScroll(settingsScrollState)
+                    .padding(bottom = bottomPad),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                when (activeTab) {
+                    // ==================== TAB 1: CONNECTION, MODE & PC SYNC ====================
+                    SettingsTab.CONNECTION -> {
+                        // Live Connection Banner (calm RTL skeleton while first health probe completes)
+                        if (health == null && !loadingState.initialHealthLoaded) {
+                            SkeletonBox(
+                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                        } else {
+                            val isOk = health?.ok == true
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = (if (isOk) p.accentEmerald else p.dangerRed).copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, (if (isOk) p.accentEmerald else p.dangerRed).copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isOk) p.accentEmerald else p.dangerRed)
+                                        )
+                                        Text(
+                                            text = when {
+                                                isOk && opMode != "pc_server" -> "متصل بالكاميرا مباشرة"
+                                                isOk -> "متصل عبر الكمبيوتر"
+                                                else -> health?.error ?: "غير متصل — تحقق من الإنترنت"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isOk) p.accentEmerald else p.dangerRed
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (netKind == NetworkKind.CELLULAR) p.accentBlue.copy(alpha = 0.16f) else p.accentEmerald.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = netKind.arabicLabel,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (netKind == NetworkKind.CELLULAR) p.accentBlue else p.accentEmerald,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Operating Mode Card
+                        SettingsSectionCard(
+                            icon = AppIcons.Wifi,
+                            title = "طريقة الاتصال",
+                            subtitle = "اختر طريقة الاتصال بالكاميرا والباب"
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    "direct_cloud" to "مباشر",
+                                    "hybrid" to "مباشر + كمبيوتر",
+                                    "pc_server" to "عبر الكمبيوتر"
+                                ).forEach { (k, lbl) ->
+                                    val active = opMode == k
+                                    Surface(
+                                        onClick = {
+                                            opMode = k
+                                            onSaveLocal(buildCurrentCfg().copy(operationMode = k), true)
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (active) p.activePill else p.surface2,
+                                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            lbl,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (active) p.activePillText else p.textMuted,
+                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = when (opMode) {
+                                    "direct_cloud" -> "يعمل التطبيق مباشرة مع الكاميرا من أي مكان دون الحاجة للكمبيوتر."
+                                    "hybrid" -> "اتصال مباشر بالكاميرا مع إمكانية التبديل لبث الكمبيوتر داخل المنزل."
+                                    else -> "يعرض البث ويتحكم بالباب عبر برنامج الكمبيوتر في المنزل."
+                                },
+                                fontSize = 11.5.sp,
+                                color = p.textMuted,
+                                lineHeight = 17.sp
+                            )
+                        }
+
+                        // Instant Incoming Doorbell Call Card (Full-Screen + Floating CallStyle + Tuya Pulsar + Local Simulator)
+                        SettingsDoorbellCallCard(
+                            cfg = buildCurrentCfg(),
+                            opMode = opMode,
+                            doorbellFullScreenEnabled = doorbellFullScreen,
+                            pulsarInstantEnabled = pulsarInstant,
+                            doorbellRingTimeoutSec = doorbellTimeoutSec,
+                            onToggleFullScreen = { enabled ->
+                                doorbellFullScreen = enabled
+                                onSaveLocal(buildCurrentCfg().copy(doorbellFullScreenEnabled = enabled), true)
+                            },
+                            onTogglePulsarInstant = { enabled ->
+                                pulsarInstant = enabled
+                                val nextAlerts = if (enabled) true else alertsOn
+                                alertsOn = nextAlerts
+                                onSaveLocal(
+                                    buildCurrentCfg().copy(
+                                        pulsarInstantEnabled = enabled,
+                                        alertsEnabled = nextAlerts
+                                    ),
+                                    true
+                                )
+                            },
+                            onSelectRingTimeout = { sec ->
+                                val clamped = DoorbellCallEngine.clampTimeoutSeconds(sec)
+                                doorbellTimeoutSec = clamped
+                                onSaveLocal(buildCurrentCfg().copy(doorbellRingTimeoutSec = clamped), true)
+                            },
+                            onToast = onToast
+                        )
+
+                        // Notifications Card — Rich Status-Bar Photo Notifications & Granular Controls
+                        SettingsSectionCard(
+                            icon = AppIcons.Bell,
+                            title = "التنبيهات والمراقبة",
+                            subtitle = "إشعارات مصوّرة ذكية في شريط الحالة حسب نوع الحدث"
+                        ) {
+                            SettingSwitchRow(
+                                title = "تفعيل الإشعارات الذكية",
+                                subtitle = "استلام تنبيهات فورية في شريط الحالة للأشخاص والأمان والجرس",
+                                checked = alertsOn,
+                                onCheckedChange = { alertsOn = it; onSaveLocal(buildCurrentCfg().copy(alertsEnabled = it), true) }
+                            )
+                            if (alertsOn) {
+                                HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                                SettingSwitchRow(
+                                    title = "عرض الصور داخل الإشعار",
+                                    subtitle = "إرفاق لقطة الحدث أو الشخص مباشرة في شريط الحالة",
+                                    checked = notifyPhotos,
+                                    onCheckedChange = { notifyPhotos = it; onSaveLocal(buildCurrentCfg().copy(notifyShowPhotos = it), true) }
+                                )
+                                HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                SettingSwitchRow(
+                                    title = "التعرف على الأشخاص والوجوه",
+                                    subtitle = "إظهار اسم الشخص المعروف أو وسم «مجهول» للزوار الجدد",
+                                    checked = notifyPeople,
+                                    onCheckedChange = { notifyPeople = it; onSaveLocal(buildCurrentCfg().copy(notifyPeopleFaces = it), true) }
+                                )
+                                HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                SettingSwitchRow(
+                                    title = "الحركة والتلاعب والوقوف المشبوه",
+                                    subtitle = "رصد الحركة، تغطية العدسة، الوقوف المطوّل، والإنذار الليلي",
+                                    checked = notifySecurity,
+                                    onCheckedChange = { notifySecurity = it; onSaveLocal(buildCurrentCfg().copy(notifyMotionAndSecurity = it), true) }
+                                )
+                                HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                SettingSwitchRow(
+                                    title = "بداية ونهاية المراقبة الليلية",
+                                    subtitle = "إشعار هادئ عند بدء وانتهاء فترة الحماية الليلية تلقائياً",
+                                    checked = notifyNight,
+                                    onCheckedChange = { notifyNight = it; onSaveLocal(buildCurrentCfg().copy(notifyNightWatch = it), true) }
+                                )
+                                HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                SettingSwitchRow(
+                                    title = "الصور والفيديوهات المجدولة",
+                                    subtitle = "إشعار مصوّر عند التقاط صورة مجدولة أو حفظ فيديو مجدول",
+                                    checked = notifyScheduled,
+                                    onCheckedChange = { notifyScheduled = it; onSaveLocal(buildCurrentCfg().copy(notifyScheduledCaptures = it), true) }
+                                )
+                            }
+                            if (opMode != "pc_server") {
+                                HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        Icon(AppIcons.Sparkles, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp))
+                                        Text(
+                                            text = "التعرف الذكي في الخلفية (بدون كمبيوتر)",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.textMain
+                                        )
+                                    }
+
+                                    // Live background engine status strip (zero jargon, zero emojis)
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = p.surface2,
+                                        border = BorderStroke(1.dp, if (burstStatus.active) p.accentEmerald.copy(alpha = 0.5f) else p.border),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        when {
+                                                            burstStatus.active -> p.accentEmerald
+                                                            bgHeadlessAi && cloudPoll > 0 -> p.accentBlue
+                                                            else -> p.textSubtle
+                                                        }
+                                                    )
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                Text(
+                                                    text = if (bgHeadlessAi && cloudPoll > 0) burstStatus.lastOutcomeLabel else "متوقف — الكاميرا في وضع الخمول التام",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = p.textMain,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = if (bgHeadlessAi && cloudPoll > 0) {
+                                                        if (burstStatus.lastPollSummary.isNotBlank()) {
+                                                            "${burstStatus.lastPollSummary} • فحص اليوم: ${burstStatus.totalBurstsToday}"
+                                                        } else {
+                                                            "فحص اليوم: ${burstStatus.totalBurstsToday} • الكاميرا حرة >98% من الوقت"
+                                                        }
+                                                    } else {
+                                                        "يفتح جلسة صامتة 5–8ث فقط عند الحركة أو الجرس ويغلقها فوراً"
+                                                    },
+                                                    fontSize = 10.sp,
+                                                    color = p.textSubtle,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    SettingSwitchRow(
+                                        title = "تفعيل التعرف التلقائي بالخلفية",
+                                        subtitle = "0 جلسات خاملة — عند الجرس أو الحركة يفتح بثاً صامتاً 5–8ث (وحتى 20ث للمجهولين) ثم يحرر الكاميرا فوراً",
+                                        checked = bgHeadlessAi,
+                                        onCheckedChange = { enabled ->
+                                            bgHeadlessAi = enabled
+                                            val nextPoll = if (enabled && cloudPoll <= 0) 15 else cloudPoll
+                                            val nextAlerts = if (enabled) true else alertsOn
+                                            val nextAi = if (enabled) true else onDevAi
+                                            cloudPoll = nextPoll
+                                            alertsOn = nextAlerts
+                                            onDevAi = nextAi
+                                            onSaveLocal(
+                                                buildCurrentCfg().copy(
+                                                    backgroundHeadlessAiEnabled = enabled,
+                                                    cloudPollSeconds = nextPoll,
+                                                    alertsEnabled = nextAlerts,
+                                                    onDeviceAiEnabled = nextAi
+                                                ),
+                                                true
+                                            )
+                                        }
+                                    )
+
+                                    if (bgHeadlessAi) {
+                                        HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                        SettingSwitchRow(
+                                            title = "إشعارات الأشخاص والمركبات فقط",
+                                            subtitle = "ينبّهك عند رصد شخص معروف أو مجهول أو سيارة، ويكتم إشعارات الظلال تلقائياً مع حفظها بصمت في السجل",
+                                            checked = bgHeadlessPvOnly,
+                                            onCheckedChange = {
+                                                bgHeadlessPvOnly = it
+                                                onSaveLocal(buildCurrentCfg().copy(backgroundHeadlessPeopleVehiclesOnly = it), true)
+                                            }
+                                        )
+                                        HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                        SettingSwitchRow(
+                                            title = "العمل على Wi-Fi وبيانات الجوال (4G/5G)",
+                                            subtitle = "مفعّل افتراضياً للعمل خارج المنزل (~1.5 MB لكل نبضة فحص)",
+                                            checked = bgHeadlessCell,
+                                            onCheckedChange = {
+                                                bgHeadlessCell = it
+                                                onSaveLocal(buildCurrentCfg().copy(backgroundHeadlessAllowCellular = it), true)
+                                            }
+                                        )
+                                        HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                        Text("حماية البطارية (إيقاف الفحص الخلفي أقل من)", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                            listOf(10 to "10%", 15 to "15%", 25 to "25%").forEach { (pct, lbl) ->
+                                                val act = bgHeadlessMinBat == pct
+                                                Surface(
+                                                    onClick = {
+                                                        bgHeadlessMinBat = pct
+                                                        onSaveLocal(buildCurrentCfg().copy(backgroundHeadlessMinBatteryPct = pct), true)
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (act) p.activePill else p.surface2,
+                                                    border = BorderStroke(1.dp, if (act) Color.Transparent else p.border),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text(
+                                                        lbl, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                                                        color = if (act) p.activePillText else p.textMuted,
+                                                        modifier = Modifier.padding(vertical = 7.dp),
+                                                        textAlign = TextAlign.Center
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                        // Standalone Exact Alarm status & 1-tap opt-in (100% independent, works without Tuya app!)
+                                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (exactAlarmGranted) p.surface2 else p.warnAmber.copy(alpha = 0.10f),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (exactAlarmGranted) p.accentEmerald.copy(alpha = 0.4f) else p.warnAmber.copy(alpha = 0.35f)
+                                                ),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            "المنبه الدقيق للشاشة المغلقة (مستقل 100%)",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = p.textMain
+                                                        )
+                                                        Text(
+                                                            if (exactAlarmGranted) {
+                                                                "مفعّل — يوقظ الفحص السحابي بدقة كل 15ث حتى مع قفل الشاشة دون الحاجة لأي تطبيق خارجي"
+                                                            } else {
+                                                                "مطلوب في Android 12–15 لإيقاظ الفحص السحابي كل 15ث بدقة والشاشة مغلقة"
+                                                            },
+                                                            fontSize = 10.sp,
+                                                            color = p.textMuted,
+                                                            lineHeight = 14.sp
+                                                        )
+                                                    }
+                                                    Surface(
+                                                        onClick = {
+                                                            runCatching {
+                                                                ctx.startActivity(
+                                                                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                                                        data = android.net.Uri.parse("package:${ctx.packageName}")
+                                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                                    }
+                                                                )
+                                                            }.onFailure {
+                                                                onToast("افتح إعدادات التطبيق ثم فعّل التنبيهات والتذكيرات")
+                                                            }
+                                                        },
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = if (exactAlarmGranted) p.accentEmerald.copy(alpha = 0.16f) else p.warnAmber
+                                                    ) {
+                                                        Text(
+                                                            if (exactAlarmGranted) "مفعّل" else "سماح",
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (exactAlarmGranted) p.accentEmerald else Color.White,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (testingBgBurst || burstStatus.active) return@OutlinedButton
+                                                testingBgBurst = true
+                                                lastManualTestMsg = "جاري الاتصال الصامت بالكاميرا (6ث)..."
+                                                scope.launch {
+                                                    try {
+                                                        val outcome = withContext(Dispatchers.IO) {
+                                                            val creds = SecureCredentialsStore.load(ctx)
+                                                            if (!creds.isConfigured()) {
+                                                                HeadlessBurstCoordinator.BurstOutcome(
+                                                                    executed = false,
+                                                                    summaryLabel = "بيانات ربط الكاميرا غير مكتملة"
+                                                                )
+                                                            } else {
+                                                                HeadlessBurstCoordinator.runBurstSync(
+                                                                    ctx = ctx,
+                                                                    cfg = buildCurrentCfg(),
+                                                                    creds = creds,
+                                                                    trigger = BurstTriggerKind.MOTION,
+                                                                    manualTest = true
+                                                                )
+                                                            }
+                                                        }
+                                                        val msg = outcome.summaryLabel.ifBlank {
+                                                            if (outcome.executed) "اكتمل الفحص الصامت (${outcome.framesDecoded} إطار)"
+                                                            else "تعذر بدء الفحص الصامت"
+                                                        }
+                                                        lastManualTestMsg = msg
+                                                        onToast(msg)
+                                                    } finally {
+                                                        testingBgBurst = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !testingBgBurst && !burstStatus.active,
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.45f)),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(38.dp)
+                                                .rtlButtonShimmer(busy = testingBgBurst || burstStatus.active, shape = RoundedCornerShape(10.dp))
+                                        ) {
+                                            Icon(AppIcons.Sparkles, null, tint = p.accentBlue, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = if (testingBgBurst || burstStatus.active) "جاري الفحص الخلفي الصامت..." else "تجربة فحص خلفي صامت الآن (6ث)",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = p.accentBlue,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (!lastManualTestMsg.isNullOrBlank()) {
+                                            Text(
+                                                text = "نتيجة آخر تجربة: $lastManualTestMsg",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = p.accentBlue,
+                                                lineHeight = 15.sp
+                                            )
+                                        }
+                                    }
+
+                                    Text("فاصل التحقق السحابي في الخلفية", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf(0 to "إيقاف", 15 to "كل 15ث", 20 to "كل 20ث", 30 to "كل 30ث").forEach { (sec, lbl) ->
+                                            val act = cloudPoll == sec
+                                            Surface(
+                                                onClick = {
+                                                    cloudPoll = sec
+                                                    val nextBg = if (sec == 0) false else bgHeadlessAi
+                                                    bgHeadlessAi = nextBg
+                                                    onSaveLocal(
+                                                        buildCurrentCfg().copy(
+                                                            cloudPollSeconds = sec,
+                                                            backgroundHeadlessAiEnabled = nextBg
+                                                        ),
+                                                        true
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (act) p.activePill else p.surface2,
+                                                border = BorderStroke(1.dp, if (act) Color.Transparent else p.border),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text(
+                                                    lbl, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                                                    color = if (act) p.activePillText else p.textMuted,
+                                                    modifier = Modifier.padding(vertical = 8.dp),
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (testingNotif) return@Button
+                                        if (!SmartNotificationCenter.hasNotificationPermission(ctx)) {
+                                            onToast("فعّل صلاحية الإشعارات أولاً من إعدادات النظام")
+                                            return@Button
+                                        }
+                                        testingNotif = true
+                                        scope.launch {
+                                            try {
+                                                SmartNotificationCenter.sendRichTestNotification(ctx, buildCurrentCfg())
+                                                kotlinx.coroutines.delay(450)
+                                                onToast("تم إرسال إشعار مصوّر تجريبي في شريط الحالة")
+                                            } finally {
+                                                testingNotif = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !testingNotif,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.accentEmerald, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .rtlButtonShimmer(busy = testingNotif, shape = RoundedCornerShape(10.dp))
+                                ) {
+                                    Icon(AppIcons.Bell, null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("تجربة إشعار مصوّر", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                            ctx.startActivity(intent)
+                                        }.onFailure {
+                                            onToast("تعذر فتح إعدادات إشعارات النظام")
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, p.border),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                ) {
+                                    Icon(AppIcons.Settings, null, modifier = Modifier.size(14.dp), tint = p.textMain)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("قنوات النظام", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+
+                        // PC Connection Card (clean, everyday labels — no Server URL / API Token / SHA-256 hex clutter!)
+                        SettingsSectionCard(
+                            icon = AppIcons.Monitor,
+                            title = "الربط مع الكمبيوتر",
+                            subtitle = "اختياري — لمشاركة البث ومزامنة الوجوه"
+                        ) {
+                            OutlinedTextField(
+                                value = url, onValueChange = { url = it },
+                                label = { Text("عنوان الكمبيوتر") },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (discoveringLan) return@OutlinedButton
+                                    discoveringLan = true
+                                    scope.launch {
+                                        try {
+                                            val found = DoorApiClient.discoverWorkingServerUrl(url)
+                                            if (found != null) {
+                                                url = found
+                                                tlsPinTick++
+                                                onToast("تم العثور على الكمبيوتر")
+                                            } else {
+                                                onToast("لم يتم العثور على الكمبيوتر في الشبكة")
+                                            }
+                                        } finally {
+                                            discoveringLan = false
+                                        }
+                                    }
+                                },
+                                enabled = !discoveringLan,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .rtlButtonShimmer(busy = discoveringLan, shape = RoundedCornerShape(10.dp))
+                            ) {
+                                Icon(AppIcons.Wifi, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (discoveringLan) "جاري البحث..." else "بحث تلقائي عن الكمبيوتر", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedTextField(
+                                value = token, onValueChange = { token = it },
+                                label = { Text("رمز الربط مع الكمبيوتر") },
+                                visualTransformation = if (showApiToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    TextButton(
+                                        onClick = {
+                                            if (showApiToken) {
+                                                showApiToken = false
+                                            } else {
+                                                runWithSecretsReAuth(
+                                                    title = "إظهار رمز الربط",
+                                                    subtitle = "تحقق من هويتك قبل عرض رمز الربط مع الكمبيوتر"
+                                                ) { showApiToken = true }
+                                            }
+                                        }
+                                    ) {
+                                        Text(if (showApiToken) "إخفاء" else "إظهار", fontSize = 11.sp)
+                                    }
+                                },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                            )
+                            if (!pinnedTlsHex.isNullOrBlank()) {
+                                var resettingPin by remember { mutableStateOf(false) }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("توثيق الاتصال بالكمبيوتر مفعّل", fontSize = 11.5.sp, color = p.accentEmerald, fontWeight = FontWeight.Medium)
+                                    TextButton(
+                                        onClick = {
+                                            if (resettingPin) return@TextButton
+                                            resettingPin = true
+                                            scope.launch {
+                                                try {
+                                                    withContext(Dispatchers.IO) { LanTlsTrust.resetLanTlsPin(ctx, url) }
+                                                    tlsPinTick++
+                                                    onToast("تمت إعادة ضبط التوثيق")
+                                                } finally {
+                                                    resettingPin = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !resettingPin,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.rtlButtonShimmer(busy = resettingPin, shape = RoundedCornerShape(8.dp))
+                                    ) {
+                                        Text(if (resettingPin) "جاري الضبط..." else "إعادة ضبط", fontSize = 11.sp, color = p.dangerRed, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            var savingConn by remember { mutableStateOf(false) }
+                            Button(
+                                onClick = {
+                                    if (savingConn) return@Button
+                                    savingConn = true
+                                    scope.launch {
+                                        try {
+                                            onSaveLocal(buildCurrentCfg(), true)
+                                            delay(260L)
+                                        } finally {
+                                            savingConn = false
+                                        }
+                                    }
+                                },
+                                enabled = !savingConn,
+                                colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                                    .rtlButtonShimmer(busy = savingConn, shape = RoundedCornerShape(12.dp))
+                            ) {
+                                Icon(AppIcons.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (savingConn) "جاري الحفظ..." else "حفظ إعدادات الاتصال", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    // ==================== TAB 2: CAMERA PAIRING & FAMILY TRANSFER ====================
+                    SettingsTab.CLOUD -> {
+                        SkeletonTransition(
+                            isLoading = !credsLoaded,
+                            skeleton = { SettingsFieldsSkeleton(fieldCount = 5) }
+                        ) {
+                            val hasKeys = tAccessId.isNotBlank() && tAccessSecret.isNotBlank()
+                            SettingsSectionCard(
+                                icon = AppIcons.ShieldAlert,
+                                title = "بيانات ربط الكاميرا",
+                                subtitle = if (hasKeys) "محفوظة بأمان على الهاتف" else "أدخل البيانات لتشغيل الكاميرا",
+                                badge = {
+                                    Surface(
+                                        onClick = {
+                                            if (showTuyaFields) {
+                                                showTuyaFields = false
+                                            } else {
+                                                runWithSecretsReAuth(
+                                                    title = "تعديل بيانات ربط الكاميرا",
+                                                    subtitle = "تحقق من هويتك قبل عرض أو تعديل مفاتيح الكاميرا السرية"
+                                                ) { showTuyaFields = true }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = p.surface2,
+                                        border = BorderStroke(1.dp, p.border)
+                                    ) {
+                                        Text(
+                                            if (showTuyaFields) "إخفاء" else "تعديل",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = p.textMain,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (hasKeys) p.accentEmerald else p.warnAmber)
+                                    )
+                                    Text(
+                                        text = if (hasKeys) "الكاميرا مربوطة وجاهزة" else "لم يتم ربط الكاميرا بعد",
+                                        fontSize = 12.sp,
+                                        color = if (hasKeys) p.accentEmerald else p.warnAmber,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+
+                                if (showTuyaFields) {
+                                    OutlinedTextField(value = tEndpoint, onValueChange = { tEndpoint = it }, label = { Text("عنوان الخادم") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(value = tAccessId, onValueChange = { tAccessId = it }, label = { Text("معرّف الحساب") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(
+                                        value = tAccessSecret, onValueChange = { tAccessSecret = it },
+                                        label = { Text("المفتاح السري") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(value = tUid, onValueChange = { tUid = it }, label = { Text("معرّف المستخدم") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(value = tDeviceId, onValueChange = { tDeviceId = it }, label = { Text("معرّف الكاميرا") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                                    OutlinedTextField(value = tOpenScene, onValueChange = { tOpenScene = it }, label = { Text("معرّف الفتح البديل (اختياري)") }, singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+
+                                    Button(
+                                        onClick = {
+                                            if (savingTuya) return@Button
+                                            val normalizedEndpoint = tEndpoint.trim().ifBlank { "https://openapi.tuyaeu.com" }
+                                            if (!normalizedEndpoint.startsWith("https://", ignoreCase = true) || normalizedEndpoint.length <= 10) {
+                                                onToast("يجب أن يبدأ عنوان الخادم بـ https:// لحماية البيانات")
+                                                return@Button
+                                            }
+                                            val nextCreds = TuyaCredentials(
+                                                endpoint = normalizedEndpoint,
+                                                accessId = tAccessId.trim(),
+                                                accessSecret = tAccessSecret.trim(),
+                                                uid = tUid.trim(),
+                                                deviceId = tDeviceId.trim(),
+                                                openSceneId = tOpenScene.trim(),
+                                                doorCloseEnabled = closeEnabled,
+                                                doorCloseDeviceId = closeDevId.trim().ifBlank { tDeviceId.trim() },
+                                                doorCloseDpCode = closeDpCode.trim().ifBlank { "accessory_lock2" }
+                                            )
+                                            savingTuya = true
+                                            scope.launch {
+                                                try {
+                                                    withContext(Dispatchers.IO) { SecureCredentialsStore.save(ctx, nextCreds) }
+                                                    TuyaCloudClient.invalidateToken()
+                                                    onSaveLocal(buildCurrentCfg(), false)
+                                                    onToast("تم حفظ بيانات ربط الكاميرا")
+                                                } finally {
+                                                    savingTuya = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !savingTuya,
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp)
+                                            .rtlButtonShimmer(busy = savingTuya, shape = RoundedCornerShape(12.dp))
+                                    ) {
+                                        Icon(AppIcons.Save, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(7.dp))
+                                        Text(if (savingTuya) "جاري الحفظ..." else "حفظ بيانات الربط", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Family Phone Transfer Card
+                        SettingsSectionCard(
+                            icon = AppIcons.Zap,
+                            title = "نقل الإعدادات لهاتف آخر",
+                            subtitle = "مشاركة سريعة وآمنة برمز حماية"
+                        ) {
+                            OutlinedTextField(
+                                value = provPin, onValueChange = { provPin = it },
+                                label = { Text("رمز الحماية (6 خانات على الأقل)") },
+                                visualTransformation = if (showProvPin) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    TextButton(onClick = { showProvPin = !showProvPin }) {
+                                        Text(if (showProvPin) "إخفاء" else "إظهار", fontSize = 11.sp)
+                                    }
+                                },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = importCredsText, onValueChange = { importCredsText = it },
+                                label = { Text("الصق رمز الإعدادات هنا") },
+                                singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val pinClean = provPin.trim()
+                                        if (pinClean.length < SecurityCrypto.MIN_PIN_LENGTH) {
+                                            onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
+                                            return@OutlinedButton
+                                        }
+                                        runWithSecretsReAuth(
+                                            title = "تأكيد نقل الإعدادات",
+                                            subtitle = "تحقق من هويتك قبل نسخ حزمة بيانات الكاميرا المشفّرة"
+                                        ) {
+                                            provPinBusy = true
+                                            scope.launch {
+                                                try {
+                                                    // Off-main-thread Keystore load + PIN encryption (ZERO Binder IPC on UI thread!)
+                                                    val cur = withContext(Dispatchers.IO) { SecureCredentialsStore.load(ctx) }
+                                                    if (!cur.isConfigured()) {
+                                                        onToast("لا توجد بيانات محفوظة للنقل")
+                                                        return@launch
+                                                    }
+                                                    val code = withContext(Dispatchers.Default) {
+                                                        SecureCredentialsStore.exportWithPin(cur, pinClean)
+                                                    }
+                                                    copySensitiveToClipboard(ctx, "SmartDoorCam Encrypted Credentials", code)
+                                                    onToast("تم نسخ رمز النقل — الصقه في الهاتف الآخر")
+                                                } finally {
+                                                    provPinBusy = false
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = !provPinBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp)
+                                        .rtlButtonShimmer(busy = provPinBusy, shape = RoundedCornerShape(12.dp))
+                                ) { Text(if (provPinBusy) "جاري التجهيز..." else "نسخ رمز النقل", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                Button(
+                                    onClick = {
+                                        if (importCredsText.isBlank()) {
+                                            onToast("الصق رمز الإعدادات أولاً")
+                                            return@Button
+                                        }
+                                        val pinClean = provPin.trim()
+                                        if (pinClean.isEmpty()) {
+                                            onToast("أدخل رمز الحماية أولاً")
+                                            return@Button
+                                        }
+                                        provPinBusy = true
+                                        scope.launch {
+                                            try {
+                                                val dec = withContext(Dispatchers.Default) {
+                                                    SecureCredentialsStore.importWithPin(importCredsText, pinClean)
+                                                }
+                                                if (dec != null && dec.isConfigured()) {
+                                                    withContext(Dispatchers.IO) { SecureCredentialsStore.save(ctx, dec) }
+                                                    tEndpoint = dec.endpoint; tAccessId = dec.accessId; tAccessSecret = dec.accessSecret
+                                                    tUid = dec.uid; tDeviceId = dec.deviceId; tOpenScene = dec.openSceneId
+                                                    TuyaCloudClient.invalidateToken()
+                                                    importCredsText = ""
+                                                    provPin = ""
+                                                    onSaveLocal(buildCurrentCfg(), false)
+                                                    onToast("تم استيراد الإعدادات بنجاح")
+                                                } else {
+                                                    onToast("الرمز غير صحيح — تحقق من رمز الحماية")
+                                                }
+                                            } finally {
+                                                provPinBusy = false
+                                            }
+                                        }
+                                    },
+                                    enabled = !provPinBusy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp)
+                                        .rtlButtonShimmer(busy = provPinBusy, shape = RoundedCornerShape(12.dp))
+                                ) { Text("استيراد وتفعيل", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                            }
+                        }
+                    }
+
+                    // ==================== TAB 3: DOOR SAFETY & SMART DETECTION ====================
+                    SettingsTab.DOOR -> {
+                        AppLockSettingsCard(onToast = onToast)
+
+                        SettingsSectionCard(
+                            icon = AppIcons.LockOpen,
+                            title = "أمان الباب والذكاء",
+                            subtitle = "حماية الفتح عن بُعد والتعرف على الوجوه"
+                        ) {
+                            SettingSwitchRow(
+                                title = "تأكيد الفتح عبر بيانات الجوال",
+                                subtitle = "يمنع فتح الباب بالخطأ خارج المنزل",
+                                checked = confirmCell,
+                                onCheckedChange = { confirmCell = it; onSaveLocal(buildCurrentCfg().copy(confirmOnCellular = it), true) }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "الضغط المطوّل لفتح الباب",
+                                subtitle = "لتجنب الضغط غير المقصود",
+                                checked = holdSafe,
+                                onCheckedChange = { holdSafe = it; onSaveLocal(buildCurrentCfg().copy(safeHoldToOpen = it), true) }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "التعرف الذكي على الوجوه والحركة",
+                                subtitle = "تفعيل تنبيهات الوجوه والسلوك المريب",
+                                checked = onDevAi,
+                                onCheckedChange = { onDevAi = it; onSaveLocal(buildCurrentCfg().copy(onDeviceAiEnabled = it), true) }
+                            )
+                        }
+
+                        val saveDoorCloseNow: (Boolean) -> Unit = { enabledVal ->
+                            val devIdTrim = closeDevId.trim()
+                            val dpCodeTrim = closeDpCode.trim()
+                            savingDoorClose = true
+                            scope.launch {
+                                try {
+                                    val clone = withContext(Dispatchers.IO) {
+                                        val baseCfg = fullConfig ?: LocalMediaStore.loadSettings(ctx)
+                                        val c = JSONObject(baseCfg.toString())
+                                        val closeObj = c.optJSONObject("door_close") ?: JSONObject()
+                                        closeObj.put("enabled", enabledVal)
+                                        closeObj.put("device_id", devIdTrim)
+                                        closeObj.put("dp_code", dpCodeTrim)
+                                        c.put("door_close", closeObj)
+                                        c
+                                    }
+                                    onSaveServerConfig(clone)
+                                    doorCloseDirty = false
+                                } finally {
+                                    savingDoorClose = false
+                                }
+                            }
+                        }
+
+                        if (fullConfig == null && !loadingState.initialLocalLoaded) {
+                            SettingsCardRowsSkeleton(rowCount = 2)
+                        } else {
+                            SettingsSectionCard(
+                                icon = AppIcons.Lock,
+                                title = "زر غلق الباب",
+                                subtitle = "لربط قفل إضافي للغلق"
+                            ) {
+                                SettingSwitchRow(
+                                    title = "تفعيل زر غلق الباب",
+                                    subtitle = "يظهر بجانب زر فتح الباب",
+                                    checked = closeEnabled,
+                                    busy = savingDoorClose,
+                                    onCheckedChange = {
+                                        closeEnabled = it
+                                        saveDoorCloseNow(it)
+                                    }
+                                )
+                                if (closeEnabled) {
+                                    OutlinedTextField(
+                                        value = closeDevId, onValueChange = { closeDevId = it; doorCloseDirty = true },
+                                        label = { Text("معرّف قفل الغلق") },
+                                        singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = closeDpCode, onValueChange = { closeDpCode = it; doorCloseDirty = true },
+                                        label = { Text("رمز أمر الغلق") },
+                                        singleLine = true, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Button(
+                                        onClick = { saveDoorCloseNow(closeEnabled) },
+                                        enabled = !savingDoorClose,
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.activePill, contentColor = p.activePillText),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp)
+                                            .rtlButtonShimmer(busy = savingDoorClose, shape = RoundedCornerShape(12.dp))
+                                    ) {
+                                        Icon(AppIcons.Save, contentDescription = null, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (savingDoorClose) "جاري الحفظ..." else "حفظ إعدادات الغلق", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==================== TAB 4: CAMERA POWER & HARDWARE CONTROLS ====================
+                    SettingsTab.POWER -> {
+                        BatteryBackgroundStatusCard(onToast = onToast)
+
+                        SkeletonTransition(
+                            isLoading = health == null && !loadingState.initialHealthLoaded,
+                            skeleton = {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    SettingsCardRowsSkeleton(rowCount = 2)
+                                    SettingsCardRowsSkeleton(rowCount = 4)
+                                }
+                            }
+                        ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        val camOnline = health?.deviceOnline == true
+                        val sdTotal = health?.sdTotalGb ?: 0.0
+                        val sdFree = health?.sdFreeGb ?: 0.0
+                        val sdUsed = (sdTotal - sdFree).coerceAtLeast(0.0)
+                        val sdUsedRatio = if (sdTotal > 0.01) (sdUsed / sdTotal).toFloat().coerceIn(0f, 1f) else 0f
+
+                        SettingsSectionCard(
+                            icon = AppIcons.Activity,
+                            title = "حالة الكاميرا والذاكرة",
+                            badge = {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = (if (camOnline) p.accentEmerald else p.dangerRed).copy(alpha = 0.14f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (camOnline) p.accentEmerald else p.dangerRed)
+                                        )
+                                        Text(
+                                            if (camOnline) "متصلة" else "غير متصلة",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (camOnline) p.accentEmerald else p.dangerRed
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = if (camOnline) {
+                                    "الكاميرا متصلة ويمكن التحكم بها عن بُعد."
+                                } else {
+                                    "الكاميرا غير متصلة حالياً — تأكد من الكهرباء والإنترنت."
+                                },
+                                fontSize = 11.5.sp,
+                                color = if (camOnline) p.textMuted else p.dangerRed,
+                                lineHeight = 17.sp
+                            )
+
+                            if (sdTotal > 0.0) {
+                                HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("بطاقة الذاكرة", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                    Text(
+                                        text = String.format(java.util.Locale.US, "متاح %.1f GB من %.1f GB", sdFree, sdTotal),
+                                        fontSize = 11.sp,
+                                        color = p.textMuted
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { sdUsedRatio },
+                                    color = if (sdUsedRatio > 0.85f) p.warnAmber else p.accentEmerald,
+                                    trackColor = p.surface2,
+                                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp))
+                                )
+                            }
+                        }
+
+                        SettingsSectionCard(
+                            icon = AppIcons.Zap,
+                            title = "توفير الطاقة والشبكة الذكية",
+                            subtitle = "حماية الكاميرا من الحرارة وتحسين استقرار بث الجوال"
+                        ) {
+                            SettingSwitchRow(
+                                title = "وضع توفير البطارية والطاقة",
+                                subtitle = "يخفّض معدل فحص الذكاء الاصطناعي أثناء سكون المشهد لتقليل الحرارة والبطارية",
+                                checked = powerSave,
+                                onCheckedChange = {
+                                    powerSave = it
+                                    onSaveLocal(buildCurrentCfg().copy(powerSaveMode = it), true)
+                                }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "وضع الشبكة المحسّن (4G / Relay)",
+                                subtitle = "يستخدم مسار الترحيل المباشر لتجاوز قيود شبكات الجوال البطيئة",
+                                checked = preferRelay,
+                                onCheckedChange = {
+                                    preferRelay = it
+                                    onSaveLocal(buildCurrentCfg().copy(preferTurnRelay = it), true)
+                                }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            Text(
+                                "إيقاف البث التلقائي عند تركه مفتوحاً",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.textMain
+                            )
+                            Text(
+                                "يفصل جلسة الكاميرا تلقائياً بعد المدة المختارة لمنع السخونة واستهلاك البطارية",
+                                fontSize = 11.sp,
+                                color = p.textMuted,
+                                lineHeight = 16.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(0 to "معطّل", 5 to "5 د", 10 to "10 د", 15 to "15 د").forEach { (mins, lbl) ->
+                                    val act = autoDisconnectMin == mins
+                                    Surface(
+                                        onClick = {
+                                            autoDisconnectMin = mins
+                                            onSaveLocal(buildCurrentCfg().copy(autoDisconnectMinutes = mins), true)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (act) p.activePill else p.surface2,
+                                        border = BorderStroke(1.dp, if (act) Color.Transparent else p.border),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = lbl,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (act) p.activePillText else p.textMuted,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(vertical = 8.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsPowerRebootCard(
+                            onRequestConfirmReboot = { confirmRebootDialog = true }
+                        )
+
+                        SettingsSectionCard(
+                            icon = AppIcons.Video,
+                            title = "إعدادات الكاميرا"
+                        ) {
+                            val toggleCamDp: (String, Boolean, String) -> Unit = { code, nextVal, titleAr ->
+                                if (togglingDp == null) {
+                                    togglingDp = code
+                                    scope.launch {
+                                        val ok = DoorRepository.toggleProperty(ctx, buildCurrentCfg(), code, nextVal)
+                                        togglingDp = null
+                                        if (ok) {
+                                            onToast("تم ${if (nextVal) "تفعيل" else "إيقاف"} $titleAr")
+                                            onRefresh()
+                                        } else {
+                                            onToast("تعذر تحديث $titleAr")
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingSwitchRow(
+                                title = "التسجيل على بطاقة الذاكرة",
+                                subtitle = "الحفظ داخل ذاكرة الكاميرا",
+                                checked = health?.recordSwitch == true,
+                                enabled = togglingDp == null,
+                                busy = togglingDp == "record_switch",
+                                onCheckedChange = { toggleCamDp("record_switch", it, "التسجيل على الذاكرة") }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "كشف الحركة",
+                                subtitle = "رصد الحركة أمام الباب",
+                                checked = health?.motionSwitch == true,
+                                enabled = togglingDp == null,
+                                busy = togglingDp == "motion_switch",
+                                onCheckedChange = { toggleCamDp("motion_switch", it, "كشف الحركة") }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "قلب الصورة",
+                                subtitle = "تدوير الصورة عند التركيب المقلوب",
+                                checked = health?.basicFlip == true,
+                                enabled = togglingDp == null,
+                                busy = togglingDp == "basic_flip",
+                                onCheckedChange = { toggleCamDp("basic_flip", it, "قلب الصورة") }
+                            )
+                            HorizontalDivider(color = p.border.copy(alpha = 0.5f))
+                            SettingSwitchRow(
+                                title = "إظهار الوقت والتاريخ",
+                                subtitle = "عرض الساعة والتاريخ على الفيديو",
+                                checked = health?.basicOsd == true,
+                                enabled = togglingDp == null,
+                                busy = togglingDp == "basic_osd",
+                                onCheckedChange = { toggleCamDp("basic_osd", it, "علامة الوقت") }
+                            )
+                        }
+                        }
+                        }
+                    }
+
+                    // ==================== TAB 5: APPEARANCE & FLOATING DOCK ====================
+                    SettingsTab.APPEARANCE -> {
+                        SettingsSectionCard(
+                            icon = if (darkMode) AppIcons.Moon else AppIcons.Sun,
+                            title = "مظهر التطبيق"
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                listOf(
+                                    false to Triple("الوضع النهاري", "تصميم فاتح واضح", AppIcons.Sun),
+                                    true to Triple("الوضع الليلي", "تصميم داكن مريح للعين", AppIcons.Moon)
+                                ).forEach { (isDarkChoice, meta) ->
+                                    val active = darkMode == isDarkChoice
+                                    Surface(
+                                        onClick = {
+                                            darkMode = isDarkChoice
+                                            onSaveLocal(buildCurrentCfg().copy(darkMode = isDarkChoice), true)
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (active) p.activePill else p.surface2,
+                                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(vertical = 14.dp, horizontal = 10.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                meta.third,
+                                                contentDescription = null,
+                                                tint = if (active) p.activePillText else p.textMain,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Text(
+                                                meta.first,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (active) p.activePillText else p.textMain
+                                            )
+                                            Text(
+                                                meta.second,
+                                                fontSize = 10.5.sp,
+                                                color = if (active) p.activePillText.copy(alpha = 0.8f) else p.textMuted,
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsSectionCard(
+                            icon = if (navPos == "top") AppIcons.DockTop else AppIcons.DockBottom,
+                            title = "موقع الشريط العائم"
+                        ) {
+                            Text(
+                                "اسحب الشريط العائم للأعلى أو الأسفل مباشرة لتبديل مكانه تلقائياً",
+                                fontSize = 11.5.sp,
+                                color = p.textMuted
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                listOf(
+                                    "bottom" to Triple("في الأسفل", "الافتراضي", AppIcons.DockBottom),
+                                    "top" to Triple("في الأعلى", "تحت العنوان", AppIcons.DockTop)
+                                ).forEach { (pos, meta) ->
+                                    val active = navPos == pos
+                                    Surface(
+                                        onClick = {
+                                            navPos = pos
+                                            onSaveLocal(buildCurrentCfg().copy(navBarPosition = pos), true)
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (active) p.activePill else p.surface2,
+                                        border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(vertical = 14.dp, horizontal = 10.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                meta.third,
+                                                contentDescription = null,
+                                                tint = if (active) p.activePillText else p.textMain,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Text(
+                                                meta.first,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (active) p.activePillText else p.textMain
+                                            )
+                                            Text(
+                                                meta.second,
+                                                fontSize = 10.5.sp,
+                                                color = if (active) p.activePillText.copy(alpha = 0.8f) else p.textMuted,
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsSectionCard(
+                            icon = AppIcons.Zap,
+                            title = "الحركة والأنيميشن",
+                            subtitle = "التحكم في النوابض الفيزيائية وتأثيرات الانتقال"
+                        ) {
+                            SettingSwitchRow(
+                                title = "إيقاف الأنيميشن",
+                                subtitle = "تبديل كامل التطبيق إلى حركة فورية بدون نوابض أو وميض تحميل لتسريع الاستجابة",
+                                checked = disableAnimations,
+                                onCheckedChange = {
+                                    disableAnimations = it
+                                    onSaveLocal(buildCurrentCfg().copy(disableAnimations = it), true)
+                                }
+                            )
+                        }
+                    }
+
+                    // ==================== TAB 6: APP UPDATES (GITHUB RELEASES) ====================
+                    SettingsTab.UPDATES -> {
+                        SettingsUpdatesTabContent(
+                            autoCheckUpdates = autoCheckUpdates,
+                            onToggleAutoCheck = { enabled ->
+                                autoCheckUpdates = enabled
+                                onSaveLocal(buildCurrentCfg().copy(autoCheckUpdates = enabled), true)
+                            },
+                            onToast = onToast
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Reboot Confirmation Dialog (clean everyday wording — guaranteed 12.dp spaced buttons!)
+    if (confirmRebootDialog) {
+        SmartActionDialog(
+            title = "إعادة تشغيل الكاميرا",
+            icon = AppIcons.Power,
+            isDanger = true,
+            bodyText = "ستُعاد تشغيل الكاميرا وتعود للعمل خلال 25 ثانية تقريباً دون حذف أي إعدادات أو تسجيلات.",
+            onDismiss = { confirmRebootDialog = false },
+            confirmLabel = "نعم، أعد التشغيل",
+            onConfirm = {
+                confirmRebootDialog = false
+                onPauseStream()
+                CameraRebootController.startReboot(
+                    context = ctx,
+                    cfg = buildCurrentCfg(),
+                    autoReconnectOnFinish = false,
+                    onFeedback = onToast
+                )
+            }
+        ) {
+            if (health?.deviceOnline == false) {
+                Text(
+                    "تنبيه: الكاميرا غير متصلة بالإنترنت حالياً؛ إذا لم تستجب افصل الكهرباء وأعد توصيلها.",
+                    color = p.dangerRed,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 17.sp
+                )
+            }
+        }
+    }
+}
+
+/** Isolated zoom indicator so 60/120fps pinch/zoom never recomposes the root MediaPreviewDialog or TextureView. */
+@Composable
+private fun BoxScope.MediaPreviewZoomOverlay(
+    zoomAnim: Animatable<Float, AnimationVector1D>,
+    onReset: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val isZoomed by remember(zoomAnim) { derivedStateOf { zoomAnim.value > 1.05f } }
+    if (isZoomed) {
+        Surface(
+            onClick = onReset,
+            shape = RoundedCornerShape(999.dp),
+            color = p.accentEmerald.copy(alpha = 0.88f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(AppIcons.ZoomIn, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Text(
+                        text = String.format(java.util.Locale.US, "%.1fx", zoomAnim.value),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+                Text("• ضبط", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            }
+        }
+    } else {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color.Black.copy(alpha = 0.52f),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+        ) {
+            Text(
+                text = "انقر مرتين أو بإصبعين للتقريب وإصبع واحد للتنقل",
+                color = Color.White.copy(alpha = 0.82f),
+                fontSize = 10.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+            )
+        }
+    }
+}
+
+/** Isolated video controls bar so 7fps currentPosition ticks ONLY recompose this tiny strip (zero TextureView churn!). */
+@Composable
+private fun MediaPreviewVideoControlsBar(
+    mediaPlayerProvider: () -> MediaPlayer?,
+    vidReady: Boolean,
+    vidPlaying: Boolean,
+    vidMuted: Boolean,
+    vidDurationSec: Float,
+    expandedFullscreen: Boolean,
+    onPlayingSynced: (Boolean) -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeek: (Float) -> Unit,
+    onToggleMute: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    var vidCurrentSec by remember { mutableFloatStateOf(0f) }
+    var userScrubbing by remember { mutableStateOf(false) }
+    var scrubSec by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(vidReady, vidPlaying) {
+        if (!vidReady) return@LaunchedEffect
+        while (vidReady) {
+            val mp = mediaPlayerProvider()
+            if (mp != null && !userScrubbing) {
+                runCatching {
+                    vidCurrentSec = (mp.currentPosition / 1000f).coerceAtLeast(0f)
+                    val playingNow = mp.isPlaying
+                    if (playingNow != vidPlaying) onPlayingSynced(playingNow)
+                }
+            }
+            delay(if (vidPlaying) 140L else 400L)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (expandedFullscreen) Color(0xFF141920) else p.surface2,
+        border = BorderStroke(1.dp, if (expandedFullscreen) Color.White.copy(alpha = 0.14f) else p.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    if (vidPlaying) AppIcons.Pause else AppIcons.Play,
+                    contentDescription = if (vidPlaying) "إيقاف مؤقت" else "تشغيل",
+                    tint = p.accentEmerald,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            val maxDur = vidDurationSec.coerceAtLeast(0.1f)
+            val shownSec = if (userScrubbing) scrubSec else vidCurrentSec.coerceIn(0f, maxDur)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = TimeFormatters.formatMediaDuration(shownSec),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (expandedFullscreen) Color.White else p.textMain
+                    )
+                    val scrubSliderState = remember(maxDur) {
+                        SliderState(value = shownSec.coerceIn(0f, maxDur), trackRange = 0f..maxDur)
+                    }
+                    if (!userScrubbing) {
+                        scrubSliderState.value = shownSec.coerceIn(0f, maxDur)
+                    }
+                    Slider(
+                        state = scrubSliderState,
+                        onValueChange = {
+                            scrubSliderState.value = it
+                            userScrubbing = true
+                            scrubSec = it
+                        },
+                        onValueChangeFinished = {
+                            val targetSec = (if (userScrubbing) scrubSec else scrubSliderState.value).coerceIn(0f, maxDur)
+                            userScrubbing = false
+                            scrubSec = targetSec
+                            vidCurrentSec = targetSec
+                            onSeek(targetSec)
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = p.accentEmerald,
+                            activeTrackColor = p.accentEmerald,
+                            inactiveTrackColor = p.borderStrong
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = TimeFormatters.formatMediaDuration(vidDurationSec),
+                        fontSize = 10.5.sp,
+                        color = if (expandedFullscreen) Color(0xFFB4BDCB) else p.textMuted
+                    )
+                }
+            }
+            IconButton(
+                onClick = onToggleMute,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    if (vidMuted) AppIcons.VolumeOff else AppIcons.VolumeOn,
+                    contentDescription = if (vidMuted) "تشغيل الصوت" else "كتم الصوت",
+                    tint = if (expandedFullscreen) Color.White else p.textMuted,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+        }
+    }
+}
+
+/** Isolated Reboot Card collecting CameraRebootController.state locally (0 full SettingsPage recompositions!). */
+@Composable
+private fun SettingsPowerRebootCard(
+    onRequestConfirmReboot: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val rebootState by CameraRebootController.state.collectAsState()
+    val rebootSending = rebootState.sending
+    val rebootCountdownSec = if (rebootState.countdownActive) rebootState.remainingSec else 0
+
+    SettingsSectionCard(
+        icon = AppIcons.Power,
+        title = "إعادة تشغيل الكاميرا",
+        subtitle = "تنشيط الكاميرا دون حذف أي إعدادات أو تسجيلات"
+    ) {
+        if (rebootState.isRebooting) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = p.warnAmber.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, p.warnAmber.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .rtlButtonShimmer(busy = rebootSending, shape = RoundedCornerShape(14.dp), highlightAlpha = 0.16f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (rebootSending) "جاري إرسال أمر إعادة التشغيل..." else "جاري إعادة تشغيل الكاميرا...",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.warnAmber
+                        )
+                        Text(
+                            if (rebootSending) "..." else "${rebootCountdownSec}ث",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = p.warnAmber
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { if (rebootSending) 0.08f else rebootState.progress.coerceIn(0f, 1f) },
+                        color = p.warnAmber,
+                        trackColor = p.surface,
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp))
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = onRequestConfirmReboot,
+            enabled = !rebootState.isRebooting,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = p.dangerRed,
+                contentColor = Color.White
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .rtlButtonShimmer(busy = rebootSending, shape = RoundedCornerShape(12.dp))
+        ) {
+            Icon(AppIcons.Power, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = when {
+                    rebootSending -> "جاري الإرسال..."
+                    rebootCountdownSec > 0 -> "انتظر عودة الكاميرا (${rebootCountdownSec}ث)"
+                    else -> "إعادة تشغيل الكاميرا الآن"
+                },
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp
+            )
+        }
+    }
+}

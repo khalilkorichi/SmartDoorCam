@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SmartDoorCam" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:layoutDirection">rtl</item>
+        <item name="android:windowBackground">@color/launch_bg_light</item>
+        <item name="android:colorBackground">@color/launch_bg_light</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+</resources>

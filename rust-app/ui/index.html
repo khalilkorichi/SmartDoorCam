@@ -1,0 +1,4413 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<!--SDC_BOOT-->
+<script nonce="{{CSP_NONCE}}">(function(){try{if(localStorage.getItem('sdc_theme')==='dark')document.documentElement.classList.add('dark');}catch(_){}})();</script>
+<title>كاميرا الباب الذكية — SmartDoorCam</title>
+<style>
+  :root {
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #f8f9fb;
+    --surface-hover: #eff1f5;
+    --border: #e5e7ee;
+    --border-strong: #d4d8e2;
+    --text: #111318;
+    --text-2: #4b5565;
+    --muted: #7c8598;
+    --ink-pill: #111318;
+    --ink-pill-text: #ffffff;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.10);
+    --green: #059669;
+    --green-bright: #10b981;
+    --green-soft: rgba(5, 150, 105, 0.11);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.12);
+    --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.04);
+    --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06);
+    --radius-lg: 18px;
+    --radius-md: 12px;
+    --radius-sm: 9px;
+    --skel-base: #e7eaf0;
+    --skel-hi: #f7f9fc;
+    --skel-stage-base: #141a24;
+    --skel-stage-hi: #253144;
+  }
+
+  html.dark, body.dark {
+    --bg: #0b0e14;
+    --surface: #131823;
+    --surface-2: #181f2d;
+    --surface-hover: #1f283a;
+    --border: #232d42;
+    --border-strong: #313f5c;
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8a99b5;
+    --ink-pill: #3b82f6;
+    --ink-pill-text: #ffffff;
+    --accent: #3b82f6;
+    --accent-soft: rgba(59, 130, 246, 0.16);
+    --green: #10b981;
+    --green-bright: #34d399;
+    --green-soft: rgba(16, 185, 129, 0.16);
+    --red: #ef4444;
+    --red-soft: rgba(239, 68, 68, 0.16);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.16);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 12px 30px rgba(0, 0, 0, 0.45);
+    --skel-base: #20293a;
+    --skel-hi: #2f3d56;
+    --skel-stage-base: #141a24;
+    --skel-stage-hi: #253144;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Cairo', system-ui, -apple-system, sans-serif; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  svg.ic { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; display: inline-block; vertical-align: middle; }
+  svg.ic-sm { width: 15px; height: 15px; }
+  svg.ic-lg { width: 20px; height: 20px; }
+
+  /* --- APP SHELL: RIGHT SVG RAIL + MAIN WORKSPACE --- */
+  .shell {
+    display: grid;
+    grid-template-columns: 74px minmax(0, 1fr);
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+  }
+
+  /* RIGHT NAVIGATION RAIL (First column in RTL = Right edge!) */
+  .rail {
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px 0 16px;
+    z-index: 30;
+    user-select: none;
+  }
+
+  .rail-brand {
+    width: 44px; height: 44px;
+    border-radius: 13px;
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+    display: flex; align-items: center; justify-content: center;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow-sm);
+    cursor: pointer;
+  }
+  .rail-brand svg { width: 22px; height: 22px; }
+
+  .rail-nav {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    width: 100%;
+  }
+
+  .rail-btn {
+    position: relative;
+    width: 46px; height: 46px;
+    border-radius: 13px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .rail-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .rail-btn.active {
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+    box-shadow: 0 6px 16px rgba(17, 19, 24, 0.18);
+  }
+  .rail-btn svg { width: 20px; height: 20px; }
+
+  /* Hover Tooltip on Left of Right Rail */
+  .rail-btn::after {
+    content: attr(data-tip);
+    position: absolute;
+    right: calc(100% + 10px);
+    top: 50%;
+    transform: translateY(-50%) translateX(4px);
+    background: #111318;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 8px;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition: all 0.14s ease;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.22);
+    z-index: 90;
+  }
+  .rail-btn:hover::after {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+  }
+
+  .rail-badge {
+    position: absolute;
+    top: 7px; left: 7px;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--red);
+    border: 2px solid var(--surface);
+    display: none;
+  }
+  .rail-badge.show { display: block; }
+
+  .rail-footer {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    width: 48px;
+  }
+
+  .status-orb {
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  .status-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--green-bright);
+    box-shadow: 0 0 0 4px var(--green-soft);
+  }
+  .status-dot.offline {
+    background: var(--red);
+    box-shadow: 0 0 0 4px var(--red-soft);
+  }
+
+  /* --- MAIN WORKSPACE --- */
+  .workspace {
+    position: relative;
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .page {
+    display: none;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+  }
+  .page.active {
+    display: flex;
+    flex-direction: column;
+  }
+  /* Keep live WebRTC video actively decoding even while viewing subpages */
+  #page-live:not(.active) {
+    display: flex;
+    flex-direction: column;
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: -1;
+  }
+  .ltr { direction: ltr; unicode-bidi: isolate; display: inline-block; }
+
+  /* --- LIVE CAMERA PAGE (HERO LAYOUT MATCHING REFERENCE) --- */
+  .live-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    height: 100%;
+    min-height: 0;
+  }
+  @media (max-width: 1180px) {
+    .live-layout { grid-template-columns: minmax(0, 1fr); }
+    .feed-sidebar { display: none !important; }
+  }
+
+  .live-main {
+    display: flex;
+    flex-direction: column;
+    padding: 14px 20px 14px 16px;
+    gap: 12px;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* Top Header Strip over Camera */
+  .live-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cam-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cam-title-group h1 {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+  }
+  .meta-chip.alert {
+    background: var(--red-soft);
+    border-color: rgba(220, 38, 38, 0.3);
+    color: var(--red);
+  }
+  .meta-chip.rec {
+    background: var(--red);
+    border-color: var(--red);
+    color: #fff;
+  }
+
+  /* Door Quick Buttons in Topbar */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+  .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .btn-dark {
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+    border-color: transparent;
+  }
+  .btn-dark:hover { opacity: 0.9; background: var(--ink-pill); }
+  .btn-primary {
+    background: var(--accent);
+    color: #fff;
+    border-color: transparent;
+  }
+  .btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
+  .btn-open {
+    background: linear-gradient(135deg, #059669, #047857);
+    color: #fff;
+    border-color: transparent;
+    padding: 8px 16px;
+    box-shadow: 0 4px 12px rgba(5, 150, 105, 0.24);
+  }
+  .btn-open:hover { filter: brightness(1.07); background: linear-gradient(135deg, #059669, #047857); }
+  .btn-close {
+    background: var(--surface);
+    color: var(--text-2);
+    border: 1px solid var(--border-strong);
+  }
+  .btn-close.enabled {
+    background: var(--accent);
+    color: #fff;
+    border-color: transparent;
+  }
+  .btn-danger {
+    background: var(--red-soft);
+    color: var(--red);
+    border-color: rgba(220, 38, 38, 0.25);
+  }
+  .btn-danger:hover { background: var(--red); color: #fff; }
+
+  .pill-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .pill-toggle:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill-toggle.on {
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+    border-color: transparent;
+  }
+  .pill-toggle.editing {
+    background: var(--amber);
+    color: #fff;
+    border-color: transparent;
+  }
+
+  /* --- HERO VIDEO PLAYER CONTAINER --- */
+  .video-card {
+    position: relative;
+    width: 100%;
+    flex: 1 1 auto;
+    min-height: 360px;
+    max-height: 62vh;
+    background: #06080d;
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--border);
+  }
+  .video-card:fullscreen { max-height: 100vh; border-radius: 0; border: none; }
+
+  video#liveVideo {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    background: #000;
+  }
+  canvas#overlayCanvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 4;
+  }
+  canvas#overlayCanvas.editing {
+    pointer-events: auto;
+    cursor: crosshair;
+  }
+
+  /* Subtle top/bottom vignettes for crisp HUD readability (just like reference image) */
+  .video-vignette-top {
+    position: absolute;
+    top: 0; left: 0; right: 0; height: 84px;
+    background: linear-gradient(180deg, rgba(0,0,0,0.58) 0%, rgba(0,0,0,0) 100%);
+    pointer-events: none;
+    z-index: 5;
+  }
+  .video-vignette-bottom {
+    position: absolute;
+    bottom: 0; left: 0; right: 0; height: 120px;
+    background: linear-gradient(0deg, rgba(0,0,0,0.78) 0%, rgba(0,0,0,0.32) 55%, rgba(0,0,0,0) 100%);
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  /* Top Overlay Row inside Video */
+  .vid-top-bar {
+    position: absolute;
+    top: 14px; left: 16px; right: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 10;
+    pointer-events: none;
+  }
+  .vid-top-bar > * { pointer-events: auto; }
+
+  /* Connection Quality Badge (Top-Right in RTL) */
+  .conn-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.62);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .live-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #10b981;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
+  }
+  .live-dot.warn { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.28); }
+  .live-dot.err { background: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28); }
+
+  .signal-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+  .signal-bars span {
+    width: 3px;
+    border-radius: 1.5px;
+    background: rgba(255, 255, 255, 0.28);
+    transition: background 0.2s;
+  }
+  .signal-bars span:nth-child(1) { height: 4px; }
+  .signal-bars span:nth-child(2) { height: 7px; }
+  .signal-bars span:nth-child(3) { height: 10px; }
+  .signal-bars span:nth-child(4) { height: 12px; }
+  .signal-bars.q4 span { background: #34d399; }
+  .signal-bars.q3 span:nth-child(-n+3) { background: #34d399; }
+  .signal-bars.q2 span:nth-child(-n+2) { background: #fbbf24; }
+  .signal-bars.q1 span:nth-child(1) { background: #f87171; }
+
+  .conn-sep { opacity: 0.35; }
+
+  /* Floating Top-Left Quick Capture Buttons (Mic, Video Rec, Snapshot) */
+  .vid-quick-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .vid-icon-btn {
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    background: rgba(12, 16, 24, 0.58);
+    backdrop-filter: blur(10px);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .vid-icon-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+    transform: translateY(-1px);
+  }
+  .vid-icon-btn.active {
+    background: #ef4444;
+    border-color: #fca5a5;
+    box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.28);
+  }
+
+  /* Bottom Info & Integrated Video Control Bar */
+  .vid-bottom-wrap {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    padding: 0 16px 12px;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .vid-caption-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.65);
+  }
+  .vid-caption-title { font-size: 13.5px; font-weight: 700; }
+  .vid-caption-time { font-size: 11.5px; color: rgba(255,255,255,0.82); margin-top: 2px; font-variant-numeric: tabular-nums; direction: ltr; unicode-bidi: isolate; text-align: right; }
+
+  .hud-sus-pill {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: rgba(220, 38, 38, 0.90);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .vid-progress-track {
+    height: 3px;
+    width: 100%;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.22);
+    overflow: hidden;
+  }
+  .vid-progress-fill {
+    height: 100%;
+    width: 100%;
+    background: linear-gradient(90deg, #10b981, #3b82f6);
+    border-radius: 999px;
+    transition: width 0.3s;
+  }
+  .vid-progress-fill.disconnected { width: 0%; }
+
+  .vid-controls-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    color: #fff;
+  }
+  .vid-ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ctrl-btn {
+    height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .ctrl-btn:hover { background: rgba(255, 255, 255, 0.20); }
+  .ctrl-btn.quality-pill {
+    padding: 0 11px;
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.2);
+  }
+  .ctrl-btn.live-pill {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #d1fae5;
+    padding: 0 10px;
+    cursor: default;
+  }
+  .ctrl-time {
+    font-size: 12px;
+    color: rgba(255,255,255,0.88);
+    font-variant-numeric: tabular-nums;
+    padding: 0 6px;
+  }
+
+  /* Video Placeholder Overlay */
+  .video-placeholder {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at center, rgba(17, 24, 39, 0.78), rgba(6, 8, 13, 0.94));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    color: #e2e8f0;
+    z-index: 8;
+    text-align: center;
+    padding: 20px;
+  }
+  .placeholder-icon {
+    width: 56px; height: 56px;
+    border-radius: 16px;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.14);
+    display: flex; align-items: center; justify-content: center;
+    color: #93c5fd;
+  }
+  .placeholder-icon svg { width: 28px; height: 28px; }
+  #streamMsg { font-size: 13.5px; color: #cbd5e1; max-width: 420px; }
+
+  /* --- BOTTOM CHRONOLOGICAL CAPTURES TIMELINE STRIP --- */
+  .timeline-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 12px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: var(--shadow-sm);
+    flex-shrink: 0;
+  }
+  .timeline-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .timeline-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .timeline-title-wrap h3 { font-size: 13.5px; font-weight: 700; }
+  .count-pill {
+    font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+  }
+  .seg-group {
+    display: inline-flex;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 3px;
+    border-radius: 10px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.14s;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active {
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+  }
+
+  .timeline-zoom {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+  }
+  .timeline-zoom input[type="range"] {
+    width: 82px;
+    accent-color: var(--ink-pill);
+    cursor: pointer;
+  }
+
+  /* Ruler + Scrollable Chronological Track */
+  .timeline-scroll {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 6px;
+  }
+  .timeline-scroll::-webkit-scrollbar { height: 6px; }
+  .timeline-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+  .timeline-track {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    min-height: 134px;
+    position: relative;
+    padding-top: 28px;
+  }
+  .timeline-track::before {
+    content: '';
+    position: absolute;
+    top: 12px; left: 0; right: 0;
+    height: 2px;
+    background: var(--border);
+    border-radius: 2px;
+  }
+
+  .tl-item {
+    position: relative;
+    width: var(--tl-width, 166px);
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: transform 0.15s ease;
+  }
+  .tl-item:hover { transform: translateY(-2px); }
+
+  .tl-time-pill {
+    position: absolute;
+    top: -28px;
+    right: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-variant-numeric: tabular-nums;
+    z-index: 2;
+    white-space: nowrap;
+  }
+  .tl-rel-pill {
+    position: absolute;
+    top: -28px;
+    left: 6px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(37, 99, 235, 0.25);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 6px;
+    z-index: 2;
+    white-space: nowrap;
+  }
+  .tl-item:first-child .tl-time-pill {
+    background: var(--ink-pill);
+    color: var(--ink-pill-text);
+    border-color: transparent;
+  }
+  .tl-tick {
+    position: absolute;
+    top: -6px;
+    right: 24px;
+    width: 2px;
+    height: 10px;
+    background: var(--border-strong);
+  }
+
+  .tl-thumb-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 11px;
+    overflow: hidden;
+    background: #10141f;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+  }
+  .tl-thumb-box img, .tl-thumb-box video {
+    width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none;
+  }
+  .tl-play-overlay {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(8, 12, 20, 0.24);
+    pointer-events: none;
+  }
+  .tl-video-poster {
+    width: 100%; height: 100%;
+    background: linear-gradient(135deg, #172033, #0b101b);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; color: #e2e8f0;
+  }
+  .tl-play-badge {
+    width: 30px; height: 30px; border-radius: 50%;
+    background: rgba(255,255,255,0.16);
+    border: 1px solid rgba(255,255,255,0.28);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .tl-kind-tag {
+    position: absolute;
+    bottom: 6px; left: 6px;
+    background: rgba(12, 16, 24, 0.74);
+    backdrop-filter: blur(4px);
+    color: #fff;
+    font-size: 10px; font-weight: 600;
+    padding: 2px 6px; border-radius: 5px;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .tl-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 5px;
+    padding: 0 2px;
+  }
+  .tl-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 72%;
+  }
+  .tl-size { font-size: 10.5px; color: var(--muted); direction: ltr; unicode-bidi: isolate; }
+
+  .tl-empty {
+    width: 100%;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    color: var(--muted);
+    font-size: 13px;
+    padding: 26px 0 8px;
+  }
+
+  /* --- LEFT LIVE FEED PANEL (Mirrored from reference's right Feed!) --- */
+  .feed-sidebar {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .feed-head {
+    padding: 16px 16px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .feed-head h2 { font-size: 15px; font-weight: 700; }
+  .feed-subbar {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+  }
+  .feed-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .feed-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    background: var(--surface-2);
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  .feed-item:hover {
+    background: var(--surface-hover);
+    border-color: var(--border);
+  }
+  .feed-item.critical { border-right: 3px solid var(--red); }
+  .feed-item.warning { border-right: 3px solid var(--amber); }
+
+  .feed-thumb {
+    width: 68px; height: 46px;
+    border-radius: 8px;
+    object-fit: cover;
+    background: #10141f;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted);
+  }
+  .feed-meta { flex: 1; min-width: 0; }
+  .feed-meta h4 {
+    font-size: 12.5px; font-weight: 700;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .feed-meta p {
+    font-size: 11px; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .feed-time { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 3px; direction: ltr; unicode-bidi: isolate; text-align: right; }
+
+  /* --- DEDICATED SUB-PAGES (Events, Faces, Schedules, Security, Recordings, Settings) --- */
+  .subpage-wrap {
+    height: 100%;
+    overflow-y: auto;
+    padding: 22px 26px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .subpage-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .subpage-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .subpage-icon {
+    width: 42px; height: 42px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--text);
+  }
+  .subpage-title h2 { font-size: 19px; font-weight: 700; }
+  .subpage-title p { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: 390px minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  .two-col-equal {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 1040px) {
+    .two-col, .two-col-equal { grid-template-columns: 1fr; }
+  }
+  .day-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .day-chip {
+    padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2);
+    cursor: pointer; transition: all 0.14s;
+  }
+  .day-chip.on { background: var(--ink-pill); color: var(--ink-pill-text); border-color: transparent; }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    box-shadow: var(--shadow-sm);
+  }
+  .panel-title {
+    font-size: 14.5px; font-weight: 700;
+    margin-bottom: 14px;
+    display: flex; align-items: center; gap: 8px;
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .form-full { grid-column: 1 / -1; }
+  label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    margin-bottom: 5px;
+  }
+  input[type="text"], input[type="number"], input[type="time"], input[type="file"], select {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus { border-color: var(--accent); background: var(--surface); }
+
+  /* Modern Toggle Switch */
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .switch-row span { font-size: 13px; font-weight: 600; }
+  .switch {
+    position: relative; width: 42px; height: 24px; flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: var(--border-strong); cursor: pointer; transition: 0.2s;
+  }
+  .slider::before {
+    content: ''; position: absolute; width: 18px; height: 18px;
+    left: 3px; top: 3px; border-radius: 50%; background: #fff; transition: 0.2s;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  }
+  .switch input:checked + .slider { background: var(--green); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+
+  /* Cards Lists & Media Grids */
+  .card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .row-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    transition: border-color 0.15s;
+  }
+  .row-card:hover { border-color: var(--border-strong); }
+  .row-card.critical { border-right: 4px solid var(--red); }
+  .row-card.warning { border-right: 4px solid var(--amber); }
+
+  .row-thumb {
+    width: 96px; height: 60px;
+    border-radius: 9px;
+    object-fit: cover;
+    background: #10141f;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .face-avatar {
+    width: 54px; height: 54px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 2px solid var(--green);
+    flex-shrink: 0;
+  }
+  .row-meta { flex: 1; min-width: 0; }
+  .row-meta h4 { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-meta p { font-size: 12.5px; color: var(--text-2); margin-top: 3px; }
+  .row-meta .sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+
+  .role-badge {
+    font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--green-soft); color: var(--green);
+  }
+  .sev-badge {
+    font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .sev-badge.critical { background: var(--red-soft); color: var(--red); }
+  .sev-badge.warning { background: var(--amber-soft); color: var(--amber); }
+
+  .media-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 14px;
+  }
+  .media-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.15s, box-shadow 0.15s;
+  }
+  .media-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
+  .media-preview {
+    position: relative;
+    width: 100%; aspect-ratio: 16 / 9;
+    background: #0d111a;
+    cursor: pointer;
+    overflow: hidden;
+  }
+  .media-preview img, .media-preview video { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+  .media-body {
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .media-body h4 { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .media-body p { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .copy-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    direction: ltr;
+    justify-content: space-between;
+  }
+  .copy-field code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+
+  .info-banner {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  /* --- MEDIA LIGHTBOX MODAL --- */
+  .modal {
+    position: fixed; inset: 0;
+    background: rgba(8, 12, 20, 0.78);
+    backdrop-filter: blur(6px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 200;
+    padding: 20px;
+  }
+  .modal-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    max-width: 920px;
+    width: 100%;
+    padding: 16px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.4);
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .modal-head h3 { font-size: 15px; font-weight: 700; }
+  .modal-content {
+    position: relative;
+    overflow: hidden;
+    border-radius: 12px;
+    background: #000;
+    user-select: none;
+    touch-action: none;
+  }
+  .modal-stage {
+    width: 100%;
+    max-height: 74vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transform-origin: center center;
+    transition: transform 0.08s ease-out;
+  }
+  .modal-content img, .modal-content video {
+    width: 100%;
+    max-height: 74vh;
+    border-radius: 12px;
+    background: #000;
+    display: block;
+    object-fit: contain;
+  }
+
+  /* --- TOAST --- */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 22px;
+    background: #111318;
+    color: #fff;
+    padding: 11px 16px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    z-index: 300;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.28);
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  .toast.ok { background: #065f46; border-color: #10b981; }
+
+  /* ==================== GLOBAL RTL SKELETON SCREEN & SHIMMER SYSTEM ==================== */
+  /* 0% -> 100% on 260% background-size sweeps highlight strictly RIGHT -> LEFT (pos_x = (W - 2.6W)*p). */
+  @keyframes sdcRtlShimmer {
+    0%   { background-position: 0% 0; }
+    100% { background-position: 100% 0; }
+  }
+  .sdc-skel {
+    display: block;
+    background: linear-gradient(105deg, var(--skel-base) 26%, var(--skel-hi) 50%, var(--skel-base) 74%);
+    background-size: 260% 100%;
+    animation: sdcRtlShimmer 1.25s linear infinite;
+    border-radius: 10px;
+    pointer-events: none;
+  }
+  .sdc-skel-dark {
+    display: block;
+    background: linear-gradient(105deg, var(--skel-stage-base) 26%, var(--skel-stage-hi) 50%, var(--skel-stage-base) 74%);
+    background-size: 260% 100%;
+    animation: sdcRtlShimmer 1.25s linear infinite;
+    border-radius: 10px;
+    pointer-events: none;
+  }
+  .sdc-skel-inline {
+    display: inline-block;
+    vertical-align: middle;
+    border-radius: 999px;
+  }
+  .sdc-skel-circle { border-radius: 50%; flex-shrink: 0; }
+  .sdc-skel-pill { border-radius: 999px; }
+  .sdc-skel-line { height: 11px; border-radius: 6px; }
+  .sdc-skel-stage-bar {
+    width: 136px;
+    height: 7px;
+    border-radius: 999px;
+    display: none;
+  }
+  .video-placeholder.is-connecting .sdc-skel-stage-bar {
+    display: block;
+  }
+  .sdc-skel-btn-busy {
+    position: relative !important;
+    overflow: hidden !important;
+    cursor: progress !important;
+  }
+  .sdc-skel-btn-busy::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: linear-gradient(105deg, transparent 24%, rgba(255, 255, 255, 0.30) 50%, transparent 76%);
+    background-size: 260% 100%;
+    animation: sdcRtlShimmer 1.1s linear infinite;
+    z-index: 2;
+  }
+  .sdc-media-loading {
+    background: linear-gradient(105deg, var(--skel-base) 26%, var(--skel-hi) 50%, var(--skel-base) 74%) !important;
+    background-size: 260% 100% !important;
+    animation: sdcRtlShimmer 1.25s linear infinite;
+  }
+  .tl-thumb-box.sdc-media-loading,
+  .media-preview.sdc-media-loading {
+    background: linear-gradient(105deg, var(--skel-stage-base) 26%, var(--skel-stage-hi) 50%, var(--skel-stage-base) 74%) !important;
+    background-size: 260% 100% !important;
+  }
+  .sdc-media-loading > img,
+  .sdc-media-loading > video {
+    opacity: 0;
+    transition: opacity 0.18s ease-out;
+  }
+  .sdc-modal-skel {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    border-radius: 12px;
+    transition: opacity 0.18s ease-out;
+  }
+  .sdc-modal-skel.done {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .modal-content.sdc-modal-loading {
+    min-height: 360px;
+  }
+  .sdc-skel-card-row {
+    pointer-events: none;
+    user-select: none;
+  }
+  .sdc-panel-loading {
+    position: relative;
+    overflow: hidden;
+  }
+  .sdc-panel-loading::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: linear-gradient(105deg, transparent 24%, rgba(148, 163, 184, 0.14) 50%, transparent 76%);
+    background-size: 260% 100%;
+    animation: sdcRtlShimmer 1.25s linear infinite;
+  }
+  /* Floating Side Camera Reboot Progress Box (persistent across ALL pages) */
+  .reboot-dock {
+    position: fixed;
+    bottom: 22px;
+    left: 22px;
+    width: 268px;
+    background: var(--surface);
+    border: 1.5px solid rgba(217, 119, 6, 0.55);
+    border-radius: 16px;
+    padding: 12px 14px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+    z-index: 260;
+    display: none;
+    flex-direction: column;
+    gap: 9px;
+    transition: transform 0.2s ease, border-color 0.2s ease;
+  }
+  .reboot-dock.show { display: flex; }
+  .reboot-dock.pulse {
+    transform: scale(1.04);
+    border-color: var(--amber);
+    box-shadow: 0 0 0 3px var(--amber-soft), 0 14px 36px rgba(0, 0, 0, 0.34);
+  }
+  .reboot-dock-head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .reboot-dock-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: var(--amber-soft);
+    border: 1px solid rgba(217, 119, 6, 0.45);
+    color: var(--amber);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .reboot-dock-meta { flex: 1; min-width: 0; }
+  .reboot-dock-title { font-size: 12px; font-weight: 700; color: var(--text); }
+  .reboot-dock-sub { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+  .reboot-dock-pill {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--amber);
+    background: var(--amber-soft);
+    border: 1px solid rgba(217, 119, 6, 0.4);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .reboot-dock-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    overflow: hidden;
+  }
+  .reboot-dock-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--amber);
+    transition: width 0.2s linear;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sdc-skel,
+    .sdc-skel-dark,
+    .sdc-skel-btn-busy::after,
+    .sdc-media-loading,
+    .sdc-panel-loading::after {
+      animation: none !important;
+      background-position: 50% 0 !important;
+    }
+  }
+  .toast.danger { background: #991b1b; border-color: #ef4444; }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <!-- RIGHT VERTICAL SVG NAVIGATION RAIL (Matches Android Tab Order!) -->
+  <aside class="rail">
+    <div class="rail-brand" data-nav="live" title="كاميرا الباب الذكية — SmartDoorCam">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+        <circle cx="12" cy="11" r="3"/>
+      </svg>
+    </div>
+
+    <nav class="rail-nav">
+      <button class="rail-btn active" data-page="live" data-nav="live" data-tip="البث المباشر">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>
+        </svg>
+      </button>
+
+      <button class="rail-btn" data-page="events" data-nav="events" data-tip="الأحداث والتنبيهات">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+          <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+        </svg>
+        <span class="rail-badge" id="eventsBadge"></span>
+      </button>
+
+      <button class="rail-btn" data-page="recordings" data-nav="recordings" data-tip="مكتبة التسجيلات واللقطات">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="3" width="20" height="18" rx="2"/>
+          <line x1="7" y1="3" x2="7" y2="21"/>
+          <line x1="17" y1="3" x2="17" y2="21"/>
+          <polygon points="10 9 15 12 10 15 10 9"/>
+        </svg>
+      </button>
+
+      <button class="rail-btn" data-page="faces" data-nav="faces" data-tip="التعرف على الوجوه">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7V5a2 2 0 0 1 2-2h2"/>
+          <path d="M17 3h2a2 2 0 0 1 2 2v2"/>
+          <path d="M21 17v2a2 2 0 0 1-2 2h-2"/>
+          <path d="M7 21H5a2 2 0 0 1-2-2v-2"/>
+          <circle cx="12" cy="10" r="2.6"/>
+          <path d="M8.5 17a4.5 4.5 0 0 1 7 0"/>
+        </svg>
+      </button>
+
+      <button class="rail-btn" data-page="schedules" data-nav="schedules" data-tip="جدولة التسجيل الذكي">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="18" rx="2"/>
+          <line x1="16" y1="2" x2="16" y2="6"/>
+          <line x1="8" y1="2" x2="8" y2="6"/>
+          <line x1="3" y1="10" x2="21" y2="10"/>
+          <polyline points="12 13 12 16 14 17"/>
+        </svg>
+      </button>
+
+      <button class="rail-btn" data-page="security" data-nav="security" data-tip="رصد السلوك المشبوه">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <line x1="12" y1="8" x2="12" y2="12"/>
+          <line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+      </button>
+
+      <button class="rail-btn" data-page="settings" data-nav="settings" data-tip="الإعدادات والربط والغلق">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </nav>
+
+    <div class="rail-footer">
+      <button class="rail-btn" id="btnTheme" data-tip="تبديل المظهر الفاتح / الداكن">
+        <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+      <div class="status-orb" id="camStatusOrb" title="حالة الكاميرا">
+        <span id="onlineDot" class="status-dot"></span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="workspace">
+
+    <!-- ==================== PAGE 1: LIVE CAMERA ==================== -->
+    <section id="page-live" class="page active">
+      <div class="live-layout">
+        <!-- HERO CAMERA + TIMELINE COLUMN -->
+        <div class="live-main">
+          <!-- Top Bar: Device Info, Door Open/Close & Camera Toggles -->
+          <div class="live-topbar">
+            <div class="topbar-left">
+              <div class="cam-title-group">
+                <h1>كاميرا الباب — Door</h1>
+                <span class="meta-chip" id="camStatusChip">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+                  <span id="camStatus"><span class="sdc-skel sdc-skel-inline" style="width:48px;height:10px;"></span></span>
+                </span>
+                <span class="meta-chip">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>
+                  <span id="sdInfo"><span class="sdc-skel sdc-skel-inline" style="width:62px;height:10px;"></span></span>
+                </span>
+                <span class="meta-chip">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+                  <span id="aiStatus">جاهز</span>
+                </span>
+                <span class="meta-chip rec" id="recPill" style="display:none;">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg>
+                  جاري التسجيل
+                </span>
+                <span class="meta-chip alert" id="susPill" style="display:none;">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                  سلوك مشبوه
+                </span>
+              </div>
+            </div>
+
+            <div class="topbar-right">
+              <button class="btn btn-open" id="btnOpenDoor">
+                <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                <span>فتح الباب الآن</span>
+              </button>
+              <button class="btn btn-close" id="btnCloseDoor">
+                <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <span id="btnCloseLabel">غلق الباب (جاهز)</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Secondary Quick Toggles Row -->
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <button id="chipMotion" class="pill-toggle on" data-prop="motion_switch">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                <span>كشف الحركة</span>
+              </button>
+              <button id="chipFlip" class="pill-toggle" data-prop="basic_flip">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3"/><path d="M12 20v2M12 14v2M12 8v2M12 2v2"/></svg>
+                <span>قلب الصورة</span>
+              </button>
+              <button id="chipOsd" class="pill-toggle" data-prop="basic_osd">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>علامة الوقت</span>
+              </button>
+              <button id="btnRoiEdit" class="pill-toggle">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
+                <span id="btnRoiText">منطقة الباب (ROI)</span>
+              </button>
+            </div>
+            <div style="font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums;" class="ltr" id="topClock">--</div>
+          </div>
+
+          <!-- HERO 16:9 VIDEO STAGE -->
+          <div class="video-card" id="videoStage">
+            <video id="liveVideo" autoplay playsinline muted></video>
+            <canvas id="overlayCanvas"></canvas>
+            <div class="video-vignette-top"></div>
+            <div class="video-vignette-bottom"></div>
+
+            <!-- Top Overlay Inside Video: Connection Quality (Right) & Mic/Rec/Snap (Left) -->
+            <div class="vid-top-bar">
+              <div class="conn-pill" id="connPill">
+                <span class="live-dot warn" id="liveDot"></span>
+                <div class="signal-bars q0" id="signalBars">
+                  <span></span><span></span><span></span><span></span>
+                </div>
+                <span id="hudConn">جاري الاتصال...</span>
+                <span class="conn-sep">|</span>
+                <span id="hudMetrics" class="ltr">-- KB/s</span>
+              </div>
+
+              <div class="vid-quick-actions">
+                <button class="vid-icon-btn" id="btnTalk" title="تفعيل المايك والتحدث للباب">
+                  <svg id="icTalk" class="ic" viewBox="0 0 24 24"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                </button>
+                <button class="vid-icon-btn" id="btnRecQuick" title="تسجيل فيديو مباشر (بدء / إيقاف)">
+                  <svg class="ic" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+                </button>
+                <button class="vid-icon-btn" id="btnSnapQuick" title="التقاط صورة سريعة">
+                  <svg class="ic" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- Placeholder while connecting / stopped -->
+            <div class="video-placeholder is-connecting" id="videoPlaceholder">
+              <div class="placeholder-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+              </div>
+              <div class="sdc-skel-dark sdc-skel-stage-bar" aria-hidden="true"></div>
+              <div id="streamMsg">جاري إنشاء اتصال WebRTC مشفّر بكاميرا الباب...</div>
+              <div style="display:flex; gap:10px; flex-wrap:wrap; justify-content:center; align-items:center;">
+                <button class="btn btn-primary" id="btnStartPlaceholder">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                  <span>إعادة الاتصال</span>
+                </button>
+                <button class="btn btn-outline" id="btnInstantFlush" style="border-color:rgba(245,158,11,0.75); color:#F59E0B; background:rgba(245,158,11,0.14);" title="تفريغ فوري لجلسات الخادم وفحص وضع الخصوصية بدون إعادة تشغيل الكاميرا">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span id="btnInstantFlushLabel">تفريغ فوري</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Integrated Bottom Control Bar inside Video -->
+            <div class="vid-bottom-wrap">
+              <div class="vid-caption-row">
+                <div>
+                  <div class="vid-caption-title">المدخل الرئيسي • Door Intercom</div>
+                  <div class="vid-caption-time" id="vidLiveClock">--</div>
+                </div>
+                <div class="hud-sus-pill" id="hudSus">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                  <span id="hudSusText">تنبيه سلوك مشبوه</span>
+                </div>
+              </div>
+
+              <div class="vid-progress-track">
+                <div class="vid-progress-fill disconnected" id="vidProgressFill"></div>
+              </div>
+
+              <div class="vid-controls-bar">
+                <div class="vid-ctrl-group">
+                  <button class="ctrl-btn" id="btnStream" title="تشغيل / إيقاف البث">
+                    <svg id="icStream" class="ic ic-sm" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                  </button>
+                  <button class="ctrl-btn" id="btnMute" title="كتم / تشغيل الصوت">
+                    <svg id="icMute" class="ic ic-sm" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+                  </button>
+                  <button class="ctrl-btn" id="btnRestartStream" title="إعادة تحديث الاتصال">
+                    <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  </button>
+                  <span class="ctrl-time" id="sessionTimer">00:00</span>
+                </div>
+
+                <div class="vid-ctrl-group">
+                  <span class="ctrl-btn live-pill" id="liveBadgeLabel">بث مباشر</span>
+                  <button class="ctrl-btn quality-pill" id="btnQuality" title="تبديل جودة الفيديو HD / SD">
+                    <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 9v6M11 9v6M7 12h4M15 9h2a2 2 0 0 1 0 4h-2V9z"/></svg>
+                    <span id="qualityText">HD 720p</span>
+                  </button>
+                  <button class="ctrl-btn" id="btnFullscreen" title="ملء الشاشة">
+                    <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- BOTTOM CHRONOLOGICAL CAPTURES TIMELINE STRIP -->
+          <div class="timeline-card">
+            <div class="timeline-head">
+              <div class="timeline-title-wrap">
+                <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <h3>الخط الزمني للقطات والتسجيلات</h3>
+                <span class="count-pill" id="timelineCount"><span class="sdc-skel sdc-skel-inline" style="width:18px;height:10px;"></span></span>
+              </div>
+
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <div class="seg-group">
+                  <button class="seg-btn active" data-tl-filter="all">الكل</button>
+                  <button class="seg-btn" data-tl-filter="photo">صور</button>
+                  <button class="seg-btn" data-tl-filter="video">فيديو</button>
+                </div>
+
+                <div class="timeline-zoom" title="تكبير أو تصغير البطاقات">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                  <input type="range" id="tlZoom" min="130" max="240" value="168" />
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                </div>
+
+                <button class="btn" id="btnRefreshTimeline" style="padding:5px 10px;" title="تحديث الشريط الزمني">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="timeline-scroll" id="timelineScroll">
+              <div class="timeline-track" id="timelineTrack" aria-busy="true" aria-live="polite"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- LEFT LIVE FEED SIDEBAR (Quick Recent Activity) -->
+        <aside class="feed-sidebar">
+          <div class="feed-head">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <h2>آخر الأحداث</h2>
+              <span class="count-pill" id="feedCount"><span class="sdc-skel sdc-skel-inline" style="width:18px;height:10px;"></span></span>
+            </div>
+            <button class="btn" style="padding:5px 10px; font-size:11.5px;" data-nav="events">عرض الكل</button>
+          </div>
+          <div class="feed-subbar">
+            <button class="seg-btn active" data-feed-filter="all">الكل</button>
+            <button class="seg-btn" data-feed-filter="suspicious">مشبوه</button>
+            <button class="seg-btn" data-feed-filter="face">وجوه</button>
+            <button class="seg-btn" data-feed-filter="door">الباب</button>
+          </div>
+          <div class="feed-list" id="liveFeedList"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 2: EVENTS ==================== -->
+    <section id="page-events" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            </div>
+            <div>
+              <h2>سجل الأحداث والتنبيهات</h2>
+              <p>متابعة رنين الجرس، التعرف على الوجوه، حركات الباب، وتنبيهات السلوك المشبوه</p>
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <div class="seg-group">
+              <button class="seg-btn active" data-evt-filter="all">الكل</button>
+              <button class="seg-btn" data-evt-filter="suspicious">مشبوه</button>
+              <button class="seg-btn" data-evt-filter="face">الوجوه</button>
+              <button class="seg-btn" data-evt-filter="door">الباب</button>
+            </div>
+            <button class="btn" id="btnRefreshEvents">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span>تحديث</span>
+            </button>
+          </div>
+        </div>
+        <div id="eventsList" class="card-list"></div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 3: FACES ==================== -->
+    <section id="page-faces" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="10" r="2.6"/><path d="M8.5 17a4.5 4.5 0 0 1 7 0"/></svg>
+            </div>
+            <div>
+              <h2>التعرف المحلي على الوجوه</h2>
+              <p>تمييز أفراد العائلة والأشخاص الموثوقين محلياً باستخدام YuNet وSFace بدون سحابة</p>
+            </div>
+          </div>
+          <button class="btn" id="btnRefreshFaces">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>تحديث القائمة</span>
+          </button>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+              <span>تسجيل شخص معروف</span>
+            </div>
+            <div class="form-grid">
+              <div>
+                <label>الاسم</label>
+                <input type="text" id="faceName" placeholder="مثلاً: خليل" />
+              </div>
+              <div>
+                <label>الصفة</label>
+                <select id="faceRole">
+                  <option value="عائلة">عائلة</option>
+                  <option value="موثوق">موثوق</option>
+                  <option value="ضيف">ضيف</option>
+                </select>
+              </div>
+              <div class="form-full">
+                <label>رفع صورة واضحة (أو اتركه فارغاً للالتقاط المباشر من الكاميرا)</label>
+                <input id="faceFile" type="file" accept="image/*" />
+              </div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;">
+              <button class="btn btn-dark" id="btnEnrollLive">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                <span>التقاط من البث</span>
+              </button>
+              <button class="btn" id="btnEnrollFile">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>حفظ من الصورة المرفوعة</span>
+              </button>
+            </div>
+            <div class="info-banner">
+              <svg class="ic ic-sm" style="margin-top:2px; color:var(--accent);" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span>لأعلى دقة ليلاً ونهاراً، أضف صورة نهارية وصورة ليلية (IR) لنفس الشخص.</span>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+              <span>الوجوه المسجلة</span>
+            </div>
+            <div id="facesList" class="card-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 4: SCHEDULES ==================== -->
+    <section id="page-schedules" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            </div>
+            <div>
+              <h2>جدولة التسجيل الذكي</h2>
+              <p>جدولة تسجيل مقاطع فيديو MP4 أو لقطات صور JPEG تلقائياً مع تنظيف ذكي للمساحة</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>إضافة جدول تسجيل جديد</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-full">
+                <label>اسم الجدول</label>
+                <input type="text" id="schName" placeholder="مثلاً: مراقبة المساء" />
+              </div>
+              <div>
+                <label>نوع التسجيل</label>
+                <select id="schMode">
+                  <option value="video">فيديو (MP4)</option>
+                  <option value="photo">صور دورية (JPEG)</option>
+                </select>
+              </div>
+              <div>
+                <label>الفاصل / طول المقطع (ث)</label>
+                <input id="schInterval" type="number" value="30" min="5" max="600" />
+              </div>
+              <div>
+                <label>وقت البداية</label>
+                <input id="schStart" type="time" value="22:00" />
+              </div>
+              <div>
+                <label>وقت النهاية</label>
+                <input id="schEnd" type="time" value="06:00" />
+              </div>
+              <div class="form-full">
+                <label>أيام الأسبوع النشطة</label>
+                <div class="day-chips" id="schDaysWrap">
+                  <button type="button" class="day-chip on" data-sch-day="0">الإثنين</button>
+                  <button type="button" class="day-chip on" data-sch-day="1">الثلاثاء</button>
+                  <button type="button" class="day-chip on" data-sch-day="2">الأربعاء</button>
+                  <button type="button" class="day-chip on" data-sch-day="3">الخميس</button>
+                  <button type="button" class="day-chip on" data-sch-day="4">الجمعة</button>
+                  <button type="button" class="day-chip on" data-sch-day="5">السبت</button>
+                  <button type="button" class="day-chip on" data-sch-day="6">الأحد</button>
+                </div>
+              </div>
+              <div class="form-full">
+                <label>مدة الاحتفاظ بالتسجيلات (أيام)</label>
+                <input id="schRet" type="number" value="14" min="1" max="180" />
+              </div>
+            </div>
+            <button class="btn btn-dark" id="btnAddSchedule" style="width:100%;">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>حفظ وإضافة الجدول</span>
+            </button>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>الجداول المبرمجة</span>
+            </div>
+            <div id="schedulesList" class="card-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 5: SUSPICIOUS BEHAVIOR ==================== -->
+    <section id="page-security" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            </div>
+            <div>
+              <h2>قواعد رصد السلوك المشبوه</h2>
+              <p>التسجيل التلقائي مع التخزين المسبق (Pre-Buffer) عند التسكع أو المراقبة الليلية أو العبث بالعدسة</p>
+            </div>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button class="btn" id="btnEditRoiFromSec">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="8" y="8" width="8" height="8" rx="1"/><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/></svg>
+              <span>تحديد منطقة الباب (ROI)</span>
+            </button>
+            <button class="btn" id="btnResetRoi">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              <span>إعادة ضبط ROI</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel sdc-panel-loading" id="securityRulesPanel" style="max-width:860px;">
+          <div class="switch-row" style="margin-bottom:10px;">
+            <span>تفعيل رصد السلوك المشبوه والتسجيل التلقائي</span>
+            <label class="switch">
+              <input type="checkbox" id="susEnabled" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="switch-row" style="margin-bottom:16px;">
+            <span>تفعيل المراقبة الليلية الحساسة</span>
+            <label class="switch">
+              <input type="checkbox" id="susNightEnabled" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="form-grid">
+            <div>
+              <label>مدة التسكع المشبوه (ثانية)</label>
+              <input id="susLoiter" type="number" value="15" min="5" max="180" />
+            </div>
+            <div>
+              <label>مدة التسجيل التلقائي بعد التنبيه (ثانية)</label>
+              <input id="susAutoRec" type="number" value="20" min="5" max="120" />
+            </div>
+            <div>
+              <label>التخزين المسبق قبل الحدث (Pre-Buffer ثانية)</label>
+              <input id="susPreBuf" type="number" value="12" min="3" max="30" />
+            </div>
+            <div>
+              <label>حد التكرار المريب (عدد الزيارات / ساعة)</label>
+              <input id="susRepLimit" type="number" value="3" min="2" max="20" />
+            </div>
+            <div>
+              <label>بداية المراقبة الليلية الحساسة</label>
+              <input id="susNightStart" type="time" value="00:00" />
+            </div>
+            <div>
+              <label>نهاية المراقبة الليلية الحساسة</label>
+              <input id="susNightEnd" type="time" value="05:30" />
+            </div>
+            <div>
+              <label>عتبة تطابق الوجه (0.25 – 0.60)</label>
+              <input id="susFaceThresh" type="number" step="0.02" min="0.20" max="0.80" value="0.36" />
+            </div>
+            <div>
+              <label>حساسية تعتيم / عبث العدسة (5 – 50)</label>
+              <input id="susTamper" type="number" value="16" min="5" max="50" />
+            </div>
+          </div>
+
+          <button class="btn btn-dark" id="btnSaveSecurity">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            <span>حفظ قواعد الأمان</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 6: RECORDINGS ==================== -->
+    <section id="page-recordings" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><line x1="7" y1="3" x2="7" y2="21"/><line x1="17" y1="3" x2="17" y2="21"/><polygon points="10 9 15 12 10 15 10 9"/></svg>
+            </div>
+            <div>
+              <h2>مكتبة التسجيلات واللقطات</h2>
+              <p>جميع الصور ومقاطع الفيديو المحفوظة والمشفّرة محلياً مرتبة زمنياً من الأحدث للأقدم</p>
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <div class="seg-group">
+              <button class="seg-btn active" data-rec-filter="all">الكل</button>
+              <button class="seg-btn" data-rec-filter="video">فيديو MP4</button>
+              <button class="seg-btn" data-rec-filter="photo">صور JPEG</button>
+            </div>
+            <button class="btn" id="btnRefreshRecs">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span>تحديث</span>
+            </button>
+          </div>
+        </div>
+        <div id="recordingsList" class="media-grid"></div>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 7: ANDROID & DOOR CLOSE SETTINGS ==================== -->
+    <section id="page-settings" class="page">
+      <div class="subpage-wrap">
+        <div class="subpage-head">
+          <div class="subpage-title">
+            <div class="subpage-icon">
+              <svg class="ic ic-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </div>
+            <div>
+              <h2>إعدادات الأندرويد، الطاقة، وزر الغلق</h2>
+              <p>ربط تطبيق الهاتف عبر TLS 1.3 والتحكم بإعدادات الكاميرا وحصة السحابة ومخرج غلق الباب</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col-equal">
+          <!-- Android Pairing Card -->
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+              <span>ربط تطبيق الأندرويد (TLS 1.3 LAN)</span>
+            </div>
+            <p style="font-size:12.5px; color:var(--muted); margin-bottom:14px;">
+              انسخ العنوان ورمز المصادقة إلى تطبيق الأندرويد، ويمكنك مقارنة بصمة TLS SHA-256 للتحقق الأمني الكامل.
+            </p>
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <div>
+                <label>عنوان الخادم المحلي المشفّر (HTTPS Server URL)</label>
+                <div class="copy-field">
+                  <code id="androidUrlBox"><span class="sdc-skel sdc-skel-inline" style="width:168px;height:11px;"></span></code>
+                  <button class="btn" id="btnCopyUrl" style="padding:5px 9px;" title="نسخ العنوان">
+                    <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label>رمز المصادقة (API Token)</label>
+                <div class="copy-field">
+                  <code id="androidTokenBox"><span class="sdc-skel sdc-skel-inline" style="width:140px;height:11px;"></span></code>
+                  <div style="display:flex; gap:4px;">
+                    <button class="btn" id="btnToggleToken" style="padding:5px 9px;" title="إظهار / إخفاء الرمز">
+                      <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                    <button class="btn" id="btnCopyToken" style="padding:5px 9px;" title="نسخ رمز المصادقة">
+                      <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div>
+                <label>بصمة شهادة TLS المحلية (SHA-256 Fingerprint)</label>
+                <div class="copy-field">
+                  <code id="tlsShaBox"><span class="sdc-skel sdc-skel-inline" style="width:190px;height:11px;"></span></code>
+                  <button class="btn" id="btnCopyTlsSha" style="padding:5px 9px;" title="نسخ بصمة الشهادة">
+                    <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="info-banner">
+                <svg class="ic ic-sm" style="margin-top:2px; color:var(--accent);" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span>جميع اتصالات الشبكة المحلية مشفّرة بـ TLS 1.3 إلزامياً، والتسجيلات واللقطات والوجوه مشفّرة على القرص بـ DPAPI / SDCV1.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Door Close Settings Card -->
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span>إعداد زر غلق الباب المستقبلي</span>
+            </div>
+            <div class="switch-row" style="margin-bottom:14px;">
+              <span>تفعيل زر «غلق الباب» الآن</span>
+              <label class="switch">
+                <input type="checkbox" id="closeEnabled" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="form-grid">
+              <div class="form-full">
+                <label>نوع أداة الغلق</label>
+                <select id="closePreset">
+                  <option value="builtin">المخرج الثاني المدمج بالكاميرا (accessory_lock2 / DP 232)</option>
+                  <option value="custom">أداة غلق Tuya خارجية مستقلة (Device ID منفصل)</option>
+                </select>
+              </div>
+              <div>
+                <label>Device ID لأداة الغلق</label>
+                <input type="text" id="closeDeviceId" />
+              </div>
+              <div>
+                <label>كود الأمر (DP Code)</label>
+                <input type="text" id="closeDpCode" value="accessory_lock2" />
+              </div>
+            </div>
+            <button class="btn btn-dark" id="btnSaveDoorClose" style="width:100%;">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+              <span>حفظ إعدادات الغلق</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Hardware & Cloud Quota Panel (Fixed .panel styling!) -->
+        <div class="two-col-equal" style="margin-top:16px;">
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>
+              <span>تسجيل بطاقة SD وحصة سحابة Tuya</span>
+            </div>
+            <div class="switch-row" style="margin-bottom:14px;">
+              <span>تسجيل بطاقة SD في الكاميرا (record_switch)</span>
+              <label class="switch">
+                <input type="checkbox" id="swRecordSd" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div style="margin-bottom:12px;">
+              <label>فحص حالة السحابة الدوري (Tuya Poll Interval)</label>
+              <select id="tuyaPollSelect">
+                <option value="0">متوقف (0 — يحافظ على حصة Tuya الشهرية، يوصى به)</option>
+                <option value="30">كل 30 ثانية</option>
+                <option value="60">كل 60 ثانية</option>
+              </select>
+            </div>
+            <button class="btn btn-dark" id="btnSaveQuota" style="width:100%;">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+              <span>حفظ إعداد الفحص الدوري</span>
+            </button>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+              <span>الطاقة وإعادة تشغيل الكاميرا (Soft Reboot)</span>
+            </div>
+            <p style="font-size:12.5px; color:var(--muted); margin-bottom:14px;">
+              يرسل أمر إعادة تشغيل ناعمة (<code>device_restart</code> / DP 162) عبر سحابة Tuya دون حذف الإعدادات أو Wi-Fi أو بطاقة SD — مثالي لمعالجة تعليق البث <code>close_reason=100</code>.
+            </p>
+            <button class="btn btn-danger" id="btnRebootCamera" style="width:100%;">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+              <span id="btnRebootCameraTxt">إعادة تشغيل الكاميرا (Soft Reboot)</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- MEDIA LIGHTBOX MODAL (Interactive Zoom & Pan + Delete) -->
+<div class="modal" id="mediaModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="modalTitle">معاينة</h3>
+      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <button class="btn" id="btnModalZoomOut" style="padding:5px 9px;" title="تصغير">-</button>
+        <button class="btn" id="btnModalZoomReset" style="padding:5px 9px; min-width:54px;" title="إعادة الضبط">100%</button>
+        <button class="btn" id="btnModalZoomIn" style="padding:5px 9px;" title="تكبير">+</button>
+        <button class="btn btn-danger" id="btnModalDelete" style="display:none; padding:5px 10px;" title="حذف الملف">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+          <span>حذف</span>
+        </button>
+        <a id="modalDownload" class="btn" download style="text-decoration:none;">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>تنزيل</span>
+        </a>
+        <button class="btn" id="btnCloseModal" title="إغلاق">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-content" id="modalContent"></div>
+  </div>
+</div>
+
+<!-- FLOATING SIDE CAMERA REBOOT PROGRESS BOX -->
+<div class="reboot-dock" id="rebootProgressDock" role="status" aria-live="polite">
+  <div class="reboot-dock-head">
+    <div class="reboot-dock-icon">
+      <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+    </div>
+    <div class="reboot-dock-meta">
+      <div class="reboot-dock-title">إعادة تشغيل الكاميرا</div>
+      <div class="reboot-dock-sub" id="rebootDockSub">قيد الإقلاع حالياً...</div>
+    </div>
+    <span class="reboot-dock-pill" id="rebootDockSec">25ث</span>
+  </div>
+  <div class="reboot-dock-track">
+    <div class="reboot-dock-fill" id="rebootDockFill"></div>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div class="toast" id="toast"></div>
+
+<script nonce="{{CSP_NONCE}}">
+// --- STATE ---
+let appConfig = null;
+let deviceState = null;
+let allEvents = [];
+let allRecordings = [];
+let eventsLoaded = false;
+let recordingsLoaded = false;
+let facesLoaded = false;
+let configLoaded = false;
+let cameraRebootSending = false;
+let cameraRebootStartedAt = 0;
+let cameraRebootEndsAt = 0;
+let cameraRebootTimer = null;
+let currentEventFilter = 'all';
+let currentFeedFilter = 'all';
+let currentTimelineFilter = 'all';
+let currentRecFilter = 'all';
+let realApiToken = (typeof window.__SDC_BOOT_TOKEN__ === 'string') ? window.__SDC_BOOT_TOKEN__ : '';
+let tokenMasked = true;
+
+// WebRTC State
+let pc = null;
+let webrtcSessionId = null;
+let candidateTimer = null;
+let frameTapTimer = null;
+let statsTimer = null;
+let sessionClockTimer = null;
+let sessionConnectedAt = 0;
+let lastVideoBytes = 0;
+let lastStatsAt = 0;
+let talkTrack = null;
+let isTalking = false;
+let isHd = true;
+let roiEditing = false;
+let roiDraft = [];
+let latestOverlay = { faces: [], motion_in_roi: false, loiter_elapsed_sec: 0, suspicious_active: false };
+let webrtcAttemptSeq = 0;
+let webrtcRetryCount = 0;
+
+// --- SVG ICON SNIPPETS (ZERO EMOJIS!) ---
+const SVG_PLAY = '<svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+const SVG_PAUSE = '<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+const SVG_VOL_ON = '<svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
+const SVG_VOL_OFF = '<svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+const SVG_MIC = '<svg class="ic" viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+const SVG_MIC_OFF = '<svg class="ic" viewBox="0 0 24 24"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+const SVG_TRASH = '<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+const SVG_VIDEO_SM = '<svg class="ic ic-sm" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
+const SVG_PHOTO_SM = '<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+const SVG_BELL_SM = '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
+const SVG_SUN = '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>';
+const SVG_MOON = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+
+// --- NAVIGATION & THEME ---
+function navigate(pageId) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.rail-btn[data-page]').forEach(b => b.classList.remove('active'));
+  const target = document.getElementById('page-' + pageId);
+  if (target) target.classList.add('active');
+  const btn = document.querySelector(`.rail-btn[data-page="${pageId}"]`);
+  if (btn) btn.classList.add('active');
+
+  if (pageId === 'events') {
+    document.getElementById('eventsBadge').classList.remove('show');
+    loadEvents();
+  }
+  if (pageId === 'faces') loadFaces();
+  if (pageId === 'recordings') loadRecordings();
+  if (pageId === 'live') setTimeout(drawOverlay, 60);
+}
+
+function toggleTheme() {
+  const isDark = document.body.classList.toggle('dark');
+  document.documentElement.classList.toggle('dark', isDark);
+  localStorage.setItem('sdc_theme', isDark ? 'dark' : 'light');
+  document.getElementById('themeIcon').innerHTML = isDark ? SVG_SUN : SVG_MOON;
+  try { window.ipc && window.ipc.postMessage('theme:' + (isDark ? 'dark' : 'light')); } catch (_) {}
+}
+(function initTheme() {
+  const isDark = document.documentElement.classList.contains('dark') || localStorage.getItem('sdc_theme') === 'dark';
+  if (isDark) {
+    document.documentElement.classList.add('dark');
+    document.body.classList.add('dark');
+    document.getElementById('themeIcon').innerHTML = SVG_SUN;
+  }
+  try { window.ipc && window.ipc.postMessage('theme:' + (isDark ? 'dark' : 'light')); } catch (_) {}
+})();
+
+// --- 12-HOUR CLOCK & ARABIC RELATIVE TIME HELPERS (PARITY WITH ANDROID) ---
+function formatHm12h(hhmm) {
+  if (!hhmm || typeof hhmm !== 'string') return '--:--';
+  const m = hhmm.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return hhmm;
+  const h24 = parseInt(m[1], 10);
+  const min = m[2];
+  const suffix = h24 >= 12 ? 'م' : 'ص';
+  const h12 = (h24 % 12) === 0 ? 12 : (h24 % 12);
+  return `${h12}:${min} ${suffix}`;
+}
+
+function formatDateTime12h(tsStr, includeDate = true) {
+  if (!tsStr) return '--';
+  const parts = String(tsStr).trim().split(/\s+/);
+  if (parts.length >= 2) {
+    const t12 = formatHm12h(parts[1]);
+    return includeDate ? `${parts[0]} • ${t12}` : t12;
+  }
+  return formatHm12h(parts[0]);
+}
+
+function parseTimestampSec(unixSec, tsStr) {
+  if (typeof unixSec === 'number' && unixSec > 1000000000) return unixSec;
+  if (tsStr) {
+    const parsed = Date.parse(String(tsStr).replace(' ', 'T'));
+    if (!Number.isNaN(parsed)) return Math.floor(parsed / 1000);
+  }
+  return 0;
+}
+
+function formatRelativeAr(unixSec, tsStr) {
+  const sec = parseTimestampSec(unixSec, tsStr);
+  if (!sec) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+  if (diff < 60) return 'الآن';
+  const mins = Math.floor(diff / 60);
+  if (mins === 1) return 'منذ دقيقة';
+  if (mins === 2) return 'منذ دقيقتين';
+  if (mins <= 10) return `منذ ${mins} دقائق`;
+  if (mins < 60) return `منذ ${mins} دقيقة`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs === 1) return 'منذ ساعة';
+  if (hrs === 2) return 'منذ ساعتين';
+  if (hrs <= 10) return `منذ ${hrs} ساعات`;
+  if (hrs < 24) return `منذ ${hrs} ساعة`;
+  const days = Math.floor(hrs / 24);
+  if (days === 1) return 'منذ يوم';
+  if (days === 2) return 'منذ يومين';
+  if (days <= 10) return `منذ ${days} أيام`;
+  return `منذ ${days} يوم`;
+}
+
+function showToast(msg, type = '') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast ' + type;
+  el.style.display = 'flex';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3800);
+}
+
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, '')
+    .trim()
+    .replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function authHeaders(extra = {}) {
+  const h = Object.assign({}, extra);
+  if (realApiToken) h['Authorization'] = 'Bearer ' + realApiToken;
+  return h;
+}
+
+async function api(path, opts = {}) {
+  const headers = authHeaders(opts.headers || {});
+  const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
+  return await res.json();
+}
+
+// Live Wall Clock (12-Hour Arabic Format)
+function tickClocks() {
+  const now = new Date();
+  const h24 = now.getHours();
+  const h12 = (h24 % 12) === 0 ? 12 : (h24 % 12);
+  const suf = h24 >= 12 ? 'م' : 'ص';
+  const datePart = now.getFullYear() + '-' +
+    String(now.getMonth()+1).padStart(2,'0') + '-' +
+    String(now.getDate()).padStart(2,'0');
+  const timePart = String(h12).padStart(2,'0') + ':' +
+    String(now.getMinutes()).padStart(2,'0') + ':' +
+    String(now.getSeconds()).padStart(2,'0') + ' ' + suf;
+  const str = datePart + '  ' + timePart;
+  const a = document.getElementById('vidLiveClock');
+  const b = document.getElementById('topClock');
+  if (a) a.textContent = str;
+  if (b) b.textContent = str;
+
+  if (sessionConnectedAt > 0) {
+    const sec = Math.max(0, Math.floor((Date.now() - sessionConnectedAt) / 1000));
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    const tEl = document.getElementById('sessionTimer');
+    if (tEl) tEl.textContent = `${mm}:${ss}`;
+  }
+}
+setInterval(tickClocks, 1000);
+tickClocks();
+// Refresh relative time badges ("منذ دقيقة"...) every 30s without network calls
+setInterval(() => {
+  if (allRecordings.length) renderTimeline();
+  if (allEvents.length) renderLiveFeed();
+}, 30000);
+
+// --- GLOBAL RTL SKELETON RENDERERS & BUSY BUTTON SHIMMER ---
+function setBtnBusy(elOrId, busy) {
+  const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
+  if (!el) return;
+  el.classList.toggle('sdc-skel-btn-busy', !!busy);
+  if (busy) el.setAttribute('aria-busy', 'true');
+  else el.removeAttribute('aria-busy');
+}
+
+function renderTimelineSkeleton() {
+  const track = document.getElementById('timelineTrack');
+  if (!track) return;
+  track.setAttribute('aria-busy', 'true');
+  track.innerHTML = Array.from({ length: 5 }, () => `
+    <div class="tl-item sdc-skel-card-row" aria-hidden="true">
+      <span class="sdc-skel sdc-skel-pill" style="width:74px;height:18px;margin-bottom:4px;"></span>
+      <span class="tl-tick"></span>
+      <div class="tl-thumb-box sdc-skel-dark" style="border:none;"></div>
+      <div class="tl-meta" style="margin-top:6px;">
+        <span class="sdc-skel sdc-skel-line" style="width:62%;height:10px;"></span>
+        <span class="sdc-skel sdc-skel-line" style="width:36px;height:9px;"></span>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderLiveFeedSkeleton() {
+  const el = document.getElementById('liveFeedList');
+  if (!el) return;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = Array.from({ length: 5 }, () => `
+    <div class="feed-item sdc-skel-card-row" aria-hidden="true">
+      <div class="feed-thumb sdc-skel" style="border:none;"></div>
+      <div class="feed-meta" style="display:flex;flex-direction:column;gap:6px;">
+        <span class="sdc-skel sdc-skel-line" style="width:68%;height:12px;"></span>
+        <span class="sdc-skel sdc-skel-line" style="width:92%;height:10px;"></span>
+        <span class="sdc-skel sdc-skel-line" style="width:48%;height:9px;"></span>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderEventsSkeleton() {
+  const el = document.getElementById('eventsList');
+  if (!el) return;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = Array.from({ length: 6 }, () => `
+    <div class="row-card sdc-skel-card-row" aria-hidden="true">
+      <div class="row-thumb sdc-skel" style="border:none;"></div>
+      <div class="row-meta" style="display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="sdc-skel sdc-skel-line" style="width:36%;height:13px;"></span>
+          <span class="sdc-skel sdc-skel-pill" style="width:46px;height:18px;"></span>
+        </div>
+        <span class="sdc-skel sdc-skel-line" style="width:74%;height:11px;"></span>
+        <span class="sdc-skel sdc-skel-line" style="width:32%;height:10px;"></span>
+      </div>
+      <span class="sdc-skel sdc-skel-pill" style="width:68px;height:32px;"></span>
+    </div>
+  `).join('');
+}
+
+function renderRecordingsSkeleton() {
+  const el = document.getElementById('recordingsList');
+  if (!el) return;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = Array.from({ length: 6 }, () => `
+    <div class="media-card sdc-skel-card-row" aria-hidden="true">
+      <div class="media-preview sdc-skel-dark"></div>
+      <div class="media-body">
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px;">
+          <span class="sdc-skel sdc-skel-line" style="width:76%;height:12px;"></span>
+          <span class="sdc-skel sdc-skel-line" style="width:54%;height:10px;"></span>
+        </div>
+        <span class="sdc-skel sdc-skel-pill" style="width:52px;height:28px;"></span>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderFacesSkeleton() {
+  const el = document.getElementById('facesList');
+  if (!el) return;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = Array.from({ length: 4 }, () => `
+    <div class="row-card sdc-skel-card-row" aria-hidden="true">
+      <div class="face-avatar sdc-skel sdc-skel-circle" style="border:none;"></div>
+      <div class="row-meta" style="display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="sdc-skel sdc-skel-line" style="width:110px;height:13px;"></span>
+          <span class="sdc-skel sdc-skel-pill" style="width:48px;height:18px;"></span>
+        </div>
+        <span class="sdc-skel sdc-skel-line" style="width:155px;height:10px;"></span>
+      </div>
+      <span class="sdc-skel sdc-skel-pill" style="width:64px;height:30px;"></span>
+    </div>
+  `).join('');
+}
+
+function renderSchedulesSkeleton() {
+  const el = document.getElementById('schedulesList');
+  if (!el) return;
+  el.setAttribute('aria-busy', 'true');
+  el.innerHTML = Array.from({ length: 3 }, () => `
+    <div class="row-card sdc-skel-card-row" aria-hidden="true">
+      <div class="row-meta" style="display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="sdc-skel sdc-skel-line" style="width:130px;height:13px;"></span>
+          <span class="sdc-skel sdc-skel-pill" style="width:64px;height:18px;"></span>
+        </div>
+        <span class="sdc-skel sdc-skel-line" style="width:78%;height:10px;"></span>
+      </div>
+      <span class="sdc-skel sdc-skel-pill" style="width:46px;height:24px;"></span>
+    </div>
+  `).join('');
+}
+
+function paintBootSkeletons() {
+  renderTimelineSkeleton();
+  renderLiveFeedSkeleton();
+  renderEventsSkeleton();
+  renderRecordingsSkeleton();
+  renderFacesSkeleton();
+  renderSchedulesSkeleton();
+}
+
+// Progressive Media Load Unmasker: removes RTL shimmer as soon as any thumbnail image/video paints
+function markMediaParentLoaded(ev) {
+  const t = ev.target;
+  if (!t || (t.tagName !== 'IMG' && t.tagName !== 'VIDEO')) return;
+  const host = t.closest('.sdc-media-loading');
+  if (host) host.classList.remove('sdc-media-loading');
+  if (t.classList.contains('sdc-media-loading')) t.classList.remove('sdc-media-loading');
+}
+document.addEventListener('load', markMediaParentLoaded, true);
+document.addEventListener('loadeddata', markMediaParentLoaded, true);
+document.addEventListener('loadedmetadata', markMediaParentLoaded, true);
+document.addEventListener('error', markMediaParentLoaded, true);
+
+// --- PARALLEL INIT (ZERO NETWORK WATERFALL — starts WebRTC, SSE, health, config & lists simultaneously!) ---
+function init() {
+  paintBootSkeletons();
+  renderTokenBox();
+  // Reveal native Windows window on first painted frame (eliminates blank white startup flash!)
+  requestAnimationFrame(() => {
+    try { window.ipc && window.ipc.postMessage('ui_ready'); } catch (_) {}
+  });
+  startWebRTC();
+  connectSSE();
+  api('/api/health').then(h => {
+    if (h && h.ok) {
+      document.getElementById('androidUrlBox').textContent = h.android_url || '--';
+      const shaBox = document.getElementById('tlsShaBox');
+      if (shaBox) shaBox.textContent = h.tls_sha256 || '--';
+      updateTelemetry(h.device);
+    } else {
+      document.getElementById('androidUrlBox').textContent = '--';
+      const shaBox = document.getElementById('tlsShaBox');
+      if (shaBox) shaBox.textContent = '--';
+    }
+  }).catch(() => {
+    document.getElementById('camStatus').textContent = 'غير متصلة';
+    document.getElementById('sdInfo').textContent = '-- GB';
+  });
+  api('/api/config').then(c => {
+    configLoaded = true;
+    const secPanel = document.getElementById('securityRulesPanel');
+    if (secPanel) secPanel.classList.remove('sdc-panel-loading');
+    if (c && c.ok) {
+      appConfig = c.config;
+      hydrateConfigUI();
+    } else {
+      renderSchedules();
+    }
+  }).catch(() => {
+    configLoaded = true;
+    const secPanel = document.getElementById('securityRulesPanel');
+    if (secPanel) secPanel.classList.remove('sdc-panel-loading');
+    renderSchedules();
+  });
+  loadEvents();
+  loadFaces();
+  loadRecordings();
+}
+
+function renderTokenBox() {
+  const box = document.getElementById('androidTokenBox');
+  if (!realApiToken) { box.textContent = '--'; return; }
+  box.textContent = tokenMasked ? realApiToken.slice(0, 6) + '••••••••••••' + realApiToken.slice(-4) : realApiToken;
+}
+function toggleTokenMask() {
+  tokenMasked = !tokenMasked;
+  renderTokenBox();
+}
+function copyText(elId, msg) {
+  const txt = document.getElementById(elId).textContent;
+  navigator.clipboard.writeText(txt).then(() => showToast(msg, 'ok'));
+}
+function copyRealToken() {
+  if (!realApiToken) return;
+  navigator.clipboard.writeText(realApiToken).then(() => showToast('تم نسخ رمز المصادقة', 'ok'));
+}
+
+function updateTelemetry(dev) {
+  if (!dev) return;
+  deviceState = dev;
+  document.getElementById('onlineDot').classList.toggle('offline', !dev.online);
+  document.getElementById('camStatus').textContent = dev.online ? 'متصلة' : 'غير متصلة';
+  document.getElementById('sdInfo').textContent = `${dev.sd_free_gb} GB متاح`;
+  document.getElementById('chipMotion').classList.toggle('on', !!dev.motion_switch);
+  document.getElementById('chipFlip').classList.toggle('on', !!dev.basic_flip);
+  document.getElementById('chipOsd').classList.toggle('on', !!dev.basic_osd);
+  const swSd = document.getElementById('swRecordSd');
+  if (swSd) swSd.checked = !!dev.record_switch;
+}
+
+function hydrateConfigUI() {
+  if (!appConfig) return;
+  const r = appConfig.suspicious_rules;
+  document.getElementById('susEnabled').checked = !!r.enabled;
+  const nightEl = document.getElementById('susNightEnabled');
+  if (nightEl) nightEl.checked = r.night_watch_enabled !== false;
+  document.getElementById('susLoiter').value = r.loiter_seconds;
+  document.getElementById('susAutoRec').value = r.auto_record_seconds;
+  document.getElementById('susPreBuf').value = r.pre_buffer_seconds;
+  document.getElementById('susRepLimit').value = r.repeated_visits_limit;
+  document.getElementById('susNightStart').value = r.night_start;
+  document.getElementById('susNightEnd').value = r.night_end;
+  document.getElementById('susFaceThresh').value = r.face_match_threshold;
+  document.getElementById('susTamper').value = r.tamper_dark_threshold;
+
+  const dc = appConfig.door_close;
+  document.getElementById('closeEnabled').checked = !!dc.enabled;
+  document.getElementById('closeDeviceId').value = dc.device_id;
+  document.getElementById('closeDpCode').value = dc.dp_code;
+  document.getElementById('closePreset').value = dc.dp_code === 'accessory_lock2' ? 'builtin' : 'custom';
+
+  const pollSel = document.getElementById('tuyaPollSelect');
+  if (pollSel) {
+    const pv = Number(appConfig.tuya_poll_seconds || 0);
+    pollSel.value = pv >= 60 ? '60' : (pv >= 15 ? '30' : '0');
+  }
+
+  const btnClose = document.getElementById('btnCloseDoor');
+  const lbl = document.getElementById('btnCloseLabel');
+  btnClose.classList.toggle('enabled', !!dc.enabled);
+  lbl.textContent = dc.enabled ? 'غلق الباب' : 'غلق الباب (جاهز)';
+
+  renderSchedules();
+  drawOverlay();
+}
+
+// --- CONNECTION QUALITY & STATS WATCHDOG ---
+function setConnHud(label, level = 'warn', qualityRank = 0, metrics = '--') {
+  document.getElementById('hudConn').textContent = label;
+  document.getElementById('hudMetrics').textContent = metrics;
+  const dot = document.getElementById('liveDot');
+  dot.className = 'live-dot' + (level === 'warn' ? ' warn' : level === 'err' ? ' err' : '');
+  const bars = document.getElementById('signalBars');
+  bars.className = 'signal-bars q' + qualityRank;
+  const fill = document.getElementById('vidProgressFill');
+  fill.classList.toggle('disconnected', level !== 'ok');
+}
+
+function startStatsMonitor(localPc, myAttempt) {
+  clearInterval(statsTimer);
+  lastVideoBytes = 0;
+  lastStatsAt = Date.now();
+
+  statsTimer = setInterval(async () => {
+    if (myAttempt !== webrtcAttemptSeq || pc !== localPc) {
+      clearInterval(statsTimer);
+      return;
+    }
+    try {
+      const stats = await localPc.getStats();
+      let bytes = 0, w = 0, h = 0, fps = 0, rttMs = -1;
+      stats.forEach(rep => {
+        if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
+          bytes = rep.bytesReceived || 0;
+          w = rep.frameWidth || w;
+          h = rep.frameHeight || h;
+          fps = Math.round(rep.framesPerSecond || 0);
+        }
+        if (rep.type === 'candidate-pair' && rep.state === 'succeeded' && (rep.nominated || rep.selected)) {
+          if (typeof rep.currentRoundTripTime === 'number') {
+            rttMs = Math.round(rep.currentRoundTripTime * 1000);
+          }
+        }
+      });
+      const now = Date.now();
+      const dt = Math.max(0.5, (now - lastStatsAt) / 1000);
+      lastStatsAt = now;
+      const kbps = bytes >= lastVideoBytes ? Math.round(((bytes - lastVideoBytes) / 1024) / dt) : 0;
+      lastVideoBytes = bytes;
+
+      const v = document.getElementById('liveVideo');
+      const rw = w || v.videoWidth || (isHd ? 1280 : 640);
+      const rh = h || v.videoHeight || (isHd ? 720 : 360);
+
+      let rank = 4, qLabel = 'ممتاز';
+      if (kbps === 0) { rank = 1; qLabel = 'ضعيف'; }
+      else if (rttMs > 280 || kbps < 25) { rank = 2; qLabel = 'متوسط'; }
+      else if (rttMs > 120) { rank = 3; qLabel = 'جيد'; }
+
+      const rttTxt = rttMs >= 0 ? ` • ${rttMs}ms` : '';
+      const fpsTxt = fps > 0 ? ` • ${fps}fps` : '';
+      setConnHud(`مباشر • ${qLabel}`, kbps > 0 ? 'ok' : 'warn', rank, `${rw}×${rh} • ${kbps} KB/s${rttTxt}${fpsTxt}`);
+    } catch (_) {}
+  }, 2000);
+}
+
+function isCameraRebootingNow() {
+  return cameraRebootSending || (cameraRebootEndsAt > Date.now());
+}
+
+function getCameraRebootRemainingSec() {
+  if (!cameraRebootEndsAt) return 0;
+  return Math.max(0, Math.ceil((cameraRebootEndsAt - Date.now()) / 1000));
+}
+
+function pulseRebootDock() {
+  const dock = document.getElementById('rebootProgressDock');
+  if (!dock) return;
+  dock.classList.remove('pulse');
+  void dock.offsetWidth;
+  dock.classList.add('pulse');
+  setTimeout(() => dock.classList.remove('pulse'), 520);
+}
+
+function renderRebootDock() {
+  const dock = document.getElementById('rebootProgressDock');
+  const sub = document.getElementById('rebootDockSub');
+  const secEl = document.getElementById('rebootDockSec');
+  const fill = document.getElementById('rebootDockFill');
+  const btn = document.getElementById('btnRebootCamera');
+  const txt = document.getElementById('btnRebootCameraTxt');
+  const active = isCameraRebootingNow();
+  if (dock) {
+    dock.classList.toggle('show', active);
+    dock.classList.toggle('sdc-skel-btn-busy', cameraRebootSending);
+  }
+  if (!active) {
+    if (btn) btn.disabled = false;
+    setBtnBusy(btn, false);
+    if (txt) txt.textContent = 'إعادة تشغيل الكاميرا (Soft Reboot)';
+    return;
+  }
+  const rem = getCameraRebootRemainingSec();
+  const total = Math.max(1, cameraRebootEndsAt - cameraRebootStartedAt);
+  const pct = cameraRebootSending ? 8 : Math.min(100, Math.max(0, Math.round(((Date.now() - cameraRebootStartedAt) / total) * 100)));
+  if (sub) sub.textContent = cameraRebootSending ? 'جاري إرسال الأمر...' : 'الكاميرا قيد إعادة التشغيل...';
+  if (secEl) secEl.textContent = cameraRebootSending ? '...' : `${rem}ث`;
+  if (fill) fill.style.width = `${pct}%`;
+  if (btn) btn.disabled = true;
+  if (txt) txt.textContent = cameraRebootSending ? 'جاري إرسال أمر الإعادة...' : `انتظر عودة الكاميرا (${rem}ث)...`;
+}
+
+function guardCameraRebootConnect() {
+  if (!isCameraRebootingNow()) return false;
+  const rem = getCameraRebootRemainingSec();
+  const msgText = cameraRebootSending
+    ? 'جاري إرسال أمر إعادة تشغيل الكاميرا — يرجى الانتظار'
+    : `الكاميرا قيد إعادة التشغيل حالياً — يرجى الانتظار (${rem}ث)`;
+  const ph = document.getElementById('videoPlaceholder');
+  const msg = document.getElementById('streamMsg');
+  if (ph) { ph.style.display = 'flex'; ph.classList.add('is-connecting'); }
+  if (msg) msg.textContent = msgText;
+  setConnHud('قيد إعادة التشغيل', 'warn', 0, '--');
+  showToast(msgText, 'danger');
+  pulseRebootDock();
+  return true;
+}
+
+// --- WEBRTC LIVE STREAMING (EXACT TUYA/WEBRTC-DEMO-GO PROTOCOL + P2P GUARD) ---
+async function startWebRTC() {
+  if (guardCameraRebootConnect()) return;
+  await stopWebRTC(true);
+  const myAttempt = ++webrtcAttemptSeq;
+  const ph = document.getElementById('videoPlaceholder');
+  const msg = document.getElementById('streamMsg');
+  ph.style.display = 'flex';
+  ph.classList.add('is-connecting');
+  msg.textContent = 'جاري إنشاء اتصال WebRTC مشفّر بكاميرا الباب...';
+  setConnHud('جاري الاتصال...', 'warn', 0, '-- KB/s');
+
+  try {
+    const cfgRes = await api('/api/webrtc/config');
+    if (myAttempt !== webrtcAttemptSeq) return;
+    if (!cfgRes.ok) throw new Error(cfgRes.error || 'تعذر جلب إعدادات WebRTC');
+
+    const iceServers = (cfgRes.config.ices || [])
+      .filter(i => i.urls && !i.urls.includes('['))
+      .map(i => {
+        const o = { urls: i.urls };
+        if (i.username) o.username = i.username;
+        if (i.credential) o.credential = i.credential;
+        return o;
+      });
+
+    const localPc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+    pc = localPc;
+
+    // Audio FIRST 'sendrecv' (camera answers a=sendrecv), Video SECOND 'recvonly'
+    localPc.addTransceiver('audio', { direction: 'sendrecv' });
+    localPc.addTransceiver('video', { direction: 'recvonly' });
+
+    const videoEl = document.getElementById('liveVideo');
+    const remoteStream = new MediaStream();
+    videoEl.srcObject = remoteStream;
+
+    localPc.ontrack = (ev) => {
+      if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+      if (ev.streams && ev.streams[0]) videoEl.srcObject = ev.streams[0];
+      else { remoteStream.addTrack(ev.track); videoEl.srcObject = remoteStream; }
+      videoEl.play().catch(() => {});
+      ph.classList.remove('is-connecting');
+      ph.style.display = 'none';
+      webrtcRetryCount = 0;
+      document.getElementById('icStream').outerHTML = SVG_PAUSE.replace('<svg ', '<svg id="icStream" ');
+      startFrameTap();
+    };
+
+    const pendingLocalCands = [];
+    let candSendChain = Promise.resolve();
+    let offerReady = false;
+    let endSent = false;
+
+    const enqueueLocal = (candStr) => {
+      if (!offerReady || !webrtcSessionId) {
+        pendingLocalCands.push(candStr);
+        return;
+      }
+      const sid = webrtcSessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== webrtcAttemptSeq || webrtcSessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidate: candStr })
+        }).catch(() => {});
+      });
+    };
+
+    localPc.onicecandidate = (ev) => {
+      if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+      if (ev.candidate && ev.candidate.candidate) {
+        const ip = ev.candidate.candidate.split(' ')[4] || '';
+        if (ip.includes(':')) return;
+        enqueueLocal('a=' + ev.candidate.candidate);
+      } else if (!ev.candidate && !endSent) {
+        endSent = true;
+        enqueueLocal('');
+      }
+    };
+
+    localPc.onconnectionstatechange = () => {
+      if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+      if (localPc.connectionState === 'connected') {
+        webrtcRetryCount = 0;
+        sessionConnectedAt = Date.now();
+        videoEl.play().catch(() => {});
+        startStatsMonitor(localPc, myAttempt);
+        // Hardware-verified Tuya protocol: offer uses stream_type=1; wake HD encoder via cmdValue=0 after DTLS settles (~600ms)
+        if (webrtcSessionId) {
+          const sidForRes = webrtcSessionId;
+          setTimeout(() => {
+            if (myAttempt !== webrtcAttemptSeq || webrtcSessionId !== sidForRes) return;
+            api('/api/webrtc/resolution', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sidForRes, hd: true })
+            }).catch(() => {});
+          }, 600);
+        }
+      } else if (localPc.connectionState === 'failed') {
+        sessionConnectedAt = 0;
+        if (webrtcRetryCount < 2) {
+          webrtcRetryCount++;
+          setConnHud(`إعادة المحاولة (${webrtcRetryCount}/2)...`, 'warn', 1, '--');
+          setTimeout(() => {
+            if (myAttempt === webrtcAttemptSeq && (!pc || pc.connectionState === 'failed')) {
+              startWebRTC();
+            }
+          }, webrtcRetryCount === 1 ? 6000 : 14000);
+        } else {
+          setConnHud('متوقف لحماية الكاميرا', 'err', 0, '--');
+          ph.classList.remove('is-connecting');
+          ph.style.display = 'flex';
+          msg.textContent = 'تم إيقاف إعادة المحاولة التلقائية لحماية جلسات الكاميرا. اضغط «تشغيل البث المباشر» للمحاولة مجدداً.';
+        }
+      }
+    };
+
+    const offer = await localPc.createOffer();
+    if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+    await localPc.setLocalDescription(offer);
+    if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+
+    const cleanOfferSdp = offer.sdp
+      .replace(/\r\na=extmap[^\r\n]*/g, '')
+      .replace(/\r\na=candidate:[^\r\n]*/g, '');
+
+    const offerRes = await api('/api/webrtc/offer', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: cleanOfferSdp, resolution: isHd ? 'hd' : 'sd', client_id: 'windows' })
+    });
+    if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+    if (!offerRes.ok) throw new Error(offerRes.error || 'فشل التفاوض مع الكاميرا');
+
+    webrtcSessionId = offerRes.session.session_id;
+    const answerSdp = offerRes.session.answer_sdp;
+    const midMatch = answerSdp.match(/a=mid:(\S+)/);
+    const sdpMid = midMatch ? midMatch[1] : '0';
+
+    await localPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+
+    offerReady = true;
+    if (pendingLocalCands.length > 0) {
+      const batch = pendingLocalCands.splice(0, pendingLocalCands.length);
+      const sid = webrtcSessionId;
+      candSendChain = candSendChain.then(() => {
+        if (myAttempt !== webrtcAttemptSeq || webrtcSessionId !== sid) return;
+        return api('/api/webrtc/candidate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sid, candidates: batch })
+        }).catch(() => {});
+      });
+    }
+
+    const addedRemote = new Set();
+    const addRemote = async (c) => {
+      if (!c || addedRemote.has(c) || myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+      addedRemote.add(c);
+      try { await localPc.addIceCandidate({ candidate: c, sdpMid, sdpMLineIndex: 0 }); } catch (_) {}
+    };
+
+    for (const c of (offerRes.session.candidates || [])) {
+      await addRemote(c);
+    }
+
+    let ticks = 0;
+    candidateTimer = setInterval(async () => {
+      ticks++;
+      if (myAttempt !== webrtcAttemptSeq || !webrtcSessionId || pc !== localPc || ticks > 25) {
+        clearInterval(candidateTimer);
+        return;
+      }
+      const poll = await api('/api/webrtc/candidates?session_id=' + encodeURIComponent(webrtcSessionId));
+      if (myAttempt !== webrtcAttemptSeq || pc !== localPc) return;
+      if (poll.ok) {
+        for (const c of (poll.candidates || [])) await addRemote(c);
+        if (poll.disconnected) {
+          setConnHud('أغلقت الكاميرا الجلسة', 'err', 0, '--');
+          clearInterval(candidateTimer);
+        }
+      }
+    }, 500);
+
+  } catch (err) {
+    ph.classList.remove('is-connecting');
+    msg.textContent = 'تعذر البث المباشر: ' + err.message;
+    setConnHud('خطأ اتصال', 'err', 0, '--');
+    showToast(err.message, 'danger');
+  }
+}
+
+async function stopWebRTC(silent = false) {
+  webrtcAttemptSeq++;
+  clearInterval(candidateTimer);
+  clearInterval(frameTapTimer);
+  clearInterval(statsTimer);
+  sessionConnectedAt = 0;
+  document.getElementById('sessionTimer').textContent = '00:00';
+  if (talkTrack) { talkTrack.stop(); talkTrack = null; isTalking = false; }
+  document.getElementById('btnTalk').classList.remove('active');
+  document.getElementById('btnTalk').innerHTML = SVG_MIC_OFF;
+  if (webrtcSessionId) {
+    const sid = webrtcSessionId;
+    webrtcSessionId = null;
+    api('/api/webrtc/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid, client_id: 'windows' })
+    }).catch(() => {});
+  }
+  if (pc) {
+    const oldPc = pc;
+    pc = null;
+    try { oldPc.close(); } catch (_) {}
+  }
+  const ic = document.getElementById('icStream');
+  if (ic) ic.outerHTML = SVG_PLAY.replace('<svg ', '<svg id="icStream" ');
+  if (!silent) {
+    const phStop = document.getElementById('videoPlaceholder');
+    if (phStop) { phStop.classList.remove('is-connecting'); phStop.style.display = 'flex'; }
+    document.getElementById('streamMsg').textContent = 'تم إيقاف البث المباشر مؤقتاً';
+    setConnHud('متوقف', 'warn', 0, '--');
+  }
+}
+
+function toggleStream() {
+  if (pc) stopWebRTC(false); else { webrtcRetryCount = 0; startWebRTC(); }
+}
+
+let flushBusy = false;
+async function instantFlushSessions() {
+  if (guardCameraRebootConnect()) return;
+  if (flushBusy) return;
+  flushBusy = true;
+  const btn = document.getElementById('btnInstantFlush');
+  const lbl = document.getElementById('btnInstantFlushLabel');
+  const ph = document.getElementById('videoPlaceholder');
+  const msg = document.getElementById('streamMsg');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  if (lbl) lbl.textContent = 'جاري التفريغ...';
+  try {
+    await stopWebRTC(true);
+    if (ph) { ph.style.display = 'flex'; ph.classList.add('is-connecting'); }
+    if (msg) msg.textContent = 'جاري التفريغ الفوري للجلسات وتصفير الحماية وفحص الكاميرا...';
+    setConnHud('تفريغ فوري...', 'warn', 0, '--');
+    const r = await api('/api/webrtc/flush', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true, force_disconnect: true })
+    });
+    const outMsg = (r && r.message) ? r.message : 'تم تفريغ الجلسات بنجاح — جاري إعادة الاتصال...';
+    if (msg) msg.textContent = outMsg;
+    showToast(outMsg, r && r.ok ? 'ok' : 'danger');
+    if (r && r.ok) {
+      const waitMs = Math.max(1200, Math.min(4000, Number(r.settle_delay_ms || 1800)));
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      webrtcRetryCount = 0;
+      startWebRTC();
+    }
+  } catch (e) {
+    const em = 'تعذر التفريغ الفوري: ' + (e && e.message ? e.message : 'خطأ اتصال');
+    if (msg) msg.textContent = em;
+    showToast(em, 'danger');
+  } finally {
+    flushBusy = false;
+    setBtnBusy(btn, false);
+    if (ph) ph.classList.remove('is-connecting');
+    if (btn) btn.disabled = false;
+    if (lbl) lbl.textContent = 'تفريغ فوري';
+  }
+}
+
+function toggleAudio() {
+  const v = document.getElementById('liveVideo');
+  v.muted = !v.muted;
+  const ic = document.getElementById('icMute');
+  if (ic) ic.outerHTML = (v.muted ? SVG_VOL_OFF : SVG_VOL_ON).replace('<svg ', '<svg id="icMute" ');
+}
+
+async function toggleTalk() {
+  if (!pc || !webrtcSessionId) { showToast('شغّل البث المباشر أولاً لتفعيل المايك', 'danger'); return; }
+  const btn = document.getElementById('btnTalk');
+  try {
+    if (!isTalking) {
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      talkTrack = mic.getAudioTracks()[0];
+      const audioTr = (pc.getTransceivers ? pc.getTransceivers() : []).find(t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio' || t.mid === '0');
+      const sender = (audioTr && audioTr.sender) || pc.getSenders().find(s => s.track?.kind === 'audio');
+      if (sender) await sender.replaceTrack(talkTrack);
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: webrtcSessionId, on: true })
+      });
+      isTalking = true;
+      btn.classList.add('active');
+      btn.innerHTML = SVG_MIC;
+      showToast('الميكروفون مفعّل — يمكنك التحدث للباب الآن', 'ok');
+    } else {
+      await api('/api/webrtc/speaker', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: webrtcSessionId, on: false })
+      }).catch(() => {});
+      const audioTr = (pc.getTransceivers ? pc.getTransceivers() : []).find(t => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio' || t.mid === '0');
+      const sender = (audioTr && audioTr.sender) || pc.getSenders().find(s => s.track?.kind === 'audio');
+      if (sender) await sender.replaceTrack(null).catch(() => {});
+      if (talkTrack) { talkTrack.stop(); talkTrack = null; }
+      isTalking = false;
+      btn.classList.remove('active');
+      btn.innerHTML = SVG_MIC_OFF;
+      showToast('تم إغلاق الميكروفون');
+    }
+  } catch (e) {
+    showToast('تعذر تشغيل الميكروفون: ' + e.message, 'danger');
+  }
+}
+
+async function toggleResolution() {
+  // Keep HD 720p active to avoid Tuya H.264 encoder hang on cmdValue=1
+  isHd = true;
+  document.getElementById('qualityText').textContent = 'HD 720p';
+  if (webrtcSessionId) {
+    await api('/api/webrtc/resolution', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: webrtcSessionId, hd: true })
+    });
+    showToast('تم تنشيط بث HD 720p المستقر بدون قطع الجلسة', 'ok');
+  }
+}
+
+function goFullscreen() {
+  const el = document.getElementById('videoStage');
+  if (document.fullscreenElement) document.exitFullscreen(); else el.requestFullscreen();
+}
+
+// --- FRAME TAP TO RUST -> AI WORKER + SHARED PC STREAM ---
+const tapCanvas = document.createElement('canvas');
+const tapCtx = tapCanvas.getContext('2d');
+let tapBusy = false;
+
+function startFrameTap() {
+  clearInterval(frameTapTimer);
+  frameTapTimer = setInterval(() => {
+    const v = document.getElementById('liveVideo');
+    const isLiveActive = document.getElementById('page-live')?.classList.contains('active');
+    if (document.hidden || (!isLiveActive && !localRecActive && !serverRecActive)) return;
+    if (tapBusy || !v.videoWidth || !v.videoHeight) return;
+    tapBusy = true;
+    tapCanvas.width = 640;
+    tapCanvas.height = Math.round(640 * (v.videoHeight / v.videoWidth));
+    tapCtx.drawImage(v, 0, 0, tapCanvas.width, tapCanvas.height);
+    tapCanvas.toBlob(async (blob) => {
+      try {
+        if (!blob) return;
+        const r = await fetch('/api/vision/frame', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'image/jpeg' }),
+          credentials: 'same-origin',
+          body: blob
+        });
+        const j = await r.json();
+        if (j.ok && j.overlay) {
+          latestOverlay = j.overlay;
+          document.getElementById('aiStatus').textContent = j.overlay.ai_online ? 'AI نشط' : 'بث فقط';
+          document.getElementById('recPill').style.display = (localRecActive || j.overlay.recording_active) ? 'inline-flex' : 'none';
+          document.getElementById('btnRecQuick').classList.toggle('active', !!(localRecActive || j.overlay.recording_active));
+          document.getElementById('susPill').style.display = j.overlay.suspicious_active ? 'inline-flex' : 'none';
+          const hudSus = document.getElementById('hudSus');
+          hudSus.style.display = j.overlay.suspicious_active ? 'inline-flex' : 'none';
+          if (j.overlay.suspicious_reason) document.getElementById('hudSusText').textContent = j.overlay.suspicious_reason;
+          drawOverlay();
+        }
+      } catch (_) {
+      } finally {
+        tapBusy = false;
+      }
+    }, 'image/jpeg', 0.80);
+  }, 500);
+}
+
+// --- OVERLAY CANVAS (ROI POLYGON + FACE BOXES) ---
+function drawOverlay() {
+  const canvas = document.getElementById('overlayCanvas');
+  const stage = document.getElementById('videoStage');
+  if (!canvas || !stage || !stage.clientWidth) return;
+  canvas.width = stage.clientWidth;
+  canvas.height = stage.clientHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const poly = roiEditing && roiDraft.length ? roiDraft : (appConfig?.roi_polygon || []);
+  if (poly.length >= 2) {
+    ctx.save();
+    ctx.beginPath();
+    poly.forEach((pt, idx) => {
+      const x = pt[0] * canvas.width;
+      const y = pt[1] * canvas.height;
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (poly.length >= 3) ctx.closePath();
+    ctx.strokeStyle = roiEditing ? '#f59e0b' : (latestOverlay.suspicious_active ? '#ef4444' : 'rgba(59,130,246,0.55)');
+    ctx.lineWidth = roiEditing ? 3 : 2;
+    ctx.setLineDash(roiEditing ? [6, 4] : [8, 6]);
+    ctx.stroke();
+    ctx.fillStyle = latestOverlay.suspicious_active ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.05)';
+    if (poly.length >= 3) ctx.fill();
+    ctx.restore();
+  }
+
+  for (const f of (latestOverlay.faces || [])) {
+    const [x, y, w, h] = f.bbox_norm || [0,0,0,0];
+    const px = x * canvas.width, py = y * canvas.height;
+    const pw = w * canvas.width, ph = h * canvas.height;
+    const color = f.known ? '#10b981' : (latestOverlay.suspicious_active ? '#ef4444' : '#f59e0b');
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(px, py, pw, ph);
+
+    const label = f.known ? `${f.name} (${Math.round((f.score||0)*100)}%)` : 'شخص مجهول';
+    ctx.font = 'bold 12.5px Segoe UI';
+    const tw = ctx.measureText(label).width + 14;
+    ctx.fillStyle = color;
+    ctx.fillRect(px, Math.max(0, py - 24), tw, 22);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, px + 7, Math.max(15, py - 8));
+  }
+}
+
+function toggleRoiEdit() {
+  const c = document.getElementById('overlayCanvas');
+  const btn = document.getElementById('btnRoiEdit');
+  roiEditing = !roiEditing;
+  c.classList.toggle('editing', roiEditing);
+  btn.classList.toggle('editing', roiEditing);
+  if (roiEditing) {
+    roiDraft = [];
+    document.getElementById('btnRoiText').textContent = 'حفظ المنطقة (انقر 4 نقاط)';
+    showToast('انقر 4 نقاط على الفيديو لتحديد منطقة مراقبة الباب', 'ok');
+  } else {
+    document.getElementById('btnRoiText').textContent = 'منطقة الباب (ROI)';
+    if (roiDraft.length >= 3 && appConfig) {
+      appConfig.roi_polygon = roiDraft;
+      saveFullConfig('تم حفظ منطقة مراقبة الباب (ROI)');
+    }
+  }
+  drawOverlay();
+}
+
+document.getElementById('overlayCanvas').addEventListener('click', (e) => {
+  if (!roiEditing) return;
+  const rect = e.target.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  roiDraft.push([Number(nx.toFixed(3)), Number(ny.toFixed(3))]);
+  drawOverlay();
+  if (roiDraft.length === 4) toggleRoiEdit();
+});
+
+async function resetRoi() {
+  if (!appConfig) return;
+  const btn = document.getElementById('btnResetRoi');
+  setBtnBusy(btn, true);
+  try {
+    appConfig.roi_polygon = [[0.08, 0.08], [0.92, 0.08], [0.92, 0.92], [0.08, 0.92]];
+    await saveFullConfig('تمت إعادة ضبط منطقة الباب');
+    drawOverlay();
+  } finally {
+    setBtnBusy(btn, false);
+  }
+}
+
+// --- DOOR OPEN / CLOSE / PROPERTIES ---
+async function openDoor() {
+  const btn = document.getElementById('btnOpenDoor');
+  const span = btn.querySelector('span');
+  btn.disabled = true;
+  setBtnBusy(btn, true);
+  span.textContent = 'جاري الفتح...';
+  try {
+    const r = await api('/api/door/open', { method: 'POST' });
+    if (r.ok) {
+      showToast(`تم فتح الباب بنجاح خلال ${r.latency_ms}ms`, 'ok');
+      loadEvents();
+      loadRecordings();
+    } else {
+      showToast('فشل فتح الباب: ' + r.error, 'danger');
+    }
+  } finally {
+    setTimeout(() => {
+      setBtnBusy(btn, false);
+      btn.disabled = false;
+      span.textContent = 'فتح الباب الآن';
+    }, 1200);
+  }
+}
+
+async function closeDoor() {
+  if (!appConfig?.door_close?.enabled) {
+    navigate('settings');
+    showToast('زر غلق الباب جاهز — فعّله هنا فور تركيب أداة الغلق أو المخرج الثاني DP 232');
+    return;
+  }
+  const btn = document.getElementById('btnCloseDoor');
+  btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    const r = await api('/api/door/close', { method: 'POST' });
+    if (r.ok) {
+      showToast(`تم غلق الباب بنجاح خلال ${r.latency_ms}ms`, 'ok');
+      loadEvents();
+    } else {
+      showToast(r.error, 'danger');
+    }
+  } finally {
+    setBtnBusy(btn, false);
+    btn.disabled = false;
+  }
+}
+
+const propBusy = {};
+async function toggleProp(code, explicitValue = null) {
+  if (propBusy[code]) return;
+  propBusy[code] = true;
+  const btnMap = { motion_switch: 'chipMotion', basic_flip: 'chipFlip', basic_osd: 'chipOsd', record_switch: 'swRecordSd' };
+  const targetEl = document.getElementById(btnMap[code] || '');
+  const busyHost = targetEl && targetEl.type === 'checkbox' ? targetEl.closest('.switch-row') : targetEl;
+  if (targetEl) targetEl.disabled = true;
+  setBtnBusy(busyHost, true);
+  try {
+    const cur = deviceState ? !!deviceState[code] : false;
+    const nextVal = explicitValue !== null ? !!explicitValue : !cur;
+    const r = await api('/api/device/property', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, value: nextVal })
+    });
+    if (r.ok) {
+      if (deviceState) deviceState[code] = nextVal;
+      updateTelemetry(deviceState);
+      showToast('تم تحديث إعداد الكاميرا', 'ok');
+    } else {
+      updateTelemetry(deviceState);
+      showToast(r.error || 'تعذر تحديث إعداد الكاميرا', 'danger');
+    }
+  } catch (e) {
+    updateTelemetry(deviceState);
+    showToast('فشل الاتصال بالكاميرا', 'danger');
+  } finally {
+    propBusy[code] = false;
+    setBtnBusy(busyHost, false);
+    if (targetEl) targetEl.disabled = false;
+  }
+}
+
+async function takeSnapshot() {
+  const btn = document.getElementById('btnSnapQuick');
+  setBtnBusy(btn, true);
+  try {
+    const r = await api('/api/snapshot', { method: 'POST' });
+    if (r.ok) {
+      showToast('تم التقاط وحفظ الصورة في الخط الزمني', 'ok');
+      loadRecordings(true);
+      loadEvents();
+    } else {
+      showToast(r.error, 'danger');
+    }
+  } finally {
+    setBtnBusy(btn, false);
+  }
+}
+
+let localRecActive = false;
+let localRecorder = null;
+let localRecChunks = [];
+let localRecMime = '';
+let localRecTimer = null;
+let localRecSecs = 0;
+let serverRecActive = false;
+
+function updateRecUi(active, secs = 0) {
+  const pill = document.getElementById('recPill');
+  const btn = document.getElementById('btnRecQuick');
+  if (btn) btn.classList.toggle('active', !!active);
+  if (pill) {
+    pill.style.display = active ? 'inline-flex' : 'none';
+    const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+    const ss = String(secs % 60).padStart(2, '0');
+    pill.innerHTML = `<svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg> ${active ? 'جاري التسجيل ' + mm + ':' + ss : 'جاري التسجيل'}`;
+  }
+}
+
+function pickSupportedRecMime() {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const list = [
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp8',
+    'video/webm'
+  ];
+  for (const m of list) {
+    try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (_) {}
+  }
+  return '';
+}
+
+async function stopManualRecord() {
+  clearInterval(localRecTimer); localRecTimer = null;
+  if (localRecorder && localRecorder.state !== 'inactive') {
+    try { localRecorder.stop(); } catch (_) {}
+    return;
+  }
+  if (serverRecActive) {
+    serverRecActive = false;
+    localRecActive = false;
+    updateRecUi(false, 0);
+    const r = await api('/api/record/stop', { method: 'POST' });
+    if (r.ok && r.filename) {
+      showToast(`تم حفظ الفيديو بنجاح (${Math.round((r.size_bytes || 0) / 1024)} KB)`, 'ok');
+    } else {
+      showToast('تم إيقاف التسجيل');
+    }
+    loadRecordings(true);
+    loadEvents();
+  }
+}
+
+async function triggerManualRecord() {
+  if (localRecActive || serverRecActive) {
+    await stopManualRecord();
+    return;
+  }
+  const v = document.getElementById('liveVideo');
+  const stream = v && v.srcObject;
+  const mime = stream ? pickSupportedRecMime() : '';
+
+  if (stream && mime && v.videoWidth > 0) {
+    try {
+      localRecChunks = [];
+      localRecMime = mime;
+      const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1400000 });
+      localRecorder = rec;
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) localRecChunks.push(e.data); };
+      rec.onstop = async () => {
+        clearInterval(localRecTimer); localRecTimer = null;
+        localRecActive = false;
+        localRecorder = null;
+        updateRecUi(false, 0);
+        const blob = new Blob(localRecChunks, { type: localRecMime || 'video/webm' });
+        localRecChunks = [];
+        if (blob.size < 1024) {
+          showToast('المقطع قصير جداً — حاول التسجيل لثانيتين على الأقل', 'danger');
+          return;
+        }
+        const ext = localRecMime.includes('mp4') ? 'mp4' : 'webm';
+        try {
+          const resp = await fetch(`/api/recordings/upload?ext=${ext}`, {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': localRecMime || 'video/webm' }),
+            credentials: 'same-origin',
+            body: blob
+          });
+          const j = await resp.json();
+          if (j.ok) {
+            showToast(`تم حفظ الفيديو بنجاح (${Math.round((j.size_bytes || blob.size) / 1024)} KB)`, 'ok');
+            loadRecordings(true);
+            loadEvents();
+          } else {
+            showToast(j.error || 'تعذر حفظ الفيديو', 'danger');
+          }
+        } catch (err) {
+          showToast('فشل رفع الفيديو للخادم', 'danger');
+        }
+      };
+      rec.start(500);
+      localRecActive = true;
+      localRecSecs = 0;
+      updateRecUi(true, 0);
+      showToast('بدأ تسجيل الفيديو المباشر — اضغط الزر مرة أخرى للإنهاء والحفظ', 'ok');
+      localRecTimer = setInterval(() => {
+        localRecSecs++;
+        updateRecUi(true, localRecSecs);
+        if (localRecSecs >= 120) stopManualRecord();
+      }, 1000);
+      return;
+    } catch (_) {}
+  }
+
+  // Fallback: Server-side H.264 MP4 recording
+  const r = await api('/api/record/manual', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seconds: 60, fps: 2.0 })
+  });
+  if (r.ok) {
+    serverRecActive = true;
+    localRecActive = true;
+    localRecSecs = 0;
+    updateRecUi(true, 0);
+    showToast('بدأ تسجيل الفيديو — اضغط الزر مرة أخرى للإنهاء والحفظ', 'ok');
+    localRecTimer = setInterval(() => {
+      localRecSecs++;
+      updateRecUi(true, localRecSecs);
+      if (localRecSecs >= 60) stopManualRecord();
+    }, 1000);
+  } else {
+    showToast(r.error || 'تعذر بدء التسجيل', 'danger');
+  }
+}
+
+// --- CHRONOLOGICAL TIMELINE STRIP & RECORDINGS ---
+function labelForFile(filename, kind) {
+  const f = filename.toLowerCase();
+  if (f.startsWith('suspicious')) return 'سلوك مشبوه';
+  if (f.startsWith('door_open')) return 'فتح الباب';
+  if (f.startsWith('door_close')) return 'غلق الباب';
+  if (f.startsWith('known')) return 'وجه معروف';
+  if (f.startsWith('unknown')) return 'شخص مجهول';
+  if (f.startsWith('sched')) return kind === 'video' ? 'فيديو مجدول' : 'صورة مجدولة';
+  if (f.startsWith('manual')) return 'لقطة سريعة';
+  if (f.startsWith('rec')) return 'تسجيل يدوي';
+  return kind === 'video' ? 'مقطع فيديو' : 'لقطة صورة';
+}
+
+function setTimelineFilter(f, btn) {
+  currentTimelineFilter = f;
+  btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderTimeline();
+}
+
+function setTimelineZoom(val) {
+  document.getElementById('timelineTrack').style.setProperty('--tl-width', val + 'px');
+}
+
+let lastNewestMediaUrl = '';
+
+function scrollTimelineToNewest() {
+  const sc = document.getElementById('timelineScroll');
+  if (sc) {
+    try { sc.scrollTo({ left: 0, behavior: 'smooth' }); } catch (_) { sc.scrollLeft = 0; }
+  }
+}
+
+function renderTimeline(autoScrollIfNew = false) {
+  const track = document.getElementById('timelineTrack');
+  track.removeAttribute('aria-busy');
+  const items = allRecordings.filter(item => currentTimelineFilter === 'all' || item.kind === currentTimelineFilter);
+  document.getElementById('timelineCount').textContent = items.length;
+
+  if (!items.length) {
+    track.innerHTML = `<div class="tl-empty">${SVG_PHOTO_SM}<span>لا توجد لقطات أو تسجيلات بعد — اضغط أيقونة الكاميرا أعلى الفيديو لالتقاط أول صورة</span></div>`;
+    return;
+  }
+
+  const newestUrl = items[0]?.url || '';
+  const hasNewTop = newestUrl && newestUrl !== lastNewestMediaUrl;
+  if (newestUrl) lastNewestMediaUrl = newestUrl;
+
+  track.innerHTML = items.slice(0, 60).map(item => {
+    const time12 = formatDateTime12h(item.modified_at, false);
+    const relAr = formatRelativeAr(item.modified_unix, item.modified_at);
+    const label = labelForFile(item.filename, item.kind);
+    const sizeKb = (item.size_bytes / 1024).toFixed(0) + ' KB';
+    const safeUrl = escHtml(item.url);
+    const safeKind = item.kind === 'video' ? 'video' : 'photo';
+    const safeTitle = escHtml(`${label} — ${formatDateTime12h(item.modified_at, true)}`);
+    return `
+      <div class="tl-item" data-open-url="${safeUrl}" data-open-kind="${safeKind}" data-open-title="${safeTitle}">
+        <span class="tl-time-pill">${escHtml(time12)}</span>
+        ${relAr ? `<span class="tl-rel-pill">${escHtml(relAr)}</span>` : ''}
+        <span class="tl-tick"></span>
+        <div class="tl-thumb-box sdc-media-loading">
+          ${safeKind === 'photo'
+            ? `<img src="${safeUrl}" loading="lazy" alt="${escHtml(label)}" />`
+            : `<video src="${safeUrl}#t=0.5" preload="metadata" muted playsinline></video><div class="tl-play-overlay"><div class="tl-play-badge">${SVG_PLAY}</div></div>`
+          }
+          <span class="tl-kind-tag">${safeKind === 'video' ? SVG_VIDEO_SM : SVG_PHOTO_SM}${safeKind === 'video' ? 'فيديو' : 'صورة'}</span>
+        </div>
+        <div class="tl-meta">
+          <span class="tl-label">${escHtml(label)}</span>
+          <span class="tl-size">${sizeKb}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  if (autoScrollIfNew && hasNewTop) {
+    requestAnimationFrame(scrollTimelineToNewest);
+  }
+}
+
+async function loadRecordings(autoScrollIfNew = false, manual = false) {
+  if (manual) {
+    setBtnBusy('btnRefreshTimeline', true);
+    setBtnBusy('btnRefreshRecs', true);
+    if (!allRecordings.length) {
+      renderTimelineSkeleton();
+      renderRecordingsSkeleton();
+    }
+  }
+  try {
+    const r = await api('/api/recordings');
+    if (r.ok) {
+      allRecordings = r.recordings || [];
+      recordingsLoaded = true;
+      renderTimeline(autoScrollIfNew);
+      renderRecordingsPage();
+    } else if (!recordingsLoaded) {
+      recordingsLoaded = true;
+      renderTimeline(false);
+      renderRecordingsPage();
+    }
+  } catch (_) {
+    if (!recordingsLoaded) {
+      recordingsLoaded = true;
+      renderTimeline(false);
+      renderRecordingsPage();
+    }
+  } finally {
+    if (manual) {
+      setBtnBusy('btnRefreshTimeline', false);
+      setBtnBusy('btnRefreshRecs', false);
+    }
+  }
+}
+
+function filterRecordings(f, btn) {
+  currentRecFilter = f;
+  btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderRecordingsPage();
+}
+
+function renderRecordingsPage() {
+  const el = document.getElementById('recordingsList');
+  el.removeAttribute('aria-busy');
+  const items = allRecordings.filter(i => currentRecFilter === 'all' || i.kind === currentRecFilter);
+  if (!items.length) {
+    el.innerHTML = '<div class="panel" style="grid-column:1/-1; text-align:center; color:var(--muted); padding:32px;">لا توجد تسجيلات أو لقطات محفوظة بعد</div>';
+    return;
+  }
+  el.innerHTML = items.map(item => {
+    const label = labelForFile(item.filename, item.kind);
+    const safeUrl = escHtml(item.url);
+    const safeKind = item.kind === 'video' ? 'video' : 'photo';
+    const dt12 = formatDateTime12h(item.modified_at, true);
+    const relAr = formatRelativeAr(item.modified_unix, item.modified_at);
+    const safeTitle = escHtml(`${label} — ${dt12}`);
+    const safeDelKey = escHtml(`${item.folder}/${item.filename}`);
+    return `
+      <div class="media-card">
+        <div class="media-preview sdc-media-loading" data-open-url="${safeUrl}" data-open-kind="${safeKind}" data-open-title="${safeTitle}">
+          ${safeKind === 'photo'
+            ? `<img src="${safeUrl}" loading="lazy" />`
+            : `<video src="${safeUrl}#t=0.5" preload="metadata" muted playsinline></video><div class="tl-play-overlay"><div class="tl-play-badge">${SVG_PLAY}</div></div>`
+          }
+          <span class="tl-kind-tag">${safeKind === 'video' ? SVG_VIDEO_SM : SVG_PHOTO_SM}${escHtml(label)}</span>
+        </div>
+        <div class="media-body">
+          <div style="min-width:0;">
+            <h4>${escHtml(item.filename)}</h4>
+            <p>${escHtml(dt12)}${relAr ? ' • ' + escHtml(relAr) : ''} • ${(item.size_bytes/1024).toFixed(1)} KB</p>
+          </div>
+          <div style="display:flex; gap:4px; flex-shrink:0;">
+            <button class="btn" style="padding:5px 9px;" data-open-url="${safeUrl}" data-open-kind="${safeKind}" data-open-title="${safeTitle}">عرض</button>
+            <button class="btn btn-danger" style="padding:5px 8px;" data-delete-recording="${safeDelKey}" title="حذف الملف">${SVG_TRASH}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function deleteRecording(folderAndFilename) {
+  if (!folderAndFilename) return;
+  if (!confirm('هل أنت متأكد من حذف هذا الملف نهائياً؟')) return;
+  const parts = folderAndFilename.split('/');
+  if (parts.length !== 2) return;
+  const r = await api(`/api/recordings/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`, { method: 'DELETE' });
+  if (r.ok) {
+    showToast('تم حذف الملف بنجاح', 'ok');
+    loadRecordings(false);
+    return true;
+  } else {
+    showToast(r.error || 'تعذر حذف الملف', 'danger');
+    return false;
+  }
+}
+
+// --- EVENTS & LIVE FEED ---
+async function loadEvents(manual = false) {
+  if (manual) {
+    setBtnBusy('btnRefreshEvents', true);
+    setBtnBusy('btnRefreshTimeline', true);
+    if (!allEvents.length) {
+      renderEventsSkeleton();
+      renderLiveFeedSkeleton();
+    }
+  }
+  try {
+    const r = await api('/api/events');
+    if (r.ok) {
+      allEvents = r.events || [];
+      eventsLoaded = true;
+      renderEvents();
+      renderLiveFeed();
+    } else if (!eventsLoaded) {
+      eventsLoaded = true;
+      renderEvents();
+      renderLiveFeed();
+    }
+  } catch (_) {
+    if (!eventsLoaded) {
+      eventsLoaded = true;
+      renderEvents();
+      renderLiveFeed();
+    }
+  } finally {
+    if (manual) {
+      setBtnBusy('btnRefreshEvents', false);
+      setBtnBusy('btnRefreshTimeline', false);
+    }
+  }
+}
+
+function matchEventFilter(e, f) {
+  if (f === 'all') return true;
+  if (f === 'suspicious') return e.kind.startsWith('suspicious') || e.severity === 'critical';
+  if (f === 'face') return e.kind.startsWith('face');
+  if (f === 'door') return e.kind.startsWith('door');
+  return true;
+}
+
+function setFeedFilter(f, btn) {
+  currentFeedFilter = f;
+  btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderLiveFeed();
+}
+
+function renderLiveFeed() {
+  const el = document.getElementById('liveFeedList');
+  el.removeAttribute('aria-busy');
+  const list = allEvents.filter(e => matchEventFilter(e, currentFeedFilter));
+  document.getElementById('feedCount').textContent = list.length;
+  if (!list.length) {
+    el.innerHTML = '<div style="text-align:center; color:var(--muted); padding:28px 12px; font-size:12.5px;">لا توجد أحداث مسجلة بعد</div>';
+    return;
+  }
+  el.innerHTML = list.slice(0, 35).map(e => {
+    const mediaUrl = e.video_url || e.snapshot_url || '';
+    const mediaKind = e.video_url ? 'video' : 'photo';
+    const mediaAttrs = mediaUrl ? `data-open-url="${escHtml(mediaUrl)}" data-open-kind="${mediaKind}" data-open-title="${escHtml(e.title)}"` : '';
+    const relAr = formatRelativeAr(e.unix_ts, e.timestamp);
+    const time12 = formatDateTime12h(e.timestamp, false);
+    return `
+      <div class="feed-item ${escHtml(e.severity)}" ${mediaAttrs}>
+        ${e.snapshot_url
+          ? `<div class="feed-thumb sdc-media-loading" style="overflow:hidden;padding:0;"><img src="${escHtml(e.snapshot_url)}" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`
+          : (e.video_url
+              ? `<div class="feed-thumb sdc-media-loading" style="position:relative;overflow:hidden;"><video src="${escHtml(e.video_url)}#t=0.5" preload="metadata" muted playsinline style="width:100%;height:100%;object-fit:cover;pointer-events:none;"></video></div>`
+              : `<div class="feed-thumb">${SVG_BELL_SM}</div>`)
+        }
+        <div class="feed-meta">
+          <h4>${escHtml(e.title)}</h4>
+          <p>${escHtml(e.details)}</p>
+          <div class="feed-time">${escHtml(time12)}${relAr ? ' • ' + escHtml(relAr) : ''}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function filterEvents(f, btn) {
+  currentEventFilter = f;
+  btn.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderEvents();
+}
+
+function renderEvents() {
+  const el = document.getElementById('eventsList');
+  el.removeAttribute('aria-busy');
+  const filtered = allEvents.filter(e => matchEventFilter(e, currentEventFilter));
+  if (!filtered.length) {
+    el.innerHTML = '<div class="panel" style="text-align:center; color:var(--muted); padding:32px;">لا توجد أحداث مطابقة</div>';
+    return;
+  }
+  el.innerHTML = filtered.slice(0, 80).map(e => {
+    const sevLabel = e.severity === 'critical' ? 'هام' : (e.severity === 'warning' ? 'تنبيه' : 'معلومة');
+    const dt12 = formatDateTime12h(e.timestamp, true);
+    const relAr = formatRelativeAr(e.unix_ts, e.timestamp);
+    const thumbHtml = e.snapshot_url
+      ? `<div class="row-thumb sdc-media-loading" style="overflow:hidden;padding:0;" data-open-url="${escHtml(e.snapshot_url)}" data-open-kind="photo" data-open-title="${escHtml(e.title)}"><img src="${escHtml(e.snapshot_url)}" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`
+      : (e.video_url
+          ? `<div class="row-thumb sdc-media-loading" style="position:relative;overflow:hidden;" data-open-url="${escHtml(e.video_url)}" data-open-kind="video" data-open-title="${escHtml(e.title)}"><video src="${escHtml(e.video_url)}#t=0.5" preload="metadata" muted playsinline style="width:100%;height:100%;object-fit:cover;pointer-events:none;"></video></div>`
+          : '');
+    return `
+      <div class="row-card ${escHtml(e.severity)}">
+        ${thumbHtml}
+        <div class="row-meta">
+          <h4>
+            <span>${escHtml(e.title)}</span>
+            <span class="sev-badge ${escHtml(e.severity)}">${sevLabel}</span>
+          </h4>
+          <p>${escHtml(e.details)}</p>
+          <div class="sub">${escHtml(dt12)}${relAr ? ' • ' + escHtml(relAr) : ''}</div>
+        </div>
+        <div style="display:flex; gap:6px;">
+          ${e.video_url ? `<button class="btn btn-dark" data-open-url="${escHtml(e.video_url)}" data-open-kind="video" data-open-title="${escHtml(e.title)}">${SVG_PLAY}<span>تشغيل</span></button>` : ''}
+          <button class="btn btn-danger" data-delete-event="${escHtml(e.id)}" title="حذف الحدث">${SVG_TRASH}</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function deleteEvent(id) {
+  if (!confirm('هل تريد حذف هذا الحدث من السجل؟')) return;
+  await api('/api/events/' + encodeURIComponent(id), { method: 'DELETE' });
+  loadEvents();
+  showToast('تم حذف الحدث');
+}
+
+// --- FACES ---
+async function loadFaces(manual = false) {
+  const el = document.getElementById('facesList');
+  if (manual) {
+    setBtnBusy('btnRefreshFaces', true);
+    if (!facesLoaded) renderFacesSkeleton();
+  }
+  try {
+    const r = await api('/api/faces');
+    facesLoaded = true;
+    el.removeAttribute('aria-busy');
+    if (!r.ok || !r.faces.length) {
+      el.innerHTML = '<div style="text-align:center; color:var(--muted); padding:26px; font-size:13px;">لا توجد وجوه مسجلة بعد — أضف أفراد العائلة ليتم التعرف عليهم تلقائياً</div>';
+      return;
+    }
+    el.innerHTML = r.faces.map(f => {
+      const dt12 = formatDateTime12h(f.created_at, true);
+      const relAr = formatRelativeAr(0, f.created_at);
+      return `
+        <div class="row-card">
+          <div class="face-avatar sdc-media-loading" style="overflow:hidden;padding:0;"><img src="${escHtml(f.image_url)}" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>
+          <div class="row-meta">
+            <h4><span>${escHtml(f.name)}</span><span class="role-badge">${escHtml(f.role)}</span></h4>
+            <div class="sub">أضيف في ${escHtml(dt12)}${relAr ? ' • ' + escHtml(relAr) : ''}</div>
+          </div>
+          <button class="btn btn-danger" data-delete-face="${escHtml(f.id)}">${SVG_TRASH}<span>حذف</span></button>
+        </div>
+      `;
+    }).join('');
+  } catch (_) {
+    el.removeAttribute('aria-busy');
+    if (!facesLoaded) {
+      facesLoaded = true;
+      el.innerHTML = '<div style="text-align:center; color:var(--muted); padding:26px; font-size:13px;">تعذر تحميل قائمة الوجوه</div>';
+    }
+  } finally {
+    if (manual) setBtnBusy('btnRefreshFaces', false);
+  }
+}
+
+async function enrollFace(fromFile) {
+  const name = document.getElementById('faceName').value.trim();
+  const role = document.getElementById('faceRole').value;
+  if (!name) { showToast('أدخل الاسم أولاً', 'danger'); return; }
+  const btn = document.getElementById(fromFile ? 'btnEnrollFile' : 'btnEnrollLive');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    let payload = { name, role };
+    if (fromFile) {
+      const file = document.getElementById('faceFile').files[0];
+      if (!file) { showToast('اختر صورة أولاً', 'danger'); return; }
+      payload.image_b64 = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.readAsDataURL(file);
+      });
+    }
+    const r = await api('/api/faces', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (r.ok) {
+      document.getElementById('faceName').value = '';
+      document.getElementById('faceFile').value = '';
+      showToast(`تم تسجيل الوجه (${name}) بنجاح`, 'ok');
+      loadFaces();
+    } else {
+      showToast(r.error, 'danger');
+    }
+  } finally {
+    setBtnBusy(btn, false);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteFace(id) {
+  if (!confirm('هل تريد حذف هذا الوجه من قاعدة التعرف المحلي؟')) return;
+  await api('/api/faces/' + encodeURIComponent(id), { method: 'DELETE' });
+  loadFaces();
+  showToast('تم حذف الوجه');
+}
+
+// --- SCHEDULES ---
+const DAY_LABELS = ['الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد'];
+function formatDaysSummary(days) {
+  if (!Array.isArray(days) || days.length === 7 || days.length === 0) return 'كل الأيام';
+  return days.map(d => DAY_LABELS[d] || '').filter(Boolean).join('، ');
+}
+
+function renderSchedules() {
+  const el = document.getElementById('schedulesList');
+  if (!configLoaded) {
+    renderSchedulesSkeleton();
+    return;
+  }
+  el.removeAttribute('aria-busy');
+  const list = appConfig?.schedules || [];
+  if (!list.length) {
+    el.innerHTML = '<div style="text-align:center; color:var(--muted); padding:26px; font-size:13px;">لا توجد جداول تسجيل حالياً</div>';
+    return;
+  }
+  el.innerHTML = list.map((s, i) => `
+    <div class="row-card">
+      <div class="row-meta">
+        <h4>
+          <span>${escHtml(s.name)}</span>
+          <span class="sev-badge">${s.mode === 'video' ? 'فيديو MP4' : 'صور JPEG'}</span>
+        </h4>
+        <div class="sub">من ${escHtml(formatHm12h(s.start_time))} إلى ${escHtml(formatHm12h(s.end_time))} • ${escHtml(formatDaysSummary(s.days))} • كل ${s.interval_seconds}ث • حفظ ${s.retention_days} يوم</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <label class="switch">
+          <input type="checkbox" ${s.enabled ? 'checked' : ''} data-toggle-schedule="${i}" />
+          <span class="slider"></span>
+        </label>
+        <button class="btn btn-danger" data-delete-schedule="${i}" title="حذف الجدول">${SVG_TRASH}</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function addSchedule() {
+  if (!appConfig) { showToast('جاري تحميل الإعدادات — حاول بعد لحظة', 'danger'); return; }
+  const startVal = document.getElementById('schStart').value;
+  const endVal = document.getElementById('schEnd').value;
+  if (!/^\d{2}:\d{2}$/.test(startVal) || !/^\d{2}:\d{2}$/.test(endVal)) {
+    showToast('صيغة الوقت يجب أن تكون HH:MM', 'danger');
+    return;
+  }
+  const days = Array.from(document.querySelectorAll('#schDaysWrap .day-chip.on'))
+    .map(b => Number(b.getAttribute('data-sch-day')))
+    .filter(n => !Number.isNaN(n));
+  if (!days.length) { showToast('اختر يوماً واحداً على الأقل', 'danger'); return; }
+  const iv = Math.max(5, Math.min(600, Number(document.getElementById('schInterval').value) || 30));
+  const ret = Math.max(1, Math.min(180, Number(document.getElementById('schRet').value) || 14));
+  const name = document.getElementById('schName').value.trim() || 'جدول تسجيل';
+  const btn = document.getElementById('btnAddSchedule');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    appConfig.schedules.push({
+      id: 'sch-' + Date.now(),
+      name,
+      enabled: true,
+      mode: document.getElementById('schMode').value,
+      start_time: startVal,
+      end_time: endVal,
+      days,
+      interval_seconds: iv,
+      clip_duration_seconds: Math.max(15, iv),
+      retention_days: ret
+    });
+    await saveFullConfig('تمت إضافة جدول التسجيل الذكي');
+    document.getElementById('schName').value = '';
+    renderSchedules();
+  } finally {
+    setBtnBusy(btn, false);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleSchedule(idx) {
+  if (!appConfig || !appConfig.schedules[idx]) return;
+  appConfig.schedules[idx].enabled = !appConfig.schedules[idx].enabled;
+  await saveFullConfig('تم تحديث حالة الجدول');
+  renderSchedules();
+}
+
+async function deleteSchedule(idx) {
+  if (!appConfig || !appConfig.schedules[idx]) return;
+  if (!confirm('هل تريد حذف جدول التسجيل هذا؟')) return;
+  appConfig.schedules.splice(idx, 1);
+  await saveFullConfig('تم حذف الجدول');
+  renderSchedules();
+}
+
+// --- SECURITY, QUOTA & CLOSE SETTINGS ---
+async function saveSecurityRules() {
+  if (!appConfig) return;
+  const btn = document.getElementById('btnSaveSecurity');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    const clamp = (v, lo, hi, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fallback;
+    };
+    const prevWin = appConfig.suspicious_rules?.repeated_window_minutes || 60;
+    appConfig.suspicious_rules = {
+      enabled: document.getElementById('susEnabled').checked,
+      loiter_seconds: Math.round(clamp(document.getElementById('susLoiter').value, 5, 180, 15)),
+      night_watch_enabled: document.getElementById('susNightEnabled').checked,
+      night_start: document.getElementById('susNightStart').value || '00:00',
+      night_end: document.getElementById('susNightEnd').value || '05:30',
+      repeated_visits_limit: Math.round(clamp(document.getElementById('susRepLimit').value, 2, 20, 3)),
+      repeated_window_minutes: prevWin,
+      tamper_dark_threshold: Math.round(clamp(document.getElementById('susTamper').value, 5, 50, 16)),
+      auto_record_seconds: Math.round(clamp(document.getElementById('susAutoRec').value, 5, 120, 20)),
+      pre_buffer_seconds: Math.round(clamp(document.getElementById('susPreBuf').value, 3, 30, 12)),
+      face_match_threshold: Number(clamp(document.getElementById('susFaceThresh').value, 0.20, 0.80, 0.36).toFixed(2))
+    };
+    await saveFullConfig('تم حفظ قواعد رصد السلوك المشبوه');
+    hydrateConfigUI();
+  } finally {
+    setBtnBusy(btn, false);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveQuotaSettings() {
+  if (!appConfig) return;
+  const btn = document.getElementById('btnSaveQuota');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    const raw = Number(document.getElementById('tuyaPollSelect').value);
+    appConfig.tuya_poll_seconds = raw >= 15 ? raw : 0;
+    await saveFullConfig('تم حفظ إعداد فحص سحابة Tuya الدوري');
+  } finally {
+    setBtnBusy(btn, false);
+    if (btn) btn.disabled = false;
+  }
+}
+
+function applyClosePreset() {
+  const mode = document.getElementById('closePreset').value;
+  if (mode === 'builtin') {
+    document.getElementById('closeDeviceId').value = appConfig.door_open.device_id;
+    document.getElementById('closeDpCode').value = 'accessory_lock2';
+  } else {
+    document.getElementById('closeDpCode').value = 'switch_1';
+  }
+}
+
+async function saveDoorCloseSettings() {
+  if (!appConfig) return;
+  const btn = document.getElementById('btnSaveDoorClose');
+  if (btn) btn.disabled = true;
+  setBtnBusy(btn, true);
+  try {
+    appConfig.door_close.enabled = document.getElementById('closeEnabled').checked;
+    appConfig.door_close.device_id = document.getElementById('closeDeviceId').value.trim() || appConfig.door_open.device_id;
+    appConfig.door_close.dp_code = document.getElementById('closeDpCode').value.trim() || 'accessory_lock2';
+    await saveFullConfig('تم حفظ إعدادات زر غلق الباب');
+    hydrateConfigUI();
+  } finally {
+    setBtnBusy(btn, false);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function restartCameraSoft() {
+  if (isCameraRebootingNow()) {
+    guardCameraRebootConnect();
+    return;
+  }
+  if (!confirm('هل تريد إعادة تشغيل الكاميرا (Soft Reboot)؟\nلا يحذف الإعدادات ولا Wi-Fi ولا بطاقة SD، وسيتوقف البث لمدة ~25 ثانية حتى تعود الكاميرا للعمل.')) {
+    return;
+  }
+  const btn = document.getElementById('btnRebootCamera');
+  cameraRebootSending = true;
+  setBtnBusy(btn, true);
+  renderRebootDock();
+  try {
+    if (typeof stopWebRTC === 'function') await stopWebRTC();
+  } catch (_) {}
+  const r = await api('/api/device/restart', { method: 'POST' });
+  cameraRebootSending = false;
+  if (!r.ok) {
+    showToast(r.error || 'تعذر إعادة تشغيل الكاميرا', 'danger');
+    renderRebootDock();
+    return;
+  }
+  cameraRebootStartedAt = Date.now();
+  cameraRebootEndsAt = cameraRebootStartedAt + 25000;
+  setBtnBusy(btn, false);
+  renderRebootDock();
+  showToast('بدأ إعادة تشغيل الكاميرا — جاري الانتظار 25 ثانية...', 'ok');
+  const ph = document.getElementById('videoPlaceholder');
+  const msg = document.getElementById('streamMsg');
+  if (ph) { ph.style.display = 'flex'; ph.classList.add('is-connecting'); }
+  if (msg) msg.textContent = 'الكاميرا قيد إعادة التشغيل حالياً — تعود للعمل خلال 25 ثانية...';
+  setConnHud('قيد إعادة التشغيل', 'warn', 0, '--');
+  clearInterval(cameraRebootTimer);
+  cameraRebootTimer = setInterval(() => {
+    const rem = getCameraRebootRemainingSec();
+    renderRebootDock();
+    if (msg && ph && ph.style.display !== 'none') {
+      msg.textContent = rem > 0
+        ? `الكاميرا قيد إعادة التشغيل حالياً — تعود للعمل خلال ${rem}ث`
+        : 'عادت الكاميرا للعمل — اضغط «إعادة الاتصال» لفتح البث';
+    }
+    if (rem <= 0) {
+      clearInterval(cameraRebootTimer);
+      cameraRebootTimer = null;
+      cameraRebootEndsAt = 0;
+      renderRebootDock();
+      if (ph) ph.classList.remove('is-connecting');
+      showToast('عادت الكاميرا للعمل — يمكنك تشغيل البث الآن', 'ok');
+    }
+  }, 250);
+}
+
+async function saveFullConfig(msg) {
+  const r = await api('/api/config', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(appConfig)
+  });
+  if (r.ok) showToast(msg, 'ok');
+  else showToast(r.error, 'danger');
+}
+
+// --- SAFE MEDIA MODAL (ZERO innerHTML / STRICT URL ALLOWLIST + INTERACTIVE ZOOM/PAN + DELETE) ---
+const SAFE_MEDIA_URL_RE = /^\/media\/(recordings|snapshots|faces_db)\/[A-Za-z0-9._-]+$/;
+let modalZoom = 1;
+let modalPanX = 0;
+let modalPanY = 0;
+let modalDragging = false;
+let modalDragX = 0;
+let modalDragY = 0;
+let modalCurrentDelKey = '';
+
+function applyModalTransform() {
+  const stage = document.getElementById('modalStage');
+  if (stage) {
+    stage.style.transform = `translate(${modalPanX}px, ${modalPanY}px) scale(${modalZoom})`;
+    stage.style.cursor = modalZoom > 1 ? (modalDragging ? 'grabbing' : 'grab') : 'zoom-in';
+  }
+  const lbl = document.getElementById('btnModalZoomReset');
+  if (lbl) lbl.textContent = `${Math.round(modalZoom * 100)}%`;
+}
+
+function setModalZoom(nextZoom) {
+  modalZoom = Math.max(1, Math.min(5, Number(nextZoom.toFixed(2))));
+  if (modalZoom <= 1.01) { modalZoom = 1; modalPanX = 0; modalPanY = 0; }
+  applyModalTransform();
+}
+
+function openMedia(url, kind, title) {
+  if (typeof url !== 'string' || !SAFE_MEDIA_URL_RE.test(url)) {
+    showToast('مسار الوسائط غير صالح', 'danger');
+    return;
+  }
+  document.getElementById('modalTitle').textContent = String(title ?? 'معاينة');
+  document.getElementById('modalDownload').setAttribute('href', url);
+  const delBtn = document.getElementById('btnModalDelete');
+  const mDel = url.match(/^\/media\/(recordings|snapshots)\/([A-Za-z0-9._-]+)$/);
+  modalCurrentDelKey = mDel ? `${mDel[1]}/${mDel[2]}` : '';
+  if (delBtn) delBtn.style.display = modalCurrentDelKey ? 'inline-flex' : 'none';
+
+  modalZoom = 1; modalPanX = 0; modalPanY = 0;
+  const c = document.getElementById('modalContent');
+  c.classList.add('sdc-modal-loading');
+  const skel = document.createElement('div');
+  skel.className = 'sdc-skel-dark sdc-modal-skel';
+  skel.setAttribute('aria-hidden', 'true');
+  const clearModalSkel = () => {
+    c.classList.remove('sdc-modal-loading');
+    skel.classList.add('done');
+    setTimeout(() => { if (skel.parentNode) skel.remove(); }, 200);
+  };
+  const stage = document.createElement('div');
+  stage.id = 'modalStage';
+  stage.className = 'modal-stage';
+  let el;
+  if (kind === 'video') {
+    el = document.createElement('video');
+    el.src = url;
+    el.controls = true;
+    el.autoplay = true;
+    el.addEventListener('loadeddata', clearModalSkel, { once: true });
+    el.addEventListener('canplay', clearModalSkel, { once: true });
+    el.addEventListener('error', clearModalSkel, { once: true });
+  } else {
+    el = document.createElement('img');
+    el.src = url;
+    el.alt = String(title ?? '');
+    el.draggable = false;
+    el.addEventListener('load', clearModalSkel, { once: true });
+    el.addEventListener('error', clearModalSkel, { once: true });
+  }
+  stage.appendChild(el);
+  c.replaceChildren(stage, skel);
+  if (kind !== 'video' && el.complete && el.naturalWidth > 0) clearModalSkel();
+  applyModalTransform();
+  document.getElementById('mediaModal').style.display = 'flex';
+}
+function closeModal() {
+  document.getElementById('mediaModal').style.display = 'none';
+  const c = document.getElementById('modalContent');
+  c.classList.remove('sdc-modal-loading');
+  c.replaceChildren();
+  modalCurrentDelKey = '';
+}
+
+// Modal Zoom & Drag Pan listeners
+const modalContentEl = document.getElementById('modalContent');
+modalContentEl.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  const delta = ev.deltaY < 0 ? 0.35 : -0.35;
+  setModalZoom(modalZoom + delta);
+}, { passive: false });
+modalContentEl.addEventListener('dblclick', () => {
+  setModalZoom(modalZoom > 1.2 ? 1 : 2.5);
+});
+modalContentEl.addEventListener('pointerdown', (ev) => {
+  if (modalZoom <= 1) return;
+  if (ev.target.tagName === 'VIDEO' && ev.offsetY > ev.target.clientHeight - 48) return;
+  modalDragging = true;
+  modalDragX = ev.clientX - modalPanX;
+  modalDragY = ev.clientY - modalPanY;
+  applyModalTransform();
+});
+window.addEventListener('pointermove', (ev) => {
+  if (!modalDragging) return;
+  modalPanX = ev.clientX - modalDragX;
+  modalPanY = ev.clientY - modalDragY;
+  applyModalTransform();
+});
+window.addEventListener('pointerup', () => {
+  if (!modalDragging) return;
+  modalDragging = false;
+  applyModalTransform();
+});
+
+// Centralized Event Delegation & Nonce-CSP Listeners (ZERO inline onclick/onchange/oninput!)
+document.addEventListener('click', (ev) => {
+  const navBtn = ev.target.closest('[data-nav]');
+  if (navBtn) { navigate(navBtn.getAttribute('data-nav')); return; }
+
+  const propBtn = ev.target.closest('[data-prop]');
+  if (propBtn) { toggleProp(propBtn.getAttribute('data-prop')); return; }
+
+  const tlFilter = ev.target.closest('[data-tl-filter]');
+  if (tlFilter) { setTimelineFilter(tlFilter.getAttribute('data-tl-filter'), tlFilter); return; }
+
+  const feedFilter = ev.target.closest('[data-feed-filter]');
+  if (feedFilter) { setFeedFilter(feedFilter.getAttribute('data-feed-filter'), feedFilter); return; }
+
+  const evtFilter = ev.target.closest('[data-evt-filter]');
+  if (evtFilter) { filterEvents(evtFilter.getAttribute('data-evt-filter'), evtFilter); return; }
+
+  const recFilter = ev.target.closest('[data-rec-filter]');
+  if (recFilter) { filterRecordings(recFilter.getAttribute('data-rec-filter'), recFilter); return; }
+
+  const dayChip = ev.target.closest('[data-sch-day]');
+  if (dayChip) { dayChip.classList.toggle('on'); return; }
+
+  const delSch = ev.target.closest('[data-delete-schedule]');
+  if (delSch) {
+    ev.stopPropagation();
+    deleteSchedule(Number(delSch.getAttribute('data-delete-schedule')));
+    return;
+  }
+  const delRec = ev.target.closest('[data-delete-recording]');
+  if (delRec) {
+    ev.stopPropagation();
+    deleteRecording(delRec.getAttribute('data-delete-recording'));
+    return;
+  }
+  const delEvt = ev.target.closest('[data-delete-event]');
+  if (delEvt) {
+    ev.stopPropagation();
+    deleteEvent(delEvt.getAttribute('data-delete-event'));
+    return;
+  }
+  const delFace = ev.target.closest('[data-delete-face]');
+  if (delFace) {
+    ev.stopPropagation();
+    deleteFace(delFace.getAttribute('data-delete-face'));
+    return;
+  }
+  const mediaEl = ev.target.closest('[data-open-url]');
+  if (mediaEl) {
+    openMedia(
+      mediaEl.getAttribute('data-open-url'),
+      mediaEl.getAttribute('data-open-kind') || 'photo',
+      mediaEl.getAttribute('data-open-title') || ''
+    );
+  }
+});
+
+document.addEventListener('change', (ev) => {
+  const t = ev.target;
+  if (t.matches('[data-toggle-schedule]')) {
+    toggleSchedule(Number(t.getAttribute('data-toggle-schedule')));
+  }
+});
+
+document.getElementById('btnTheme').addEventListener('click', toggleTheme);
+document.getElementById('btnOpenDoor').addEventListener('click', openDoor);
+document.getElementById('btnCloseDoor').addEventListener('click', closeDoor);
+document.getElementById('btnRoiEdit').addEventListener('click', toggleRoiEdit);
+document.getElementById('btnTalk').addEventListener('click', toggleTalk);
+document.getElementById('btnRecQuick').addEventListener('click', triggerManualRecord);
+document.getElementById('btnSnapQuick').addEventListener('click', takeSnapshot);
+document.getElementById('btnStartPlaceholder').addEventListener('click', () => { webrtcRetryCount = 0; startWebRTC(); });
+document.getElementById('btnInstantFlush').addEventListener('click', instantFlushSessions);
+document.getElementById('btnStream').addEventListener('click', toggleStream);
+document.getElementById('btnMute').addEventListener('click', toggleAudio);
+document.getElementById('btnRestartStream').addEventListener('click', () => { webrtcRetryCount = 0; startWebRTC(); });
+document.getElementById('btnQuality').addEventListener('click', toggleResolution);
+document.getElementById('btnFullscreen').addEventListener('click', goFullscreen);
+document.getElementById('tlZoom').addEventListener('input', (e) => setTimelineZoom(e.target.value));
+document.getElementById('btnRefreshTimeline').addEventListener('click', () => { loadRecordings(false, true); loadEvents(true); });
+document.getElementById('btnRefreshEvents').addEventListener('click', () => loadEvents(true));
+document.getElementById('btnRefreshFaces').addEventListener('click', () => loadFaces(true));
+document.getElementById('btnEnrollLive').addEventListener('click', () => enrollFace(false));
+document.getElementById('btnEnrollFile').addEventListener('click', () => enrollFace(true));
+document.getElementById('btnAddSchedule').addEventListener('click', addSchedule);
+document.getElementById('btnEditRoiFromSec').addEventListener('click', () => { navigate('live'); toggleRoiEdit(); });
+document.getElementById('btnResetRoi').addEventListener('click', resetRoi);
+document.getElementById('btnSaveSecurity').addEventListener('click', saveSecurityRules);
+document.getElementById('btnRefreshRecs').addEventListener('click', () => loadRecordings(false, true));
+document.getElementById('btnCopyUrl').addEventListener('click', () => copyText('androidUrlBox', 'تم نسخ عنوان الخادم'));
+document.getElementById('btnToggleToken').addEventListener('click', toggleTokenMask);
+document.getElementById('btnCopyToken').addEventListener('click', copyRealToken);
+document.getElementById('btnCopyTlsSha').addEventListener('click', () => copyText('tlsShaBox', 'تم نسخ بصمة شهادة TLS'));
+document.getElementById('closePreset').addEventListener('change', applyClosePreset);
+document.getElementById('btnSaveDoorClose').addEventListener('click', saveDoorCloseSettings);
+document.getElementById('swRecordSd').addEventListener('change', (e) => toggleProp('record_switch', e.target.checked));
+document.getElementById('btnSaveQuota').addEventListener('click', saveQuotaSettings);
+document.getElementById('btnRebootCamera').addEventListener('click', restartCameraSoft);
+document.getElementById('mediaModal').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) closeModal(); });
+document.getElementById('btnCloseModal').addEventListener('click', closeModal);
+document.getElementById('btnModalZoomIn').addEventListener('click', () => setModalZoom(modalZoom + 0.5));
+document.getElementById('btnModalZoomOut').addEventListener('click', () => setModalZoom(modalZoom - 0.5));
+document.getElementById('btnModalZoomReset').addEventListener('click', () => setModalZoom(1));
+document.getElementById('btnModalDelete').addEventListener('click', async () => {
+  if (!modalCurrentDelKey) return;
+  const delBtn = document.getElementById('btnModalDelete');
+  setBtnBusy(delBtn, true);
+  try {
+    const ok = await deleteRecording(modalCurrentDelKey);
+    if (ok) closeModal();
+  } finally {
+    setBtnBusy(delBtn, false);
+  }
+});
+
+// --- SSE REALTIME PUSH ---
+function connectSSE() {
+  const es = new EventSource('/api/sse');
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'telemetry') updateTelemetry(msg.data);
+      if (msg.type === 'recordings_updated') loadRecordings(false);
+      if (msg.type === 'event') {
+        allEvents.unshift(msg.data);
+        renderEvents();
+        renderLiveFeed();
+        if (!document.getElementById('page-events').classList.contains('active')) {
+          document.getElementById('eventsBadge').classList.add('show');
+        }
+        if (msg.data.snapshot_url || msg.data.video_url) loadRecordings(true);
+        if (msg.data.severity === 'critical' || msg.data.kind === 'doorbell_ring') {
+          showToast(msg.data.title + ' — ' + msg.data.details, 'danger');
+        }
+      }
+    } catch (_) {}
+  };
+}
+
+window.addEventListener('resize', drawOverlay);
+window.addEventListener('beforeunload', () => {
+  if (webrtcSessionId) {
+    try {
+      fetch('/api/webrtc/stop', {
+        method: 'POST',
+        keepalive: true,
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ session_id: webrtcSessionId, client_id: 'windows' })
+      }).catch(() => {});
+      webrtcSessionId = null;
+    } catch (_) {}
+  }
+  stopWebRTC(true);
+});
+
+init();
+</script>
+</body>
+</html>

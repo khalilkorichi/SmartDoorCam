@@ -1,0 +1,11 @@
+## Copy this template to `local.properties` (which is git-ignored) and set your local Android SDK path.
+## NEVER commit real machine paths, API tokens, Tuya credentials, or signing passwords to Git.
+
+sdk.dir=C:\\Users\\YOUR_USERNAME\\AppData\\Local\\Android\\Sdk
+
+## Optional: For signed release builds, store signing config in a separate git-ignored `keystore.properties`
+## (or GitHub Actions Secrets) — NEVER inside `build.gradle.kts` or tracked files:
+##   storeFile=../release-signing.jks
+##   storePassword=CHANGE_ME
+##   keyAlias=smartdoorcam
+##   keyPassword=CHANGE_ME

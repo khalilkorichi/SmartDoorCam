@@ -384,8 +384,19 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         }
 
         val stillRingingAfterFast = (_state.value as? DoorbellCallState.Ringing)?.callId == callId
-        // If we already captured a crisp visitor photo and either matched a known face OR AI is off, skip WebRTC burst!
-        if (resolvedKnownFast || !stillRingingAfterFast || (capturedFastSnapshot && !cfg.onDeviceAiEnabled)) {
+        val isCellularNow = NetworkStateMonitor.currentKind(appCtx) == NetworkKind.CELLULAR
+        // Skip multi-megabyte headless WebRTC burst when a crisp instant hardware photo was already captured
+        // unless user explicitly enabled Background Headless AI and network policy permits it.
+        if (!DataBudgetDecisions.shouldRunDoorbellWebRtcFallback(
+                capturedFastSnapshot = capturedFastSnapshot,
+                resolvedKnownFast = resolvedKnownFast,
+                stillRinging = stillRingingAfterFast,
+                onDeviceAiEnabled = cfg.onDeviceAiEnabled,
+                backgroundHeadlessAiEnabled = cfg.backgroundHeadlessAiEnabled,
+                isCellular = isCellularNow,
+                allowCellular = cfg.backgroundHeadlessAllowCellular
+            )
+        ) {
             markPhotoLoadingFinished(appCtx, callId)
             return
         }

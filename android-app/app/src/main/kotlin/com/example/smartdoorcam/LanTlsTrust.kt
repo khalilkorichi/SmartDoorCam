@@ -13,8 +13,11 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -24,6 +27,15 @@ import javax.net.ssl.X509TrustManager
  *   while keeping Android's global `cleartextTrafficPermitted="false"` policy strictly enforced!
  */
 object LanTlsTrust {
+
+    private data class CachedLanTls(
+        val socketFactory: SSLSocketFactory,
+        val hostnameVerifier: HostnameVerifier
+    )
+
+    // Reuse SSLSocketFactory + HostnameVerifier per private LAN host so HttpURLConnection
+    // preserves TLS 1.3 session resumption and HTTP keep-alive connection pooling across requests.
+    private val lanTlsCache = ConcurrentHashMap<String, CachedLanTls>()
 
     /**
      * Automatically upgrades RFC-1918 private LAN `http://` URLs to `https://` so `pc_server` and
@@ -77,28 +89,32 @@ object LanTlsTrust {
         val h = host.trim().lowercase()
         if (!SecurityCrypto.isLoopbackOrPrivateLanHost(h)) return
 
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                val leaf = chain?.firstOrNull()
-                    ?: throw CertificateException("Empty server certificate chain")
-                if (!verifyOrPinLanCert(ctx, h, leaf)) {
-                    throw CertificateException("LAN server TLS certificate fingerprint mismatch for $h")
+        val cached = lanTlsCache.computeIfAbsent(h) { targetHost ->
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    val leaf = chain?.firstOrNull()
+                        ?: throw CertificateException("Empty server certificate chain")
+                    if (!verifyOrPinLanCert(ctx, targetHost, leaf)) {
+                        throw CertificateException("LAN server TLS certificate fingerprint mismatch for $targetHost")
+                    }
                 }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            val sslCtx = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(tm), SecureRandom())
+            }
+            val verifier = HostnameVerifier { hostname, session ->
+                val target = hostname.trim().lowercase()
+                if (!SecurityCrypto.isLoopbackOrPrivateLanHost(target)) return@HostnameVerifier false
+                val leaf = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull()
+                    ?: return@HostnameVerifier false
+                verifyOrPinLanCert(ctx, target, leaf)
+            }
+            CachedLanTls(sslCtx.socketFactory, verifier)
         }
-        val sslCtx = SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(tm), SecureRandom())
-        }
-        conn.sslSocketFactory = sslCtx.socketFactory
-        conn.setHostnameVerifier { hostname, session ->
-            val target = hostname.trim().lowercase()
-            if (!SecurityCrypto.isLoopbackOrPrivateLanHost(target)) return@setHostnameVerifier false
-            val leaf = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull()
-                ?: return@setHostnameVerifier false
-            verifyOrPinLanCert(ctx, target, leaf)
-        }
+        conn.sslSocketFactory = cached.socketFactory
+        conn.hostnameVerifier = cached.hostnameVerifier
     }
 
     /**
@@ -130,10 +146,14 @@ object LanTlsTrust {
 
     fun resetLanTlsPin(context: Context, urlOrHost: String) {
         val h = extractHost(urlOrHost).ifEmpty { urlOrHost.trim().lowercase() }
-        if (h.isNotEmpty()) SecureCredentialsStore.clearLanTlsPin(context, h)
+        if (h.isNotEmpty()) {
+            lanTlsCache.remove(h)
+            SecureCredentialsStore.clearLanTlsPin(context, h)
+        }
     }
 
     fun resetAllLanTlsPins(context: Context) {
+        lanTlsCache.clear()
         SecureCredentialsStore.clearAllLanTlsPins(context)
     }
 

@@ -71,8 +71,25 @@ fun PersonProfileScreen(
 
     BackHandler(enabled = true) { onBack() }
 
-    var profileData by remember(faceId) { mutableStateOf<PersonProfileData?>(null) }
-    var loadingInitial by remember(faceId) { mutableStateOf(true) }
+    // Frame-0 instant header seed from already-loaded cachedFaces + allEvents (eliminates full-screen skeleton flash!)
+    val initialProfileSeed = remember(faceId) {
+        cachedFaces.firstOrNull { it.id == faceId }?.let { seedFace ->
+            PersonProfileData(
+                face = seedFace,
+                samples = emptyList(),
+                suggestions = emptyList(),
+                stats = PersonAnalyticsEngine.computeVisitStats(
+                    faceId = seedFace.id,
+                    personName = seedFace.name,
+                    events = allEvents,
+                    nowEpochSec = nowEpochSec
+                )
+            )
+        }
+    }
+    var profileData by remember(faceId) { mutableStateOf(initialProfileSeed) }
+    var loadingInitial by remember(faceId) { mutableStateOf(initialProfileSeed == null) }
+    var samplesHydrated by remember(faceId) { mutableStateOf(false) }
     var reloadTick by remember(faceId) { mutableIntStateOf(0) }
 
     // Pagination for unlimited training samples (+24 per scroll step -> 0 OOM even with 500+ samples!)
@@ -101,6 +118,7 @@ fun PersonProfileScreen(
         )
         profileData = loaded
         loadingInitial = false
+        samplesHydrated = true
         if (loaded == null) {
             onToast("لم يعد هذا الملف الشخصي موجوداً")
             onBack()
@@ -225,7 +243,10 @@ fun PersonProfileScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = profileData?.let { "${it.face.role} • ${it.samples.size} عينة تدريب" } ?: "جاري تحميل الملف الشخصي...",
+                                text = profileData?.let {
+                                    val count = maxOf(it.samples.size, it.face.sampleCount)
+                                    "${it.face.role} • $count عينة تدريب"
+                                } ?: "جاري تحميل الملف الشخصي...",
                                 fontSize = 11.sp,
                                 color = p.textMuted,
                                 maxLines = 1,
@@ -281,7 +302,8 @@ fun PersonProfileScreen(
                         "دقة عالية — ستُعرض اللقطات الجديدة كاقتراحات اختيارية"
                     }
 
-                    CompositionLocalProvider(LocalScrollBusyProvider provides { listState.isScrollInProgress }) {
+                    val profileScrollBusyProvider = remember(listState) { { listState.isScrollInProgress } }
+                    CompositionLocalProvider(LocalScrollBusyProvider provides profileScrollBusyProvider) {
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
@@ -626,7 +648,7 @@ fun PersonProfileScreen(
                                                 Icon(AppIcons.Image, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(18.dp))
                                                 Column {
                                                     Text(
-                                                        text = "معرض عينات التدريب (${data.samples.size})",
+                                                        text = "معرض عينات التدريب (${maxOf(data.samples.size, face.sampleCount)})",
                                                         fontWeight = FontWeight.Bold,
                                                         fontSize = 14.sp,
                                                         color = p.textMain
@@ -670,7 +692,28 @@ fun PersonProfileScreen(
                             }
 
                             // 5) UNLIMITED 3-COLUMN ENCRYPTED TRAINING GALLERY ROWS (Progressive Pagination!)
-                            if (sampleRows.isEmpty()) {
+                            if (!samplesHydrated && sampleRows.isEmpty()) {
+                                item(key = "profile_samples_skeleton", contentType = "samples_skeleton") {
+                                    SkeletonContainer(
+                                        announcementAr = "جاري تحميل معرض عينات التدريب",
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            repeat(3) {
+                                                SkeletonBox(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .aspectRatio(0.92f),
+                                                    shape = RoundedCornerShape(14.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (sampleRows.isEmpty()) {
                                 item(key = "profile_samples_empty", contentType = "samples_empty") {
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
@@ -1306,7 +1349,7 @@ private fun TrainingSampleTile(
                         MediaThumbnail(
                             cfg = cfg,
                             url = fallbackAvatarUrl,
-                            blurEffect = true,
+                            blurEffect = false,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxSize()
                         )

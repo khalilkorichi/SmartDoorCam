@@ -24,6 +24,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,8 +44,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Dedicated Settings card for the Instant Incoming Doorbell Call experience:
@@ -72,18 +75,22 @@ internal fun SettingsDoorbellCallCard(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val pulsarStatus by TuyaPulsarClient.status.collectAsState()
-    var canUseFsi by remember {
-        mutableStateOf(FullScreenCallPermissionHelper.canUseFullScreenIntentLive(ctx))
-    }
+    var canUseFsi by remember { mutableStateOf(true) }
     var fsiBtnBusy by remember { mutableStateOf(false) }
     var simCallBusy by remember { mutableStateOf(false) }
 
-    // Always re-query live OS Full-Screen Intent grant on ON_RESUME (never rely on cached state!)
+    LaunchedEffect(ctx) {
+        canUseFsi = withContext(Dispatchers.IO) { FullScreenCallPermissionHelper.canUseFullScreenIntentLive(ctx) }
+    }
+
+    // Always re-query live OS Full-Screen Intent grant on ON_RESUME off Main Thread (never rely on cached state!)
     DisposableEffect(lifecycleOwner, ctx) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                canUseFsi = FullScreenCallPermissionHelper.canUseFullScreenIntentLive(ctx)
                 fsiBtnBusy = false
+                scope.launch {
+                    canUseFsi = withContext(Dispatchers.IO) { FullScreenCallPermissionHelper.canUseFullScreenIntentLive(ctx) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

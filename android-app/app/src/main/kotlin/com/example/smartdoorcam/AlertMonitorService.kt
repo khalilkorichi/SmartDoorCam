@@ -317,6 +317,9 @@ class AlertMonitorService : Service() {
         if (running.compareAndSet(false, true)) {
             val worker = thread(isDaemon = true, name = "SmartDoorMonitorLoop") {
                 val statePrefs = applicationContext.getSharedPreferences(MONITOR_PREFS, Context.MODE_PRIVATE)
+                val loopStartedAtMs = System.currentTimeMillis()
+                var sseFailureStreak = 0
+                TuyaAlarmSnapshotClient.init(applicationContext)
                 hydrateDedupStateIfNeeded()
 
                 while (running.get() && !Thread.currentThread().isInterrupted) {
@@ -365,10 +368,12 @@ class AlertMonitorService : Service() {
                                 releaseShortPollWakeLock()
                                 // Keep Tuya OAuth token warm in RAM (~0ms when valid; refreshes every ~118m) so instant
                                 // Pulsar motion/doorbell bursts skip the OAuth round-trip (~500ms faster first frame).
+                                // Stagger by 3.5s after service start to avoid racing MainActivity's initial health OAuth call!
                                 // Applies 10-minute backoff on auth/network failure so invalid creds or captive portals never spam quota!
                                 val netNow = NetworkStateMonitor.currentKind(applicationContext)
-                                if (creds.isConfigured() && cfg.pulsarInstantEnabled && netNow != NetworkKind.NONE) {
-                                    val nowMs = System.currentTimeMillis()
+                                val nowMs = System.currentTimeMillis()
+                                val pastStartupStagger = (nowMs - loopStartedAtMs) >= 3_500L
+                                if (pastStartupStagger && creds.isConfigured() && cfg.pulsarInstantEnabled && netNow != NetworkKind.NONE) {
                                     val credsSig = "${creds.endpoint}|${creds.accessId}|${creds.deviceId}".hashCode()
                                     val backoffExpired = (nowMs - lastOAuthPrewarmFailMs) >= 600_000L ||
                                         lastOAuthPrewarmNetKind != netNow ||
@@ -385,7 +390,8 @@ class AlertMonitorService : Service() {
                                     }
                                 }
                                 // Interruptible wait so enabling background AI or Pulsar fallback wakes the loop in <50ms!
-                                pollWakeSignal.tryAcquire(30_000L, TimeUnit.MILLISECONDS)
+                                val idleWaitMs = if (!pastStartupStagger) 4_000L else 60_000L
+                                pollWakeSignal.tryAcquire(idleWaitMs, TimeUnit.MILLISECONDS)
                                 continue
                             }
 
@@ -462,11 +468,26 @@ class AlertMonitorService : Service() {
                             TuyaPulsarClient.stop("وضع خادم الكمبيوتر المحلي نشط")
                             cancelWakeAlarm(applicationContext)
                             releaseShortPollWakeLock()
+                            val netKind = NetworkStateMonitor.currentKind(applicationContext)
+                            val targetHost = LanTlsTrust.extractHost(cfg.serverUrl)
+                            val isPrivateLanTarget = SecurityCrypto.isLoopbackOrPrivateLanHost(targetHost)
+                            val lanReachable = !isPrivateLanTarget || netKind == NetworkKind.WIFI || netKind == NetworkKind.OTHER
+                            if (netKind == NetworkKind.NONE || !lanReachable) {
+                                sseFailureStreak = 0
+                                pollWakeSignal.tryAcquire(
+                                    DataBudgetDecisions.computeSseBackoffMs(0, isLanReachableNetwork = false),
+                                    TimeUnit.MILLISECONDS
+                                )
+                                continue
+                            }
+                            var receivedAnyEvent = false
                             DoorApiClient.listenSseBlocking(
                                 cfg = cfg,
                                 isRunning = { running.get() && !Thread.currentThread().isInterrupted },
                                 onConnOpened = { conn -> activeSseConn.set(conn) }
                             ) { msg ->
+                                receivedAnyEvent = true
+                                sseFailureStreak = 0
                                 if (msg.optString("type") == "event") {
                                     val data = msg.optJSONObject("data") ?: return@listenSseBlocking
                                     handleIncomingSseEvent(data, cfg)
@@ -474,7 +495,9 @@ class AlertMonitorService : Service() {
                             }
                             activeSseConn.set(null)
                             if (!running.get()) break
-                            pollWakeSignal.tryAcquire(5_000L, TimeUnit.MILLISECONDS)
+                            if (!receivedAnyEvent) sseFailureStreak++
+                            val sseWaitMs = DataBudgetDecisions.computeSseBackoffMs(sseFailureStreak, isLanReachableNetwork = true)
+                            pollWakeSignal.tryAcquire(sseWaitMs, TimeUnit.MILLISECONDS)
                         }
                     } catch (_: InterruptedException) {
                         break

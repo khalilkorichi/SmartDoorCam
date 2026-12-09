@@ -17,14 +17,19 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.spec.SecretKeySpec
 
 data class LocalFaceRecord(
@@ -200,6 +205,89 @@ object LocalMediaStore {
     @Volatile
     private var cachedFaceRecords: List<LocalFaceRecord>? = null
 
+    /** Monotonic local mutation counter allowing zero-cost O(1) tab re-entry checks and cached recordings reuse. */
+    val dataVersion = AtomicLong(1L)
+
+    // Single immutable Pair reference prevents torn reads between version and recordings snapshot!
+    @Volatile
+    private var cachedRecordingsEntry: Pair<Long, List<RecordingItem>>? = null
+
+    private fun bumpDataVersion() {
+        dataVersion.incrementAndGet()
+    }
+
+    fun invalidateRecordingsCache() {
+        cachedRecordingsEntry = null
+    }
+
+    // Encrypted persistent disk thumbnail cache (cacheDir/thumb_cache/, 28 MB LRU cap):
+    // Keeps 0 KB network & 0 MediaMetadataRetriever re-decodes after process restart or TRIM_MEMORY_BACKGROUND!
+    private const val DISK_THUMB_MAX_BYTES = 28L * 1024L * 1024L
+    private val diskThumbWriteCounter = AtomicInteger(0)
+    private val diskThumbPruneLock = Any()
+
+    private fun diskThumbDir(ctx: Context): File = File(ctx.applicationContext.cacheDir, "thumb_cache").apply { mkdirs() }
+
+    private fun diskThumbFile(ctx: Context, key: String): File {
+        val hex = MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return File(diskThumbDir(ctx), "$hex.sdt")
+    }
+
+    fun readDiskThumb(ctx: Context, key: String): Bitmap? {
+        val f = diskThumbFile(ctx, key)
+        if (!f.exists() || !f.isFile || f.length() <= 0L) return null
+        val plain = readDecryptedBytes(ctx, f) ?: run {
+            runCatching { f.delete() }
+            return null
+        }
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+        val bmp = runCatching { BitmapFactory.decodeByteArray(plain, 0, plain.size, opts) }.getOrNull() ?: return null
+        val now = System.currentTimeMillis()
+        if (now - f.lastModified() > 60_000L) runCatching { f.setLastModified(now) }
+        putCachedThumb(key, bmp)
+        return bmp
+    }
+
+    fun writeDiskThumb(ctx: Context, key: String, bmp: Bitmap) {
+        if (bmp.isRecycled) return
+        runCatching {
+            val baos = ByteArrayOutputStream(16 * 1024)
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)) return@runCatching
+            val jpeg = baos.toByteArray()
+            if (jpeg.size < 100) return@runCatching
+            writeEncryptedBytes(ctx, diskThumbFile(ctx, key), jpeg)
+            if (diskThumbWriteCounter.incrementAndGet() % 20 == 0) {
+                pruneDiskThumbCacheLocked(ctx)
+            }
+        }
+    }
+
+    private fun pruneDiskThumbCacheLocked(ctx: Context) = synchronized(diskThumbPruneLock) {
+        val dir = diskThumbDir(ctx)
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: return@synchronized
+        var total = files.sumOf { it.length() }
+        if (total <= DISK_THUMB_MAX_BYTES) return@synchronized
+        val oldestFirst = files.sortedBy { it.lastModified() }
+        val targetBytes = (DISK_THUMB_MAX_BYTES * 8L) / 10L
+        for (f in oldestFirst) {
+            if (total <= targetBytes) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) total -= len
+        }
+    }
+
+    fun getCachedPreview(key: String): Bitmap? = synchronized(previewCache) {
+        previewCache.get(key)?.takeIf { !it.isRecycled }
+    }
+
+    fun putCachedPreview(key: String, bmp: Bitmap) {
+        if (!bmp.isRecycled) {
+            synchronized(previewCache) { previewCache.put(key, bmp) }
+        }
+    }
+
     fun getCachedThumb(key: String): Bitmap? = synchronized(thumbCache) {
         thumbCache.get(key)?.takeIf { !it.isRecycled }
     }
@@ -208,12 +296,13 @@ object LocalMediaStore {
 
     fun putCachedThumb(key: String, bmp: Bitmap, isBlank: Boolean? = null) {
         if (!bmp.isRecycled) {
+            if (thumbBlankCache.size > 2048) thumbBlankCache.clear()
             thumbBlankCache[key] = isBlank ?: isBlankBlackBitmap(bmp)
             synchronized(thumbCache) { thumbCache.put(key, bmp) }
         }
     }
 
-    fun invalidateThumb(key: String) {
+    fun invalidateThumb(key: String, ctx: Context? = null) {
         thumbBlankCache.remove(key)
         synchronized(thumbCache) {
             thumbCache.remove(key)
@@ -223,19 +312,24 @@ object LocalMediaStore {
             previewCache.remove(key)
             previewCache.snapshot().keys.filter { it.startsWith("$key@") }.forEach { previewCache.remove(it) }
         }
+        if (ctx != null) {
+            runCatching { diskThumbFile(ctx, key).delete() }
+        }
     }
 
     /** Evicts bitmap caches proportionally when Android reports memory pressure or UI hidden. */
     @Suppress("DEPRECATION")
     fun trimMemory(level: Int) {
         synchronized(previewCache) { previewCache.evictAll() }
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         ) {
             synchronized(thumbCache) { thumbCache.evictAll() }
-            thumbBlankCache.clear()
         } else {
-            synchronized(thumbCache) { thumbCache.trimToSize(thumbCache.maxSize() / 2) }
+            // Keep warm subset in RAM across app switching (TRIM_MEMORY_UI_HIDDEN / BACKGROUND);
+            // persistent diskThumbDir covers any evicted entries with 0 KB network!
+            synchronized(thumbCache) { thumbCache.trimToSize((thumbCache.maxSize() / 3).coerceAtLeast(1024)) }
         }
     }
 
@@ -366,6 +460,7 @@ object LocalMediaStore {
         for ((k, v) in updated) obj.put(k, v)
         writeEncryptedText(ctx, mediaTitlesFile(ctx), obj.toString())
         cachedMediaTitles = updated
+        bumpDataVersion()
         true to if (clean.isBlank()) "تمت استعادة الاسم الافتراضي" else "تم تغيير الاسم إلى «$clean»"
     }
 
@@ -378,6 +473,7 @@ object LocalMediaStore {
         for ((k, v) in updated) obj.put(k, v)
         writeEncryptedText(ctx, mediaTitlesFile(ctx), obj.toString())
         cachedMediaTitles = updated
+        bumpDataVersion()
     }
 
     // --- HARDWARE-KEYSTORE-BACKED AES-256-GCM AT-REST FILE I/O (<0.3ms via RAM-cached DEK) ---
@@ -493,6 +589,7 @@ object LocalMediaStore {
                 tmpEnc.copyTo(file, overwrite = true)
                 tmpEnc.delete()
             }
+            bumpDataVersion()
             plainSize
         } catch (_: Exception) {
             runCatching { tmpEnc.delete() }
@@ -544,6 +641,7 @@ object LocalMediaStore {
         val fname = "${prefix}_${fileStamp()}_${(System.currentTimeMillis() % 1000).toString().padStart(3, '0')}.jpg"
         val out = File(snapshotsDir(ctx), fname)
         writeEncryptedBytes(ctx, out, jpegBytes)
+        bumpDataVersion()
         return fname to "/media/snapshots/$fname"
     }
 
@@ -562,6 +660,7 @@ object LocalMediaStore {
                 tmpEnc.copyTo(dst, overwrite = true)
                 tmpEnc.delete()
             }
+            bumpDataVersion()
             Triple(fname, "/media/recordings/$fname", plainSize)
         } finally {
             if (tmpPlain.exists()) runCatching { tmpPlain.delete() }
@@ -570,6 +669,11 @@ object LocalMediaStore {
     }
 
     fun listRecordings(ctx: Context): List<RecordingItem> {
+        val ver = dataVersion.get()
+        val cached = cachedRecordingsEntry
+        if (cached != null && cached.first == ver) {
+            return cached.second
+        }
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         val titles = getMediaTitles(ctx)
         val mediaTags = getMediaPersonTags(ctx)
@@ -629,7 +733,9 @@ object LocalMediaStore {
                 )
             }
         }
-        return out.sortedByDescending { it.modifiedUnix }.take(1000)
+        val result = out.sortedByDescending { it.modifiedUnix }.take(1000)
+        cachedRecordingsEntry = ver to result
+        return result
     }
 
     private fun splitMediaPath(relativeUrl: String): Pair<String, String>? {
@@ -667,12 +773,13 @@ object LocalMediaStore {
     fun deleteMedia(ctx: Context, relativeUrl: String): Boolean {
         val (folder, fname) = splitMediaPath(relativeUrl) ?: return false
         val f = resolveMediaFile(ctx, folder, fname) ?: return false
-        invalidateThumb(relativeUrl)
+        invalidateThumb(relativeUrl, ctx)
         sdcvPlainLenCache.remove(f.absolutePath)
         val deleted = f.delete()
         if (deleted) {
             removeMediaTitle(ctx, relativeUrl)
             removeMediaPersonTag(ctx, relativeUrl)
+            bumpDataVersion()
         }
         return deleted
     }
@@ -682,12 +789,13 @@ object LocalMediaStore {
         val allFiles = mutableListOf<Pair<String, File>>()
         fun deleteAndPurge(folder: String, f: File): Boolean {
             val relUrl = "/media/$folder/${f.name}"
-            invalidateThumb(relUrl)
+            invalidateThumb(relUrl, ctx)
             sdcvPlainLenCache.remove(f.absolutePath)
             val ok = runCatching { f.delete() }.getOrDefault(false)
             if (ok) {
                 runCatching { removeMediaTitle(ctx, relUrl) }
                 runCatching { removeMediaPersonTag(ctx, relUrl) }
+                bumpDataVersion()
             }
             return ok
         }
@@ -900,20 +1008,23 @@ object LocalMediaStore {
     }
 
     /**
-     * Seekable AES-256-GCM MediaDataSource with a 2-chunk LRU cache & reusable Cipher instance.
-     * Eliminates 50-100+ MB of redundant MP4 header/moov re-decryption on every video open/seek!
+     * Seekable AES-256-GCM MediaDataSource with a 16-chunk (1 MB) LRU cache, reusable encrypted scratch buffer,
+     * reusable Cipher instance, and synchronized close/readAt lifecycle (zero GC churn & zero close race!).
      */
     private class EncryptedVideoMediaDataSource(
         private val dek: SecretKeySpec,
         file: File
-    ) : MediaDataSource() {
+    ) : MediaDataSource(), AbortableMediaDataSource {
         private val raf: RandomAccessFile
         private val hdr: SecurityCrypto.SeekableVideoHeader
         private val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-        private var slot0Idx: Long = -1L
-        private var slot0Data: ByteArray? = null
-        private var slot1Idx: Long = -1L
-        private var slot1Data: ByteArray? = null
+        private val closed = AtomicBoolean(false)
+        private val encScratch: ByteArray
+        private val maxCachedChunks = 16
+        private val chunkLru = object : LinkedHashMap<Long, ByteArray>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
+                size > maxCachedChunks
+        }
 
         init {
             val opened = RandomAccessFile(file, "r")
@@ -921,6 +1032,7 @@ object LocalMediaStore {
                 hdr = SecurityCrypto.readSeekableVideoHeader(opened)
                     ?: throw IllegalStateException("Not an SDCV1 encrypted video")
                 raf = opened
+                encScratch = ByteArray(hdr.chunkSize + SecurityCrypto.SDCV1_TAG_SIZE)
             } catch (e: Exception) {
                 runCatching { opened.close() }
                 throw e
@@ -929,31 +1041,35 @@ object LocalMediaStore {
 
         override fun getSize(): Long = hdr.plainSize
 
-        private fun getDecryptedChunk(chunkIdx: Long): ByteArray {
-            if (chunkIdx == slot0Idx && slot0Data != null) return slot0Data!!
-            if (chunkIdx == slot1Idx && slot1Data != null) {
-                // Promote slot1 -> slot0 (2-entry LRU)
-                val tmpIdx = slot0Idx; val tmpData = slot0Data
-                slot0Idx = slot1Idx; slot0Data = slot1Data
-                slot1Idx = tmpIdx; slot1Data = tmpData
-                return slot0Data!!
-            }
-            val plain = SecurityCrypto.decryptSeekableVideoChunk(dek, hdr, raf, chunkIdx, cipher)
-            slot1Idx = slot0Idx; slot1Data = slot0Data
-            slot0Idx = chunkIdx; slot0Data = plain
+        override fun abortActiveIo() {
+            closed.set(true)
+        }
+
+        private fun getDecryptedChunkLocked(chunkIdx: Long): ByteArray {
+            chunkLru[chunkIdx]?.let { return it }
+            val plain = SecurityCrypto.decryptSeekableVideoChunk(
+                dek = dek,
+                hdr = hdr,
+                raf = raf,
+                chunkIdx = chunkIdx,
+                cipher = cipher,
+                encScratch = encScratch
+            )
+            chunkLru[chunkIdx] = plain
             return plain
         }
 
         @Synchronized
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (position < 0L || position >= hdr.plainSize || size <= 0) return -1
+            if (closed.get() || position < 0L || position >= hdr.plainSize || size <= 0) return -1
             val toCopyTotal = minOf(size.toLong(), hdr.plainSize - position).toInt()
             var copied = 0
             var curPos = position
             while (copied < toCopyTotal) {
+                if (closed.get()) return -1
                 val chunkIdx = curPos / hdr.chunkSize.toLong()
                 val inChunkOff = (curPos % hdr.chunkSize.toLong()).toInt()
-                val plainChunk = getDecryptedChunk(chunkIdx)
+                val plainChunk = getDecryptedChunkLocked(chunkIdx)
                 val avail = plainChunk.size - inChunkOff
                 val step = minOf(avail, toCopyTotal - copied)
                 System.arraycopy(plainChunk, inChunkOff, buffer, offset + copied, step)
@@ -963,11 +1079,12 @@ object LocalMediaStore {
             return copied
         }
 
+        @Synchronized
         override fun close() {
-            slot0Data = null
-            slot1Data = null
-            slot0Idx = -1L
-            slot1Idx = -1L
+            if (!closed.compareAndSet(false, true)) {
+                // abortActiveIo() may have already flipped closed=true; still clear & close RAF once
+            }
+            chunkLru.clear()
             runCatching { raf.close() }
         }
     }
@@ -992,23 +1109,20 @@ object LocalMediaStore {
     }
 
     fun extractBestVideoFrame(retriever: MediaMetadataRetriever): Bitmap? {
-        val probes = listOf(
-            1_000_000L to MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            500_000L to MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            2_000_000L to MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            0L to MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-            500_000L to MediaMetadataRetriever.OPTION_CLOSEST
-        )
+        // 3 fast keyframe-aligned probes (matches our 1s H.264 GOP interval without expensive OPTION_CLOSEST full-GOP decodes)
+        val probes = longArrayOf(1_000_000L, 0L, 2_000_000L)
         var fallbackDark: Bitmap? = null
-        for ((tsUs, opt) in probes) {
-            val frame = runCatching { retriever.getFrameAtTime(tsUs, opt) }.getOrNull() ?: continue
+        for (tsUs in probes) {
+            val frame = runCatching {
+                retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }.getOrNull() ?: continue
             if (!isBlankBlackBitmap(frame)) {
                 fallbackDark?.recycle()
                 return frame
             }
             if (fallbackDark == null) fallbackDark = frame else frame.recycle()
         }
-        return fallbackDark ?: runCatching { retriever.frameAtTime }.getOrNull()
+        return fallbackDark
     }
 
     /**
@@ -1237,6 +1351,7 @@ object LocalMediaStore {
         }
         writeEncryptedText(ctx, eventsFile(ctx), arr.toString())
         cachedEvents = list.toList()
+        bumpDataVersion()
     }
 
     // --- LOCAL SETTINGS (SAME SCHEMA AS WINDOWS settings.json!) ---
@@ -1342,6 +1457,7 @@ object LocalMediaStore {
     fun saveSettings(ctx: Context, cfg: JSONObject) = synchronized(ioLock) {
         writeEncryptedText(ctx, settingsFile(ctx), cfg.toString())
         cachedSettingsJson = cfg
+        bumpDataVersion()
         // Mirror door_close flags into encrypted credentials store too
         val dc = cfg.optJSONObject("door_close")
         if (dc != null) {
@@ -1387,6 +1503,7 @@ object LocalMediaStore {
         for (r in list) arr.put(r.toJson(includeEmbedding = true))
         writeEncryptedText(ctx, facesFile(ctx), arr.toString())
         cachedFaceRecords = list.toList()
+        bumpDataVersion()
     }
 
     fun getActiveFaces(ctx: Context): List<FaceItem> {
@@ -1494,6 +1611,7 @@ object LocalMediaStore {
         }
         writeEncryptedText(ctx, mediaFacesFile(ctx), obj.toString())
         cachedMediaPersonTags = map
+        bumpDataVersion()
     }
 
     // --- UNLIMITED PER-PERSON ENCRYPTED SAMPLE STORE (`face_samples/<faceId>/`) ---
@@ -1574,6 +1692,7 @@ object LocalMediaStore {
         for (s in samples) arr.put(serializeSample(s))
         writeEncryptedText(ctx, samplesIndexFile(ctx, faceId), arr.toString())
         cachedSamplesByFace[faceId] = samples.toList()
+        bumpDataVersion()
     }
 
     /**
@@ -1970,6 +2089,7 @@ object LocalMediaStore {
         }
         writeEncryptedText(ctx, suggestionsIndexFile(ctx), arr.toString())
         cachedSuggestions = list.toList()
+        bumpDataVersion()
     }
 
     fun addLearningSuggestion(

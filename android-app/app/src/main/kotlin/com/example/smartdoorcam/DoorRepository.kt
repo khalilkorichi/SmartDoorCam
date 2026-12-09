@@ -5,8 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -44,6 +50,51 @@ data class FaceBatchImportSummary(
  */
 object DoorRepository {
 
+    private val healthCache = TtlValueCache<String, HealthStatus>(defaultTtlMs = 25_000L, maxEntries = 8)
+    private val healthCoalescer = InFlightCoalescer<String, HealthStatus>()
+    private val thumbCoalescer = InFlightCoalescer<String, Bitmap?>()
+    private val thumbNegativeCache = NegativeResultCache<String>(ttlMs = 5L * 60L * 1_000L, maxEntries = 512)
+    private val videoAbortScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var videoDiskCacheRef: SparseDiskVideoCache? = null
+
+    private fun remoteVideoCache(ctx: Context): SparseDiskVideoCache {
+        return videoDiskCacheRef ?: synchronized(this) {
+            videoDiskCacheRef ?: SparseDiskVideoCache(
+                rootDir = java.io.File(ctx.applicationContext.cacheDir, "video_cache")
+            ).also { videoDiskCacheRef = it }
+        }
+    }
+
+    private fun remoteVideoCacheKey(cfg: ServerConfig, relativeUrl: String): String =
+        "${cfg.serverUrl.trim()}|${relativeUrl.substringBefore('?').trim()}"
+
+    /** Scopes RAM/disk thumbnail keys by server URL in `pc_server` mode so local and remote URLs never collide. */
+    fun thumbnailCacheKey(cfg: ServerConfig, relativeUrl: String): String {
+        val normUrl = relativeUrl.substringBefore('?').trim()
+        return if (usesDirectCloud(cfg)) normUrl else "r:${cfg.serverUrl.trim()}:$normUrl"
+    }
+
+    /** Clears transient TTL & negative caches on explicit user manual refresh. */
+    fun clearTransientCaches() {
+        healthCache.clear()
+        thumbNegativeCache.clear()
+    }
+
+    fun invalidateThumbnailNegativeCache(relativeUrl: String, cfg: ServerConfig? = null) {
+        val normUrl = relativeUrl.substringBefore('?').trim()
+        if (normUrl.isNotBlank()) {
+            thumbNegativeCache.clearKey("d:p:$normUrl")
+            thumbNegativeCache.clearKey("d:v:$normUrl")
+            if (cfg != null && !usesDirectCloud(cfg)) {
+                val hostPrefix = "r:${cfg.serverUrl.trim()}"
+                thumbNegativeCache.clearKey("$hostPrefix:p:$normUrl")
+                thumbNegativeCache.clearKey("$hostPrefix:v:$normUrl")
+            }
+        }
+    }
+
     fun usesDirectCloud(cfg: ServerConfig): Boolean = cfg.operationMode != "pc_server"
 
     fun usesLocalBridgeForPlayer(cfg: ServerConfig): Boolean =
@@ -65,47 +116,84 @@ object DoorRepository {
         }
     }
 
-    suspend fun getHealth(ctx: Context, cfg: ServerConfig): HealthStatus = withContext(Dispatchers.IO) {
-        if (!usesDirectCloud(cfg)) {
-            return@withContext DoorApiClient.getHealth(cfg)
+    suspend fun getHealth(
+        ctx: Context,
+        cfg: ServerConfig,
+        forceRefresh: Boolean = false
+    ): HealthStatus = withContext(Dispatchers.IO) {
+        val direct = usesDirectCloud(cfg)
+        val creds = if (direct) SecureCredentialsStore.load(ctx) else null
+        val cacheKey = if (direct) {
+            val c = creds!!
+            "direct:${c.endpoint.trim()}|${c.accessId.trim()}|${c.deviceId.trim()}"
+        } else {
+            "pc:${cfg.serverUrl.trim()}"
         }
-        val creds = SecureCredentialsStore.load(ctx)
-        if (!creds.isConfigured()) {
-            return@withContext HealthStatus(
-                ok = false, deviceOnline = false, sdFreeGb = 0.0, sdTotalGb = 0.0,
-                motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = false,
-                aiOnline = FaceAiEngine.isReady(), liveFramesFresh = false, suspiciousActive = false,
-                suspiciousReason = "", recordingActive = OnDeviceVisionEngine.isRecordingActive(),
-                error = "أكمل بيانات ربط الكاميرا في الإعدادات"
-            )
+        if (!forceRefresh) {
+            healthCache.get(cacheKey)?.let { cached ->
+                if (!direct) return@withContext cached
+                val ov = OnDeviceVisionEngine.overlayState.value
+                return@withContext cached.copy(
+                    aiOnline = ov.aiReady || FaceAiEngine.isReady(),
+                    suspiciousActive = ov.suspiciousActive,
+                    suspiciousReason = ov.suspiciousReason,
+                    recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive()
+                )
+            }
         }
-        val ov = OnDeviceVisionEngine.overlayState.value
-        try {
-            val summary = TuyaCloudClient.getDeviceSummarySync(creds)
-            HealthStatus(
-                ok = true,
-                deviceOnline = summary.online,
-                sdFreeGb = summary.sdFreeGb,
-                sdTotalGb = summary.sdTotalGb,
-                motionSwitch = summary.motionSwitch,
-                recordSwitch = summary.recordSwitch,
-                basicFlip = summary.basicFlip,
-                basicOsd = summary.basicOsd,
-                doorCloseEnabled = creds.doorCloseEnabled,
-                aiOnline = ov.aiReady || FaceAiEngine.isReady(),
-                liveFramesFresh = false,
-                suspiciousActive = ov.suspiciousActive,
-                suspiciousReason = ov.suspiciousReason,
-                recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive()
-            )
-        } catch (e: Exception) {
-            HealthStatus(
-                ok = false, deviceOnline = false, sdFreeGb = 0.0, sdTotalGb = 0.0,
-                motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = creds.doorCloseEnabled,
-                aiOnline = ov.aiReady, liveFramesFresh = false, suspiciousActive = ov.suspiciousActive,
-                suspiciousReason = ov.suspiciousReason, recordingActive = ov.recordingActive,
-                error = e.message ?: "تعذر الاتصال بالكاميرا"
-            )
+        suspend fun fetchFreshHealth(): HealthStatus {
+            val fresh = if (!direct) {
+                DoorApiClient.getHealth(cfg)
+            } else {
+                val c = creds!!
+                if (!c.isConfigured()) {
+                    return HealthStatus(
+                        ok = false, deviceOnline = false, sdFreeGb = 0.0, sdTotalGb = 0.0,
+                        motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = false,
+                        aiOnline = FaceAiEngine.isReady(), liveFramesFresh = false, suspiciousActive = false,
+                        suspiciousReason = "", recordingActive = OnDeviceVisionEngine.isRecordingActive(),
+                        error = "أكمل بيانات ربط الكاميرا في الإعدادات"
+                    )
+                }
+                val ov = OnDeviceVisionEngine.overlayState.value
+                try {
+                    val summary = TuyaCloudClient.getDeviceSummarySync(c)
+                    HealthStatus(
+                        ok = true,
+                        deviceOnline = summary.online,
+                        sdFreeGb = summary.sdFreeGb,
+                        sdTotalGb = summary.sdTotalGb,
+                        motionSwitch = summary.motionSwitch,
+                        recordSwitch = summary.recordSwitch,
+                        basicFlip = summary.basicFlip,
+                        basicOsd = summary.basicOsd,
+                        doorCloseEnabled = c.doorCloseEnabled,
+                        aiOnline = ov.aiReady || FaceAiEngine.isReady(),
+                        liveFramesFresh = false,
+                        suspiciousActive = ov.suspiciousActive,
+                        suspiciousReason = ov.suspiciousReason,
+                        recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive()
+                    )
+                } catch (e: Exception) {
+                    HealthStatus(
+                        ok = false, deviceOnline = false, sdFreeGb = 0.0, sdTotalGb = 0.0,
+                        motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = c.doorCloseEnabled,
+                        aiOnline = ov.aiReady, liveFramesFresh = false, suspiciousActive = ov.suspiciousActive,
+                        suspiciousReason = ov.suspiciousReason, recordingActive = ov.recordingActive,
+                        error = e.message ?: "تعذر الاتصال بالكاميرا"
+                    )
+                }
+            }
+            if (fresh.ok) {
+                healthCache.put(cacheKey, fresh, ttlMs = if (direct) 25_000L else 10_000L)
+            }
+            return fresh
+        }
+        // Manual / post-credential forceRefresh bypasses in-flight coalescing so it never joins a stale request.
+        if (forceRefresh) {
+            fetchFreshHealth()
+        } else {
+            healthCoalescer.coalesce(cacheKey) { fetchFreshHealth() }
         }
     }
 
@@ -783,7 +871,7 @@ object DoorRepository {
         result
     }
 
-    /** Loads complete Person Profile (face metadata + unlimited encrypted samples + suggestions + visit analytics) off-main-thread. */
+    /** Loads complete Person Profile (face metadata + unlimited encrypted samples + suggestions + visit analytics) in parallel off-main-thread. */
     suspend fun loadPersonProfileData(
         ctx: Context,
         cfg: ServerConfig,
@@ -791,29 +879,32 @@ object DoorRepository {
         cachedFaces: List<FaceItem>,
         allEvents: List<DoorEventItem>,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L
-    ): PersonProfileData? = withContext(Dispatchers.Default) {
-        val freshFace = if (usesDirectCloud(cfg)) {
-            withContext(Dispatchers.IO) { LocalMediaStore.getActiveFaces(ctx).firstOrNull { it.id == faceId } }
-        } else {
-            cachedFaces.firstOrNull { it.id == faceId }
-        } ?: cachedFaces.firstOrNull { it.id == faceId } ?: return@withContext null
+    ): PersonProfileData? = coroutineScope {
+        val direct = usesDirectCloud(cfg)
+        val cachedFallback = cachedFaces.firstOrNull { it.id == faceId }
+        val faceDef = async(Dispatchers.IO) {
+            if (direct) LocalMediaStore.getActiveFaces(ctx).firstOrNull { it.id == faceId } ?: cachedFallback
+            else cachedFallback
+        }
+        val samplesDef = async(Dispatchers.IO) {
+            if (direct) LocalMediaStore.listFaceSamples(ctx, faceId) else emptyList()
+        }
+        val suggestionsDef = async(Dispatchers.IO) {
+            if (direct) LocalMediaStore.listLearningSuggestions(ctx, faceId) else emptyList()
+        }
 
-        val samples = if (usesDirectCloud(cfg)) {
-            withContext(Dispatchers.IO) { LocalMediaStore.listFaceSamples(ctx, faceId) }
-        } else {
-            emptyList()
+        val freshFace = faceDef.await() ?: return@coroutineScope null
+        val statsDef = async(Dispatchers.Default) {
+            PersonAnalyticsEngine.computeVisitStats(
+                faceId = freshFace.id,
+                personName = freshFace.name,
+                events = allEvents,
+                nowEpochSec = nowEpochSec
+            )
         }
-        val suggestions = if (usesDirectCloud(cfg)) {
-            withContext(Dispatchers.IO) { LocalMediaStore.listLearningSuggestions(ctx, faceId) }
-        } else {
-            emptyList()
-        }
-        val stats = PersonAnalyticsEngine.computeVisitStats(
-            faceId = freshFace.id,
-            personName = freshFace.name,
-            events = allEvents,
-            nowEpochSec = nowEpochSec
-        )
+        val samples = samplesDef.await()
+        val suggestions = suggestionsDef.await()
+        val stats = statsDef.await()
         PersonProfileData(
             face = freshFace.copy(
                 sampleCount = maxOf(freshFace.sampleCount, samples.size),
@@ -875,25 +966,47 @@ object DoorRepository {
     }
 
     suspend fun fetchBitmap(ctx: Context, cfg: ServerConfig, relativeUrl: String): Bitmap? = withContext(Dispatchers.IO) {
-        if (usesDirectCloud(cfg)) LocalMediaStore.loadLocalBitmap(ctx, relativeUrl)
-        else DoorApiClient.fetchBitmap(cfg, relativeUrl)
+        if (usesDirectCloud(cfg)) {
+            LocalMediaStore.loadLocalBitmap(ctx, relativeUrl)
+        } else {
+            val normUrl = relativeUrl.substringBefore('?').trim()
+            if (normUrl.isBlank()) return@withContext null
+            val key = "pc:${cfg.serverUrl.trim()}:$normUrl@1440"
+            LocalMediaStore.getCachedPreview(key)?.let { return@withContext it }
+            val bmp = DoorApiClient.fetchBitmap(cfg, normUrl)
+            if (bmp != null) LocalMediaStore.putCachedPreview(key, bmp)
+            bmp
+        }
     }
 
     suspend fun deleteMedia(ctx: Context, cfg: ServerConfig, relativeUrl: String): Boolean = withContext(Dispatchers.IO) {
         val ok = if (usesDirectCloud(cfg)) LocalMediaStore.deleteMedia(ctx, relativeUrl)
         else DoorApiClient.deleteRecording(cfg, relativeUrl)
-        if (ok) LocalMediaStore.removeMediaTitle(ctx, relativeUrl)
+        if (ok) {
+            LocalMediaStore.removeMediaTitle(ctx, relativeUrl)
+            if (!usesDirectCloud(cfg)) {
+                remoteVideoCache(ctx).invalidate(remoteVideoCacheKey(cfg, relativeUrl))
+                LocalMediaStore.invalidateThumb(thumbnailCacheKey(cfg, relativeUrl), ctx)
+                invalidateThumbnailNegativeCache(relativeUrl, cfg)
+            }
+        }
         ok
     }
 
     suspend fun deleteMediaBatch(ctx: Context, cfg: ServerConfig, urls: Collection<String>): Pair<Int, Int> = withContext(Dispatchers.IO) {
         var okCount = 0
         var failCount = 0
+        val direct = usesDirectCloud(cfg)
         for (u in urls) {
-            val ok = if (usesDirectCloud(cfg)) LocalMediaStore.deleteMedia(ctx, u)
+            val ok = if (direct) LocalMediaStore.deleteMedia(ctx, u)
             else DoorApiClient.deleteRecording(cfg, u)
             if (ok) {
                 LocalMediaStore.removeMediaTitle(ctx, u)
+                if (!direct) {
+                    remoteVideoCache(ctx).invalidate(remoteVideoCacheKey(cfg, u))
+                    LocalMediaStore.invalidateThumb(thumbnailCacheKey(cfg, u), ctx)
+                    invalidateThumbnailNegativeCache(u, cfg)
+                }
                 okCount++
             } else {
                 failCount++
@@ -936,7 +1049,16 @@ object DoorRepository {
             val file: java.io.File? = if (usesDirectCloud(cfg)) {
                 LocalMediaStore.prepareShareTempFile(appCtx, item.url, isVid)
             } else {
-                try {
+                val pinnedCached = if (isVid) {
+                    remoteVideoCache(appCtx).openCompleteFilePinned(remoteVideoCacheKey(cfg, item.url))
+                } else null
+                if (pinnedCached != null) {
+                    pinnedCached.use { pinned ->
+                        val ext = item.filename.substringAfterLast('.', "mp4")
+                        val outFile = java.io.File(sDir, "share_${System.currentTimeMillis()}_${uris.size}.$ext")
+                        runCatching { pinned.file.copyTo(outFile, overwrite = true); outFile }.getOrNull()
+                    }
+                } else try {
                     val conn = DoorApiClient.openMediaStreamConn(cfg, item.url, "GET", timeoutMs = 15_000)
                     try {
                         if (conn.responseCode !in 200..299) null
@@ -981,9 +1103,14 @@ object DoorRepository {
             else -> "image/jpeg"
         }
         try {
-            val conn = DoorApiClient.openMediaStreamConn(cfg, relativeUrl, "GET", timeoutMs = 15_000)
+            val pinnedVideo = if (isVideo) {
+                remoteVideoCache(ctx).openCompleteFilePinned(remoteVideoCacheKey(cfg, relativeUrl))
+            } else null
+            val conn = if (pinnedVideo == null) {
+                DoorApiClient.openMediaStreamConn(cfg, relativeUrl, "GET", timeoutMs = 15_000)
+            } else null
             try {
-                if (conn.responseCode !in 200..299) {
+                if (conn != null && conn.responseCode !in 200..299) {
                     return@withContext false to "تعذر تنزيل الملف من الخادم (${conn.responseCode})"
                 }
                 val resolver = ctx.applicationContext.contentResolver
@@ -1009,7 +1136,11 @@ object DoorRepository {
                     ?: return@withContext false to "تعذر إنشاء الملف في معرض الهاتف"
                 try {
                     resolver.openOutputStream(itemUri)?.use { out ->
-                        conn.inputStream.use { inp -> inp.copyTo(out, 65536) }
+                        if (pinnedVideo != null) {
+                            pinnedVideo.file.inputStream().use { inp -> inp.copyTo(out, 65536) }
+                        } else {
+                            conn!!.inputStream.use { inp -> inp.copyTo(out, 65536) }
+                        }
                     } ?: throw IllegalStateException("تعذر فتح ملف المعرض للكتابة")
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                         val done = android.content.ContentValues().apply {
@@ -1026,7 +1157,8 @@ object DoorRepository {
                     false to (e.message ?: "تعذر حفظ الملف في المعرض")
                 }
             } finally {
-                conn.disconnect()
+                runCatching { pinnedVideo?.close() }
+                conn?.disconnect()
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
@@ -1036,93 +1168,230 @@ object DoorRepository {
     }
 
     /**
-     * Custom MediaDataSource for MediaMetadataRetriever over self-signed TOFU-pinned LAN HTTPS (`pc_server` mode).
-     * Bypasses Stagefright's default truststore so encrypted Windows SDCV1 videos show crisp thumbnails on Android!
+     * Sparse disk-cached `MediaDataSource` for self-signed TOFU-pinned LAN HTTPS (`pc_server` mode).
+     * - Persists aligned 256 KB chunks into `cacheDir/video_cache/` (80 MB LRU) so looping, scrubbing,
+     *   reopening, exporting, and sharing consume 0 extra KB!
+     * - Never buffers unbounded `200 OK` responses into RAM (streams directly to disk with 64 MB cap).
+     * - Implements `AbortableMediaDataSource` so dismissing the player aborts any blocked socket in <5ms!
      */
     private class RemoteLanVideoMediaDataSource(
+        private val diskCache: SparseDiskVideoCache,
+        private val cacheKey: String,
         private val cfg: ServerConfig,
         private val relativeUrl: String
-    ) : android.media.MediaDataSource() {
-        private var cachedTotalSize: Long = -2L
-        private var windowStart: Long = -1L
-        private var windowBytes: ByteArray = ByteArray(0)
-        private val windowChunkSize = 262_144L // 256 KB read-ahead window
+    ) : android.media.MediaDataSource(), AbortableMediaDataSource {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val activeConns = mutableSetOf<java.net.HttpURLConnection>()
+        private val stateLock = Any()
+        private val networkLock = Any()
 
-        override fun getSize(): Long {
-            if (cachedTotalSize != -2L) return cachedTotalSize
-            cachedTotalSize = try {
-                val conn = DoorApiClient.openMediaStreamConn(cfg, relativeUrl, "HEAD", timeoutMs = 5000)
-                try {
-                    if (conn.responseCode in 200..299) {
-                        val cl = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
-                        cl
-                    } else -1L
-                } finally {
-                    conn.disconnect()
-                }
-            } catch (_: Exception) {
-                -1L
+        @Volatile
+        private var cachedTotalSize: Long = -2L
+        @Volatile
+        private var diskHandle: SparseDiskVideoCache.EntryHandle? = null
+
+        private val chunkSize = SparseDiskVideoCache.DEFAULT_CHUNK_SIZE
+        // Small 1-chunk RAM mirror for hot sequential reads without extra syscalls
+        private var ramChunkIdx: Int = -1
+        private var ramChunkBytes: ByteArray? = null
+
+        /** Non-blocking Main-Thread-safe abort: flips closed flag synchronously and disconnects sockets on Dispatchers.IO. */
+        override fun abortActiveIo() {
+            closed.set(true)
+            val snapshot = synchronized(activeConns) {
+                if (activeConns.isEmpty()) emptyList()
+                else activeConns.toList().also { activeConns.clear() }
             }
-            return cachedTotalSize
+            if (snapshot.isNotEmpty()) {
+                videoAbortScope.launch {
+                    snapshot.forEach { conn -> runCatching { conn.disconnect() } }
+                }
+            }
         }
 
-        @Synchronized
-        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (size <= 0) return 0
-            val total = getSize()
-            if (total > 0L && position >= total) return -1
-
-            // Serve from cached read-ahead window if covered
-            if (windowStart >= 0L && position >= windowStart && position < windowStart + windowBytes.size) {
-                val relOff = (position - windowStart).toInt()
-                val avail = minOf(size, windowBytes.size - relOff)
-                if (avail > 0) {
-                    System.arraycopy(windowBytes, relOff, buffer, offset, avail)
-                    return avail
-                }
+        private fun registerActiveConn(conn: java.net.HttpURLConnection): Boolean {
+            synchronized(activeConns) {
+                if (closed.get()) return false
+                activeConns.add(conn)
+                return true
             }
+        }
 
-            val fetchLen = maxOf(size.toLong(), windowChunkSize)
-            val endExclusive = if (total > 0L) minOf(total, position + fetchLen) else (position + fetchLen)
-            val endInclusive = (endExclusive - 1L).coerceAtLeast(position)
-            return try {
-                val conn = DoorApiClient.openMediaStreamConn(
-                    cfg, relativeUrl, "GET",
-                    rangeHeader = "bytes=$position-$endInclusive",
-                    timeoutMs = 6000
-                )
-                try {
-                    val code = conn.responseCode
-                    if (code != 206 && code != 200) return -1
-                    val bytes = conn.inputStream.use { it.readBytes() }
-                    if (bytes.isEmpty()) return -1
-                    if (code == 206) {
-                        windowStart = position
-                        windowBytes = bytes
-                        val toCopy = minOf(size, bytes.size)
-                        System.arraycopy(bytes, 0, buffer, offset, toCopy)
-                        toCopy
-                    } else {
-                        // Server returned 200 full body
-                        windowStart = 0L
-                        windowBytes = bytes
-                        if (position >= bytes.size) return -1
-                        val relOff = position.toInt()
-                        val toCopy = minOf(size, bytes.size - relOff)
-                        System.arraycopy(bytes, relOff, buffer, offset, toCopy)
-                        toCopy
+        private fun unregisterActiveConn(conn: java.net.HttpURLConnection) {
+            synchronized(activeConns) {
+                activeConns.remove(conn)
+            }
+        }
+
+        private fun ensureSizeAndHandle(): Long {
+            if (closed.get()) return -1L
+            val existing = cachedTotalSize
+            if (existing != -2L) return existing
+            // Fast path: pin complete cached file so LRU eviction cannot delete it before EntryHandle is acquired (0 HEAD!)
+            diskCache.openCompleteFilePinned(cacheKey)?.use { pinned ->
+                val sz = pinned.file.length()
+                if (sz > 0L) {
+                    synchronized(stateLock) {
+                        if (!closed.get()) {
+                            cachedTotalSize = sz
+                            if (diskHandle == null) diskHandle = diskCache.openOrCreate(cacheKey, sz)
+                        }
                     }
-                } finally {
-                    conn.disconnect()
+                    return if (closed.get()) -1L else sz
                 }
-            } catch (_: Exception) {
-                -1
             }
+            val probedSize = synchronized(networkLock) {
+                if (closed.get()) return -1L
+                val again = cachedTotalSize
+                if (again != -2L) return again
+                try {
+                    val conn = DoorApiClient.openMediaStreamConn(cfg, relativeUrl, "HEAD", timeoutMs = 5_000)
+                    if (!registerActiveConn(conn)) {
+                        runCatching { conn.disconnect() }
+                        return -1L
+                    }
+                    try {
+                        if (closed.get()) return -1L
+                        if (conn.responseCode in 200..299) {
+                            conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                        } else -1L
+                    } finally {
+                        unregisterActiveConn(conn)
+                        runCatching { conn.disconnect() }
+                    }
+                } catch (_: Exception) {
+                    -1L
+                }
+            }
+            synchronized(stateLock) {
+                if (closed.get()) return -1L
+                cachedTotalSize = probedSize
+                if (probedSize > 0L && diskHandle == null) {
+                    diskHandle = diskCache.openOrCreate(cacheKey, probedSize)
+                }
+            }
+            return probedSize
+        }
+
+        override fun getSize(): Long = ensureSizeAndHandle()
+
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (closed.get() || size <= 0 || position < 0L) return -1
+            val total = ensureSizeAndHandle()
+            if (total <= 0L || position >= total) return -1
+
+            val chunkIdx = (position / chunkSize.toLong()).toInt()
+            val inChunkOff = (position % chunkSize.toLong()).toInt()
+            val chunkStart = chunkIdx.toLong() * chunkSize.toLong()
+            val expectedChunkLen = minOf(chunkSize.toLong(), total - chunkStart).toInt()
+            val toCopyMax = minOf(size, expectedChunkLen - inChunkOff)
+
+            // 1) Hot 1-chunk RAM mirror check
+            synchronized(stateLock) {
+                if (closed.get()) return -1
+                if (ramChunkIdx == chunkIdx) {
+                    val ram = ramChunkBytes
+                    if (ram != null && inChunkOff < ram.size) {
+                        val n = minOf(toCopyMax, ram.size - inChunkOff)
+                        System.arraycopy(ram, inChunkOff, buffer, offset, n)
+                        return n
+                    }
+                }
+            }
+
+            // 2) Persistent sparse disk cache check (0 KB network on loops, scrubs, reopens!)
+            val handle = diskHandle
+            if (handle != null && handle.isChunkPresent(chunkIdx)) {
+                val n = handle.readCachedChunkSlice(chunkIdx, inChunkOff, buffer, offset, toCopyMax)
+                if (n > 0) return n
+            }
+
+            if (closed.get()) return -1
+
+            // 3) Aligned 256 KB Range GET serialized under networkLock (never holds stateLock; abortActiveIo never locks networkLock!)
+            val endInclusive = (chunkStart + expectedChunkLen.toLong() - 1L).coerceAtLeast(chunkStart)
+            return synchronized(networkLock) {
+                if (closed.get()) return -1
+                // Re-check disk cache in case a sibling reader fetched this chunk while waiting on networkLock
+                if (handle != null && handle.isChunkPresent(chunkIdx)) {
+                    val n = handle.readCachedChunkSlice(chunkIdx, inChunkOff, buffer, offset, toCopyMax)
+                    if (n > 0) return n
+                }
+                try {
+                    val conn = DoorApiClient.openMediaStreamConn(
+                        cfg = cfg,
+                        relativeUrl = relativeUrl,
+                        method = "GET",
+                        rangeHeader = "bytes=$chunkStart-$endInclusive",
+                        timeoutMs = 6_000
+                    )
+                    if (!registerActiveConn(conn)) {
+                        runCatching { conn.disconnect() }
+                        return -1
+                    }
+                    try {
+                        if (closed.get()) return -1
+                        val code = conn.responseCode
+                        if (code == 206) {
+                            val chunkBytes = readBoundedBytes(conn.inputStream, expectedChunkLen) { closed.get() }
+                            if (chunkBytes == null || chunkBytes.isEmpty() || closed.get()) return -1
+                            if (chunkBytes.size == expectedChunkLen) {
+                                handle?.writeChunk(chunkIdx, chunkBytes, chunkBytes.size)
+                            }
+                            synchronized(stateLock) {
+                                if (closed.get()) return -1
+                                ramChunkIdx = chunkIdx
+                                ramChunkBytes = chunkBytes
+                            }
+                            if (inChunkOff >= chunkBytes.size) return -1
+                            val n = minOf(toCopyMax, chunkBytes.size - inChunkOff)
+                            System.arraycopy(chunkBytes, inChunkOff, buffer, offset, n)
+                            n
+                        } else if (code == 200) {
+                            // Server ignored Range: stream directly to disk (bounded 64 MB cap, ZERO full-video RAM buffer!)
+                            if (handle == null) return -1
+                            conn.inputStream.use { inp ->
+                                handle.writeFullStreamBounded(inp, isAborted = { closed.get() })
+                            }
+                            if (closed.get()) return -1
+                            handle.readCachedChunkSlice(chunkIdx, inChunkOff, buffer, offset, toCopyMax)
+                        } else {
+                            -1
+                        }
+                    } finally {
+                        unregisterActiveConn(conn)
+                        runCatching { conn.disconnect() }
+                    }
+                } catch (_: Exception) {
+                    -1
+                }
+            }
+        }
+
+        private fun readBoundedBytes(inp: java.io.InputStream, maxBytes: Int, isAborted: () -> Boolean): ByteArray? {
+            val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 65_536))
+            val tmp = ByteArray(16 * 1024)
+            var total = 0
+            inp.use { stream ->
+                while (!isAborted() && total < maxBytes) {
+                    val toRead = minOf(tmp.size, maxBytes - total)
+                    val n = stream.read(tmp, 0, toRead)
+                    if (n <= 0) break
+                    out.write(tmp, 0, n)
+                    total += n
+                }
+            }
+            return if (isAborted()) null else out.toByteArray()
         }
 
         override fun close() {
-            windowBytes = ByteArray(0)
-            windowStart = -1L
+            abortActiveIo()
+            synchronized(stateLock) {
+                ramChunkBytes = null
+                ramChunkIdx = -1
+                runCatching { diskHandle?.close() }
+                diskHandle = null
+            }
         }
     }
 
@@ -1138,14 +1407,23 @@ object DoorRepository {
             if (normUrl.isBlank()) return@withContext null
             if (usesDirectCloud(cfg)) {
                 val (ds, file) = LocalMediaStore.openVideoMediaSource(ctx, normUrl)
+                if (!kotlin.coroutines.coroutineContext.isActive) {
+                    runCatching { ds?.close() }
+                    return@withContext null
+                }
                 when {
                     ds != null -> VideoPlaybackSource.StreamSource(ds)
                     file != null -> VideoPlaybackSource.LocalFile(file)
                     else -> null
                 }
             } else {
-                val ds = RemoteLanVideoMediaDataSource(cfg, normUrl)
-                if (ds.size > 0L) VideoPlaybackSource.StreamSource(ds)
+                val cache = remoteVideoCache(ctx)
+                val cacheKey = remoteVideoCacheKey(cfg, normUrl)
+                // Always serve via RemoteLanVideoMediaDataSource so SparseDiskVideoCache pins the entry via EntryHandle
+                // across playback; when 100% cached on disk, getSize()/readAt() consume 0 network bytes!
+                val ds = RemoteLanVideoMediaDataSource(cache, cacheKey, cfg, normUrl)
+                val sz = ds.size
+                if (sz > 0L && kotlin.coroutines.coroutineContext.isActive) VideoPlaybackSource.StreamSource(ds)
                 else {
                     runCatching { ds.close() }
                     null
@@ -1153,51 +1431,86 @@ object DoorRepository {
             }
         }
 
-    /** Fast cached thumbnail loader for BOTH photos and MP4/WebM videos (works in Standalone & TOFU-pinned PC Server modes). */
+    /**
+     * Fast multi-tier cached thumbnail loader (RAM LRU -> encrypted disk LRU -> in-flight coalescing -> negative cache)
+     * for BOTH photos and MP4/WebM videos in Standalone & TOFU-pinned PC Server modes.
+     */
     suspend fun fetchThumbnail(ctx: Context, cfg: ServerConfig, relativeUrl: String, isVideo: Boolean): Bitmap? {
         val normUrl = relativeUrl.substringBefore('?').trim()
         if (normUrl.isBlank()) return null
-        LocalMediaStore.getCachedThumb(normUrl)?.let { return it }
-        if (usesDirectCloud(cfg)) {
-            return if (isVideo) LocalMediaStore.loadVideoThumbnailAsync(ctx, normUrl)
-            else LocalMediaStore.loadPhotoThumbnailAsync(ctx, normUrl)
-        }
-        val sem = if (isVideo) LocalMediaStore.videoDecodeSemaphore else LocalMediaStore.photoDecodeSemaphore
-        return sem.withPermit {
-            kotlin.coroutines.coroutineContext.ensureActive()
-            LocalMediaStore.getCachedThumb(normUrl)?.let { return@withPermit it }
+        val direct = usesDirectCloud(cfg)
+        val thumbKey = thumbnailCacheKey(cfg, normUrl)
+        LocalMediaStore.getCachedThumb(thumbKey)?.let { return it }
+
+        val reqKey = "${if (direct) "d" else "r:${cfg.serverUrl.trim()}"}:${if (isVideo) "v" else "p"}:$normUrl"
+        if (thumbNegativeCache.isNegative(reqKey)) return null
+
+        val appCtx = ctx.applicationContext
+        return thumbCoalescer.coalesce(reqKey) {
+            LocalMediaStore.getCachedThumb(thumbKey)?.let { return@coalesce it }
+            // Tier 2: Encrypted persistent disk thumbnail cache (0 KB network, 0 MediaMetadataRetriever!)
             withContext(Dispatchers.IO) {
-                kotlin.coroutines.coroutineContext.ensureActive()
-                if (!isVideo) {
-                    val bmp = DoorApiClient.fetchBitmap(cfg, normUrl, maxDimension = 420)
-                    if (bmp != null) LocalMediaStore.putCachedThumb(normUrl, bmp)
-                    bmp
-                } else {
-                    val retriever = android.media.MediaMetadataRetriever()
-                    val ds = RemoteLanVideoMediaDataSource(cfg, normUrl)
-                    try {
-                        retriever.setDataSource(ds)
-                        val raw = LocalMediaStore.extractBestVideoFrame(retriever)
-                            ?: return@withContext null
-                        val maxW = 360
-                        val thumb = if (raw.width > maxW && raw.width > 0) {
-                            val h = ((raw.height.toFloat() / raw.width.toFloat()) * maxW).toInt().coerceAtLeast(1)
-                            val sc = Bitmap.createScaledBitmap(raw, maxW, h, true)
-                            if (sc !== raw) raw.recycle()
-                            sc
-                        } else raw
-                        LocalMediaStore.putCachedThumb(normUrl, thumb)
-                        thumb
-                    } catch (ce: kotlinx.coroutines.CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        null
-                    } finally {
-                        runCatching { retriever.release() }
-                        runCatching { ds.close() }
+                LocalMediaStore.readDiskThumb(appCtx, thumbKey)
+            }?.let { return@coalesce it }
+
+            val decoded = if (direct) {
+                if (isVideo) LocalMediaStore.loadVideoThumbnailAsync(appCtx, normUrl)
+                else LocalMediaStore.loadPhotoThumbnailAsync(appCtx, normUrl)
+            } else {
+                val sem = if (isVideo) LocalMediaStore.videoDecodeSemaphore else LocalMediaStore.photoDecodeSemaphore
+                sem.withPermit {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    LocalMediaStore.getCachedThumb(thumbKey)?.let { return@withPermit it }
+                    withContext(Dispatchers.IO) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
+                        if (!isVideo) {
+                            val bmp = DoorApiClient.fetchBitmap(cfg, normUrl, maxDimension = 420)
+                            if (bmp != null) LocalMediaStore.putCachedThumb(thumbKey, bmp)
+                            bmp
+                        } else {
+                            val retriever = android.media.MediaMetadataRetriever()
+                            val ds = RemoteLanVideoMediaDataSource(
+                                diskCache = remoteVideoCache(appCtx),
+                                cacheKey = remoteVideoCacheKey(cfg, normUrl),
+                                cfg = cfg,
+                                relativeUrl = normUrl
+                            )
+                            try {
+                                retriever.setDataSource(ds)
+                                val raw = LocalMediaStore.extractBestVideoFrame(retriever)
+                                    ?: return@withContext null
+                                val maxW = 360
+                                val thumb = if (raw.width > maxW && raw.width > 0) {
+                                    val h = ((raw.height.toFloat() / raw.width.toFloat()) * maxW).toInt().coerceAtLeast(1)
+                                    val sc = Bitmap.createScaledBitmap(raw, maxW, h, true)
+                                    if (sc !== raw) raw.recycle()
+                                    sc
+                                } else raw
+                                LocalMediaStore.putCachedThumb(thumbKey, thumb)
+                                thumb
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                null
+                            } finally {
+                                runCatching { retriever.release() }
+                                runCatching { ds.close() }
+                            }
+                        }
                     }
                 }
             }
+
+            if (decoded != null) {
+                // Persist non-null thumbnails to encrypted disk cache (especially huge win for videos & PC LAN!)
+                if (isVideo || !direct) {
+                    withContext(Dispatchers.IO) { LocalMediaStore.writeDiskThumb(appCtx, thumbKey, decoded) }
+                }
+                thumbNegativeCache.clearKey(reqKey)
+            } else {
+                thumbNegativeCache.markNegative(reqKey)
+            }
+            decoded
         }
     }
 }

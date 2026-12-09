@@ -305,18 +305,25 @@ object TuyaPulsarProtocol {
     }
 
     /**
-     * Exponential reconnect backoff capped at 5 minutes to protect battery life.
-     * When Tuya returns HTTP 401/403 (Message Service not enabled yet), backs off straight to 5 minutes
-     * while the 15s Shadow Polling loop continues operating seamlessly as automatic fallback.
+     * Exponential reconnect backoff capped at 5 minutes for transient errors, and 30 minutes
+     * when Tuya returns permanent HTTP 401/403/404 (`serviceUnavailable`) to eliminate wasted
+     * TLS/HTTP handshake traffic and battery drain.
      */
     fun computeBackoffMs(attempt: Int, serviceUnavailable: Boolean = false): Long {
-        if (serviceUnavailable) return 300_000L
+        if (serviceUnavailable) return 1_800_000L
         val clamped = attempt.coerceIn(0, 6)
         val raw = 5_000L shl clamped
         return raw.coerceAtMost(300_000L)
     }
 
-    /** Computes effective fallback shadow-poll interval when Pulsar instant push is unavailable. */
+    /**
+     * Computes effective fallback shadow-poll interval when Pulsar instant push is unavailable:
+     * - Honors explicit user `configuredPollSeconds > 0`.
+     * - Never activates background polling when `OFFLINE` (0 bytes, 0 WakeLock wakeups).
+     * - Never silently overrides `configuredPollSeconds == 0` into high-frequency polling when
+     *   Tuya Message Service is permanently `SERVICE_UNAVAILABLE` (401/403/404).
+     * - Uses a gentle 60s transient fallback ONLY while `RECONNECTING`.
+     */
     fun effectiveFallbackPollSeconds(
         configuredPollSeconds: Int,
         pulsarInstantEnabled: Boolean,
@@ -325,9 +332,7 @@ object TuyaPulsarProtocol {
         if (configuredPollSeconds > 0) return configuredPollSeconds
         if (!pulsarInstantEnabled) return 0
         return when (pulsarState) {
-            PulsarConnectionState.SERVICE_UNAVAILABLE,
-            PulsarConnectionState.RECONNECTING,
-            PulsarConnectionState.OFFLINE -> 15
+            PulsarConnectionState.RECONNECTING -> 60
             else -> 0
         }
     }

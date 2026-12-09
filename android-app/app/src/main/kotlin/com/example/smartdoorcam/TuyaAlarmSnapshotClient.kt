@@ -1,5 +1,6 @@
 package com.example.smartdoorcam
 
+import android.content.Context
 import android.util.Log
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -436,8 +437,30 @@ object TuyaAlarmSnapshotClient {
     private const val READ_TIMEOUT_MS = 7_000
     private const val MAX_REDIRECTS = 2
     private const val UNSUPPORTED_CACHE_TTL_MS = 24L * 60L * 60L * 1_000L
+    private const val CAP_PREFS_NAME = "sdc_tuya_cap_cache"
 
     private val unsupportedUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var appCtxRef: Context? = null
+    @Volatile
+    private var prefsHydrated = false
+
+    /** Binds ApplicationContext so 24h unsupported capability entries persist across process restarts. */
+    fun init(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        appCtxRef = appCtx
+        if (!prefsHydrated) {
+            prefsHydrated = true
+            runCatching {
+                val sp = appCtx.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)
+                val now = System.currentTimeMillis()
+                for ((k, v) in sp.all) {
+                    val until = (v as? Long) ?: continue
+                    if (until > now) unsupportedUntilMs.putIfAbsent(k, until)
+                }
+            }
+        }
+    }
 
     private fun capabilityKey(creds: TuyaCredentials, feature: String): String =
         "${creds.endpoint.trim()}|${creds.accessId.trim()}|${creds.deviceId.trim()}|$feature"
@@ -447,13 +470,21 @@ object TuyaAlarmSnapshotClient {
         val until = unsupportedUntilMs[key] ?: return false
         if (nowMs >= until) {
             unsupportedUntilMs.remove(key, until)
+            runCatching {
+                appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.remove(key)?.apply()
+            }
             return false
         }
         return true
     }
 
     internal fun markFeatureUnsupported(creds: TuyaCredentials, feature: String, nowMs: Long = System.currentTimeMillis()) {
-        unsupportedUntilMs[capabilityKey(creds, feature)] = nowMs + UNSUPPORTED_CACHE_TTL_MS
+        val key = capabilityKey(creds, feature)
+        val until = nowMs + UNSUPPORTED_CACHE_TTL_MS
+        unsupportedUntilMs[key] = until
+        runCatching {
+            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.putLong(key, until)?.apply()
+        }
     }
 
     internal fun isFeatureUnsupportedForTests(creds: TuyaCredentials, feature: String, nowMs: Long = System.currentTimeMillis()): Boolean =
@@ -461,6 +492,9 @@ object TuyaAlarmSnapshotClient {
 
     fun clearCapabilityCache() {
         unsupportedUntilMs.clear()
+        runCatching {
+            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.clear()?.apply()
+        }
     }
 
     fun fetchAlarmSnapshotSync(

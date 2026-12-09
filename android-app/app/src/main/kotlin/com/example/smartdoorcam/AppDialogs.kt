@@ -138,7 +138,7 @@ fun SmartActionDialog(
                 shape = RoundedCornerShape(24.dp),
                 color = p.surface,
                 border = BorderStroke(1.dp, p.borderStrong),
-                shadowElevation = if (p.isDark) 10.dp else 14.dp,
+                shadowElevation = if (p.isDark) 4.dp else 6.dp,
                 modifier = modifier.fillMaxWidth().imePadding()
             ) {
                 Column(

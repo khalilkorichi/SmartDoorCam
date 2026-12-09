@@ -31,6 +31,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -38,6 +40,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -101,8 +104,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -231,6 +238,12 @@ fun PageHeader(
     }
 }
 
+/** Process-scoped IO executor for non-blocking native MediaPlayer / MediaDataSource teardown. */
+private val mediaReleaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** Gates offscreen HorizontalPager thumbnails so neighbor pages never fire eager disk/network fetches on launch. */
+val LocalPageVisible = compositionLocalOf { true }
+
 @Composable
 fun MediaThumbnail(
     cfg: ServerConfig,
@@ -248,39 +261,54 @@ fun MediaThumbnail(
     val p = LocalAppPalette.current
     val ctx = LocalContext.current
     val isScrollBusy = LocalScrollBusyProvider.current
+    val pageVisible = LocalPageVisible.current
     val normPrimary = remember(url) { url?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() } }
     val normFallback = remember(fallbackUrl, normPrimary) {
         fallbackUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() && it != normPrimary }
     }
-    val hasSource = normPrimary != null || normFallback != null
-    val initialCached = remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+    val primaryKey = remember(normPrimary, cfg.operationMode, cfg.serverUrl) {
+        normPrimary?.let { DoorRepository.thumbnailCacheKey(cfg, it) }
+    }
+    val fallbackKey = remember(normFallback, cfg.operationMode, cfg.serverUrl) {
+        normFallback?.let { DoorRepository.thumbnailCacheKey(cfg, it) }
+    }
+    val primaryKnownBlank = remember(primaryKey, rejectBlankFrame) {
+        rejectBlankFrame && primaryKey != null && LocalMediaStore.isCachedThumbBlank(primaryKey)
+    }
+    val fallbackKnownBlank = remember(fallbackKey, rejectBlankFrame) {
+        rejectBlankFrame && fallbackKey != null && LocalMediaStore.isCachedThumbBlank(fallbackKey)
+    }
+    val hasSource = (normPrimary != null && !primaryKnownBlank) || (normFallback != null && !fallbackKnownBlank)
+    val initialCached = remember(primaryKey, fallbackKey, isVideo, rejectBlankFrame) {
         // O(1) RAM cache lookup — blank-frame flag is precomputed off-main-thread inside putCachedThumb (ZERO main-thread getPixel!)
-        normPrimary?.let { k ->
+        primaryKey?.let { k ->
             LocalMediaStore.getCachedThumb(k)?.takeIf { !rejectBlankFrame || !LocalMediaStore.isCachedThumbBlank(k) }
-        } ?: normFallback?.let { k ->
+        } ?: fallbackKey?.let { k ->
             LocalMediaStore.getCachedThumb(k)?.takeIf { !rejectBlankFrame || !LocalMediaStore.isCachedThumbBlank(k) }
         }
     }
-    var bmp by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+    var bmp by remember(primaryKey, fallbackKey, isVideo, rejectBlankFrame) {
         mutableStateOf(initialCached)
     }
-    var loadDone by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+    var loadDone by remember(primaryKey, fallbackKey, isVideo, rejectBlankFrame) {
         mutableStateOf(!hasSource || initialCached != null)
     }
-    var wasInstantCacheHit by remember(normPrimary, normFallback, cfg.operationMode, isVideo, rejectBlankFrame) {
+    var wasInstantCacheHit by remember(primaryKey, fallbackKey, isVideo, rejectBlankFrame) {
         mutableStateOf(initialCached != null)
     }
     // Track viewport disposal explicitly so fast-scrolled offscreen cards abort cleanly before mutating state
-    val inViewport = remember(normPrimary, normFallback) { java.util.concurrent.atomic.AtomicBoolean(true) }
-    DisposableEffect(normPrimary, normFallback) {
+    val inViewport = remember(primaryKey, fallbackKey) { java.util.concurrent.atomic.AtomicBoolean(true) }
+    DisposableEffect(primaryKey, fallbackKey) {
         inViewport.set(true)
         onDispose { inViewport.set(false) }
     }
-    LaunchedEffect(normPrimary, normFallback, cfg.operationMode, isVideo, fallbackIsVideo, rejectBlankFrame) {
+    LaunchedEffect(pageVisible, primaryKey, fallbackKey, isVideo, fallbackIsVideo, rejectBlankFrame) {
         if (bmp != null || !hasSource) {
             loadDone = true
             return@LaunchedEffect
         }
+        // Never fetch thumbnails on offscreen beyondViewportPageCount neighbor tabs until visible!
+        if (!pageVisible) return@LaunchedEffect
         // Fling-bypass settle guard: if user is fast-scrolling past this card, wait briefly without recomposing;
         // cards that leave the viewport cancel this coroutine BEFORE touching disk or AES decryption!
         var waitedMs = 0L
@@ -292,12 +320,12 @@ fun MediaThumbnail(
 
         var loaded: Bitmap? = null
         var darkCandidate: Bitmap? = null
-        if (normPrimary != null) {
+        if (normPrimary != null && !primaryKnownBlank) {
             val primaryBmp = DoorRepository.fetchThumbnail(ctx, cfg, normPrimary, isVideo)
             if (!inViewport.get()) return@LaunchedEffect
             if (primaryBmp != null) {
                 val isBlank = rejectBlankFrame && (
-                    LocalMediaStore.isCachedThumbBlank(normPrimary) ||
+                    (primaryKey != null && LocalMediaStore.isCachedThumbBlank(primaryKey)) ||
                     withContext(Dispatchers.Default) { LocalMediaStore.isBlankBlackBitmap(primaryBmp) }
                 )
                 if (!isBlank) {
@@ -307,12 +335,12 @@ fun MediaThumbnail(
                 }
             }
         }
-        if (loaded == null && normFallback != null && inViewport.get()) {
+        if (loaded == null && normFallback != null && !fallbackKnownBlank && inViewport.get()) {
             val fbBmp = DoorRepository.fetchThumbnail(ctx, cfg, normFallback, fallbackIsVideo)
             if (!inViewport.get()) return@LaunchedEffect
             if (fbBmp != null) {
                 val isBlank = rejectBlankFrame && (
-                    LocalMediaStore.isCachedThumbBlank(normFallback) ||
+                    (fallbackKey != null && LocalMediaStore.isCachedThumbBlank(fallbackKey)) ||
                     withContext(Dispatchers.Default) { LocalMediaStore.isBlankBlackBitmap(fbBmp) }
                 )
                 if (!isBlank) {
@@ -399,10 +427,19 @@ fun MediaThumbnail(
                 }
             }
         } else if (!loadDone) {
-            SkeletonBox(
-                modifier = Modifier.fillMaxSize(),
-                shape = shape
-            )
+            if (pageVisible) {
+                SkeletonBox(
+                    modifier = Modifier.fillMaxSize(),
+                    shape = shape
+                )
+            } else {
+                // Offscreen HorizontalPager tab: static calm placeholder (0 ShimmerClock acquisitions, 0% idle GPU!)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(skeletonToneFor(p).base)
+                )
+            }
         } else if (emptyContent != null) {
             emptyContent()
         } else {
@@ -492,15 +529,33 @@ fun MediaPreviewDialog(
 
     fun releaseNativeVideo() {
         videoDisposedFlag.set(true)
-        videoPrepJob?.cancel()
+        val prepJob = videoPrepJob
+        val mp = mediaPlayerRef
+        val ds = mediaDataSourceRef
+        val surf = videoSurfaceRef
         videoPrepJob = null
-        runCatching { mediaPlayerRef?.stop() }
-        runCatching { mediaPlayerRef?.release() }
         mediaPlayerRef = null
-        runCatching { mediaDataSourceRef?.close() }
         mediaDataSourceRef = null
-        runCatching { videoSurfaceRef?.release() }
         videoSurfaceRef = null
+        // Clear listeners & cancel prepJob synchronously on Main (0ms), then trigger non-blocking IO abort!
+        runCatching {
+            mp?.setOnPreparedListener(null)
+            mp?.setOnVideoSizeChangedListener(null)
+            mp?.setOnInfoListener(null)
+            mp?.setOnErrorListener(null)
+        }
+        prepJob?.cancel()
+        (ds as? AbortableMediaDataSource)?.abortActiveIo()
+        if (prepJob != null || mp != null || ds != null || surf != null) {
+            mediaReleaseScope.launch {
+                // Wait for any in-flight setDataSource() on Dispatchers.IO to unwind before releasing mp/ds!
+                runCatching { prepJob?.cancelAndJoin() }
+                runCatching { mp?.stop() }
+                runCatching { mp?.release() }
+                runCatching { ds?.close() }
+                runCatching { surf?.release() }
+            }
+        }
     }
 
     fun toggleNativeVideoPlay() {
@@ -530,7 +585,7 @@ fun MediaPreviewDialog(
         val ms = (sec * 1000f).toInt().coerceAtLeast(0)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                mp.seekTo(ms.toLong(), MediaPlayer.SEEK_CLOSEST)
+                mp.seekTo(ms.toLong(), MediaPlayer.SEEK_PREVIOUS_SYNC)
             } else {
                 mp.seekTo(ms)
             }
@@ -682,13 +737,18 @@ fun MediaPreviewDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         if (req.kind == "video") {
-                            var videoPoster by remember(req.url, cfg.operationMode) {
-                                mutableStateOf<Bitmap?>(LocalMediaStore.getCachedThumb(req.url.substringBefore('?').trim()))
+                            var videoPoster by remember(req.url, cfg.operationMode, cfg.serverUrl) {
+                                mutableStateOf<Bitmap?>(
+                                    LocalMediaStore.getCachedThumb(DoorRepository.thumbnailCacheKey(cfg, req.url))
+                                        ?: req.fallbackUrl?.takeIf { it.isNotBlank() }?.let {
+                                            LocalMediaStore.getCachedThumb(DoorRepository.thumbnailCacheKey(cfg, it))
+                                        }
+                                )
                             }
-                            LaunchedEffect(req.url, cfg.operationMode) {
-                                if (videoPoster == null) {
-                                    videoPoster = DoorRepository.fetchThumbnail(ctx, cfg, req.url, isVideo = true)
-                                        ?: req.fallbackUrl?.let { DoorRepository.fetchThumbnail(ctx, cfg, it, isVideo = false) }
+                            // Only fetch lightweight JPEG fallbackUrl as poster; NEVER double-open video via MediaMetadataRetriever in parallel!
+                            LaunchedEffect(req.url, req.fallbackUrl, cfg.operationMode, cfg.serverUrl) {
+                                if (videoPoster == null && !req.fallbackUrl.isNullOrBlank()) {
+                                    videoPoster = DoorRepository.fetchThumbnail(ctx, cfg, req.fallbackUrl, isVideo = false)
                                 }
                             }
                             DisposableEffect(req.url, mediaRetryTick) {
@@ -706,16 +766,19 @@ fun MediaPreviewDialog(
                                             isOpaque = false
                                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                                    // Release any prior surface/player cleanly before binding a recreated SurfaceTexture
+                                                    releaseNativeVideo()
                                                     videoDisposedFlag.set(false)
                                                     val surface = Surface(st)
                                                     videoSurfaceRef = surface
-                                                    videoPrepJob?.cancel()
                                                     videoPrepJob = scope.launch {
                                                         val src = DoorRepository.openVideoPlaybackSource(ctx, cfg, req.url)
-                                                        // Race guard: if dialog closed or surface destroyed during IO, close source immediately!
+                                                        // Race guard: if dialog closed or surface replaced during IO, close source on IO!
                                                         if (videoDisposedFlag.get() || !isActive || videoSurfaceRef !== surface) {
-                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
-                                                                runCatching { src.dataSource.close() }
+                                                            val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
+                                                            if (dsToClose != null) {
+                                                                (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
+                                                                mediaReleaseScope.launch { runCatching { dsToClose.close() } }
                                                             }
                                                             return@launch
                                                         }
@@ -724,6 +787,11 @@ fun MediaPreviewDialog(
                                                             return@launch
                                                         }
                                                         val mp = MediaPlayer()
+                                                        // Register refs BEFORE setDataSource so releaseNativeVideo() exclusively owns cleanup on dismiss!
+                                                        mediaPlayerRef = mp
+                                                        if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
+                                                            mediaDataSourceRef = src.dataSource
+                                                        }
                                                         try {
                                                             mp.isLooping = true
                                                             mp.setSurface(surface)
@@ -742,8 +810,8 @@ fun MediaPreviewDialog(
                                                                 false
                                                             }
                                                             mp.setOnPreparedListener { readyMp ->
-                                                                if (videoDisposedFlag.get()) {
-                                                                    runCatching { readyMp.release() }
+                                                                if (videoDisposedFlag.get() || mediaPlayerRef !== readyMp) {
+                                                                    // releaseNativeVideo() exclusively owns MediaPlayer.release() -> zero double-release!
                                                                     return@setOnPreparedListener
                                                                 }
                                                                 val durMs = readyMp.duration
@@ -768,35 +836,54 @@ fun MediaPreviewDialog(
                                                                 vidPlaying = false
                                                                 true
                                                             }
-                                                            when (src) {
-                                                                is DoorRepository.VideoPlaybackSource.LocalFile ->
-                                                                    mp.setDataSource(src.file.absolutePath)
-                                                                is DoorRepository.VideoPlaybackSource.StreamSource -> {
-                                                                    mediaDataSourceRef = src.dataSource
-                                                                    mp.setDataSource(src.dataSource)
+                                                            // Offload native setDataSource (calls dataSource.getSize() synchronously!) off Main Thread
+                                                            withContext(Dispatchers.IO) {
+                                                                when (src) {
+                                                                    is DoorRepository.VideoPlaybackSource.LocalFile ->
+                                                                        mp.setDataSource(src.file.absolutePath)
+                                                                    is DoorRepository.VideoPlaybackSource.StreamSource ->
+                                                                        mp.setDataSource(src.dataSource)
                                                                 }
                                                             }
-                                                            if (videoDisposedFlag.get()) {
-                                                                runCatching { mp.release() }
-                                                                if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
-                                                                    runCatching { src.dataSource.close() }
+                                                            if (videoDisposedFlag.get() || !isActive || videoSurfaceRef !== surface || mediaPlayerRef !== mp) {
+                                                                // If releaseNativeVideo() didn't already claim ownership, clean up cleanly on IO
+                                                                if (mediaPlayerRef === mp) {
+                                                                    val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
+                                                                    mediaPlayerRef = null
+                                                                    if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                    (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
+                                                                    mediaReleaseScope.launch {
+                                                                        runCatching { mp.release() }
+                                                                        runCatching { dsToClose?.close() }
+                                                                    }
                                                                 }
                                                                 return@launch
                                                             }
-                                                            mediaPlayerRef = mp
                                                             mp.prepareAsync()
                                                         } catch (ce: kotlinx.coroutines.CancellationException) {
-                                                            runCatching { mp.release() }
-                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
-                                                                runCatching { src.dataSource.close() }
+                                                            if (mediaPlayerRef === mp) {
+                                                                val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
+                                                                mediaPlayerRef = null
+                                                                if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
+                                                                mediaReleaseScope.launch {
+                                                                    runCatching { mp.release() }
+                                                                    runCatching { dsToClose?.close() }
+                                                                }
                                                             }
                                                             throw ce
                                                         } catch (_: Exception) {
-                                                            runCatching { mp.release() }
-                                                            if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
-                                                                runCatching { src.dataSource.close() }
+                                                            if (mediaPlayerRef === mp) {
+                                                                val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
+                                                                mediaPlayerRef = null
+                                                                if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
+                                                                mediaReleaseScope.launch {
+                                                                    runCatching { mp.release() }
+                                                                    runCatching { dsToClose?.close() }
+                                                                }
+                                                                vidError = true
                                                             }
-                                                            vidError = true
                                                         }
                                                     }
                                                 }
@@ -892,9 +979,11 @@ fun MediaPreviewDialog(
                             }
                         } else {
                             // Instant Frame-1 preview from already-cached thumbnail while full-res bitmap loads on Dispatchers.IO!
-                            val normUrl = remember(req.url) { req.url.substringBefore('?').trim() }
-                            var bmp by remember(req.url, cfg.operationMode, mediaRetryTick) {
-                                mutableStateOf(LocalMediaStore.getCachedThumb(normUrl))
+                            val thumbKey = remember(req.url, cfg.operationMode, cfg.serverUrl) {
+                                DoorRepository.thumbnailCacheKey(cfg, req.url)
+                            }
+                            var bmp by remember(thumbKey, mediaRetryTick) {
+                                mutableStateOf(LocalMediaStore.getCachedThumb(thumbKey))
                             }
                             var bmpLoadDone by remember(req.url, cfg.operationMode, mediaRetryTick) { mutableStateOf(false) }
                             var isDarkFrame by remember(req.url, cfg.operationMode, mediaRetryTick) { mutableStateOf(false) }
@@ -975,10 +1064,13 @@ fun MediaPreviewDialog(
                     }
 
                     // Interactive Gesture Overlay: 2-Finger Pinch-to-Zoom (1x-5x) + 1-Finger Pan + Double-Tap Zoom (2.6x)
+                    // Reads stageSize/contentAspect via rememberUpdatedState so resize/fullscreen never restarts pointerInput!
+                    val latestStageSize by rememberUpdatedState(stageSize)
+                    val latestContentAspect by rememberUpdatedState(contentAspect)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(req.url, stageSize, contentAspect) {
+                            .pointerInput(req.url) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     var pastSlop = false
@@ -1001,9 +1093,9 @@ fun MediaPreviewDialog(
                                                     panChangeY = panChange.y,
                                                     centroidX = centroid.x,
                                                     centroidY = centroid.y,
-                                                    boxW = stageSize.width.toFloat(),
-                                                    boxH = stageSize.height.toFloat(),
-                                                    contentAspect = contentAspect
+                                                    boxW = latestStageSize.width.toFloat(),
+                                                    boxH = latestStageSize.height.toFloat(),
+                                                    contentAspect = latestContentAspect
                                                 )
                                                 scope.launch {
                                                     zoomAnim.snapTo(newScale)
@@ -1023,9 +1115,9 @@ fun MediaPreviewDialog(
                                                     px = panXAnim.value + panChange.x,
                                                     py = panYAnim.value + panChange.y,
                                                     scale = zoomAnim.value,
-                                                    boxW = stageSize.width.toFloat(),
-                                                    boxH = stageSize.height.toFloat(),
-                                                    contentAspect = contentAspect
+                                                    boxW = latestStageSize.width.toFloat(),
+                                                    boxH = latestStageSize.height.toFloat(),
+                                                    contentAspect = latestContentAspect
                                                 )
                                                 scope.launch {
                                                     panXAnim.snapTo(cx)
@@ -1037,7 +1129,7 @@ fun MediaPreviewDialog(
                                     } while (event.changes.any { it.pressed })
                                 }
                             }
-                            .pointerInput(req.url, stageSize, contentAspect) {
+                            .pointerInput(req.url) {
                                 detectTapGestures(
                                     onTap = {
                                         if (req.kind == "video") {
@@ -1049,9 +1141,9 @@ fun MediaPreviewDialog(
                                             oldScale = zoomAnim.value,
                                             tapX = tapOffset.x,
                                             tapY = tapOffset.y,
-                                            boxW = stageSize.width.toFloat(),
-                                            boxH = stageSize.height.toFloat(),
-                                            contentAspect = contentAspect
+                                            boxW = latestStageSize.width.toFloat(),
+                                            boxH = latestStageSize.height.toFloat(),
+                                            contentAspect = latestContentAspect
                                         )
                                         scope.launch {
                                             val spec = AppMotion.defaultSpatial<Float>(latestMotionScheme)
@@ -1647,28 +1739,55 @@ private fun <S> LibraryAdvancedFilterTray(
     groupByDay: Boolean,
     onToggleGroupByDay: (Boolean) -> Unit,
     hasAnyActiveFilter: Boolean,
-    onResetAll: () -> Unit
+    onResetAll: () -> Unit,
+    onDismiss: () -> Unit = {},
+    modifier: Modifier = Modifier
 ) {
     val p = LocalAppPalette.current
     val motionScheme = MaterialTheme.motionScheme
+    // Overlay tap-to-dismiss scrim + GPU-only slide/fade tray -> ZERO feed LazyList/LazyGrid height re-measures!
     AnimatedVisibility(
         visible = expanded,
-        enter = expandVertically(animationSpec = AppMotion.defaultSpatial(motionScheme)) +
-            fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)),
-        exit = shrinkVertically(animationSpec = AppMotion.fastSpatial(motionScheme)) +
-            fadeOut(animationSpec = AppMotion.fastEffects(motionScheme))
+        enter = fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)),
+        exit = fadeOut(animationSpec = AppMotion.fastEffects(motionScheme)),
+        modifier = modifier.fillMaxSize()
     ) {
-        // Concentric 20/8/12 expandable card (outer 20.dp, inset 8.dp, inner controls 12.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = if (p.isDark) 0.34f else 0.16f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                )
+        )
+    }
+    AnimatedVisibility(
+        visible = expanded,
+        enter = slideInVertically(animationSpec = AppMotion.defaultSpatial(motionScheme)) { -it / 3 } +
+            fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)),
+        exit = slideOutVertically(animationSpec = AppMotion.fastSpatial(motionScheme)) { -it / 3 } +
+            fadeOut(animationSpec = AppMotion.fastEffects(motionScheme)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        // Concentric 20/8/12 overlay card (outer 20.dp, inset 8.dp, inner controls 12.dp; 0.dp shadow avoids RenderThread stall)
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = p.surface,
-            border = BorderStroke(1.dp, p.border),
-            shadowElevation = if (p.isDark) 0.dp else 2.dp,
-            modifier = Modifier.fillMaxWidth()
+            border = BorderStroke(1.dp, p.borderStrong),
+            shadowElevation = 0.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    // Absorb blank-space taps inside tray without adding a clickable TalkBack node or interfering with scroll
+                    detectTapGestures { }
+                }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1933,7 +2052,6 @@ private fun EventsCompactTodaySummaryStrip(
 }
 
 // ==================== PAGE 2: PROFESSIONAL EVENTS LOG ====================
-@Immutable
 private data class EventsViewSnapshot(
     val ready: Boolean = false,
     val isFiltering: Boolean = false,
@@ -1943,7 +2061,6 @@ private data class EventsViewSnapshot(
     val daySections: List<DayEventSection> = emptyList()
 )
 
-@Immutable
 private data class EventsSummarySnapshot(
     val dayCounts: Map<String, Int> = emptyMap(),
     val todaySus: Int = 0,
@@ -1956,6 +2073,61 @@ private data class EventsSummarySnapshot(
     val doorCount: Int = 0,
     val mediaCount: Int = 0
 )
+
+/**
+ * Lightweight RAM cache holding the latest computed Events/Recordings view snapshots so returning to
+ * a disposed HorizontalPager tab renders real items on Frame 0 (0ms skeleton flash, 0 dual-tree crossfade!).
+ */
+private object TabViewSnapshotCache {
+    @Volatile var eventsSig: Long = 0L
+    @Volatile var eventsFilterKey: String = ""
+    @Volatile var eventsView: EventsViewSnapshot? = null
+    @Volatile var eventsSummarySig: Long = 0L
+    @Volatile var eventsSummaryDay: String = ""
+    @Volatile var eventsSummary: EventsSummarySnapshot? = null
+
+    @Volatile var recSig: Long = 0L
+    @Volatile var recFilterKey: String = ""
+    @Volatile var recView: RecordingsViewSnapshot? = null
+    @Volatile var recDayCountsSig: Long = 0L
+    @Volatile var recDayCounts: Map<String, Int>? = null
+
+    fun eventsSignature(list: List<DoorEventItem>): Long {
+        var h = 1125899906842597L xor (LocalMediaStore.dataVersion.get() * 1099511628211L) xor (list.size.toLong() shl 32)
+        for (i in list.indices) {
+            val ev = list[i]
+            h = h * 31L + ev.id.hashCode()
+            h = h * 31L + ev.kind.hashCode()
+            h = h * 31L + ev.severity.hashCode()
+            h = h * 31L + ev.title.hashCode()
+            h = h * 31L + ev.details.hashCode()
+            h = h * 31L + (ev.personName?.hashCode() ?: 0)
+            h = h * 31L + (ev.personRole?.hashCode() ?: 0)
+            h = h * 31L + (ev.faceId?.hashCode() ?: 0)
+            h = h * 31L + ev.timestamp.hashCode()
+            h = h * 31L + (ev.snapshotUrl?.hashCode() ?: 0)
+            h = h * 31L + (ev.videoUrl?.hashCode() ?: 0)
+            h = h * 31L + (ev.suggestionId?.hashCode() ?: 0)
+        }
+        return h
+    }
+
+    fun recSignature(list: List<RecordingItem>): Long {
+        var h = -3750763034362895579L xor (LocalMediaStore.dataVersion.get() * 1099511628211L) xor (list.size.toLong() shl 32)
+        for (i in list.indices) {
+            val r = list[i]
+            h = h * 31L + r.url.hashCode()
+            h = h * 31L + r.kind.hashCode()
+            h = h * 31L + (r.customTitle?.hashCode() ?: 0)
+            h = h * 31L + (r.personName?.hashCode() ?: 0)
+            h = h * 31L + (r.personRole?.hashCode() ?: 0)
+            h = h * 31L + (r.faceId?.hashCode() ?: 0)
+            h = h * 31L + r.modifiedUnix
+            h = h * 31L + r.sizeBytes
+        }
+        return h
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -2034,9 +2206,23 @@ fun EventsPage(
     }
 
     val todayDayKey = remember(nowEpochSec / 3600L) { RecordingsEngine.offsetDayKey(nowEpochSec, 0) }
-    var summarySnap by remember { mutableStateOf(EventsSummarySnapshot()) }
+    val initialEventsSig = remember { TabViewSnapshotCache.eventsSignature(events) }
+    var summarySnap by remember {
+        val cached = if (TabViewSnapshotCache.eventsSummarySig == initialEventsSig &&
+            TabViewSnapshotCache.eventsSummaryDay == todayDayKey
+        ) TabViewSnapshotCache.eventsSummary else null
+        mutableStateOf(cached ?: EventsSummarySnapshot())
+    }
     LaunchedEffect(events, todayDayKey) {
-        summarySnap = withContext(Dispatchers.Default) {
+        val sig = TabViewSnapshotCache.eventsSignature(events)
+        if (TabViewSnapshotCache.eventsSummarySig == sig &&
+            TabViewSnapshotCache.eventsSummaryDay == todayDayKey &&
+            TabViewSnapshotCache.eventsSummary != null
+        ) {
+            summarySnap = TabViewSnapshotCache.eventsSummary!!
+            return@LaunchedEffect
+        }
+        val computedSummary = withContext(Dispatchers.Default) {
             val dCounts = EventsEngine.countByDay(events)
             var tSus = 0; var tUnk = 0; var tKnw = 0; var tDr = 0
             var cSus = 0; var cUnk = 0; var cKnw = 0; var cDr = 0; var cMed = 0
@@ -2070,6 +2256,10 @@ fun EventsPage(
                 mediaCount = cMed
             )
         }
+        TabViewSnapshotCache.eventsSummarySig = sig
+        TabViewSnapshotCache.eventsSummaryDay = todayDayKey
+        TabViewSnapshotCache.eventsSummary = computedSummary
+        summarySnap = computedSummary
     }
     val dayCounts = summarySnap.dayCounts
     val suspiciousCount = summarySnap.suspiciousCount
@@ -2078,11 +2268,35 @@ fun EventsPage(
     val doorCount = summarySnap.doorCount
     val mediaCount = summarySnap.mediaCount
 
+    // Seed Frame-0 snapshot synchronously when local data is already hydrated (eliminates 50-node skeleton flash on tab re-entry!)
+    val initialEventsView = remember {
+        val defaultKey = "all|الكل|${DateRangeFilter.ALL}|null|${TimeOfDayFilter.ALL}||${EventsSort.NEWEST}|0"
+        val cached = if (TabViewSnapshotCache.eventsSig == initialEventsSig &&
+            TabViewSnapshotCache.eventsFilterKey == defaultKey
+        ) TabViewSnapshotCache.eventsView else null
+        when {
+            cached != null -> cached
+            loadingState.initialLocalLoaded -> {
+                val win = EventsEngine.paginate(events, EventsEngine.DEFAULT_PAGE_SIZE, EventsEngine.DEFAULT_PAGE_SIZE)
+                val secs = EventsEngine.groupByDay(win.visibleItems, nowEpochSec)
+                EventsViewSnapshot(
+                    ready = true,
+                    isFiltering = false,
+                    lastFilterKey = defaultKey,
+                    filteredEvents = events,
+                    pageWindow = win,
+                    daySections = secs
+                )
+            }
+            else -> EventsViewSnapshot()
+        }
+    }
+
     // 1) Off-thread Filter + Sort ONLY when source/filters change (NEVER re-sorts during infinite scroll!)
-    var eventsFilterReady by remember { mutableStateOf(false) }
+    var eventsFilterReady by remember { mutableStateOf(initialEventsView.ready) }
     var eventsIsFiltering by remember { mutableStateOf(false) }
-    var eventsLastFilterKey by remember { mutableStateOf("") }
-    var filteredEvents by remember { mutableStateOf<List<DoorEventItem>>(emptyList()) }
+    var eventsLastFilterKey by remember { mutableStateOf(initialEventsView.lastFilterKey) }
+    var filteredEvents by remember { mutableStateOf(initialEventsView.filteredEvents) }
     // Category & Role Filter Chips (all off-main-thread!)
     var knownRoleFilter by remember { mutableStateOf("الكل") }
     val eventRoleOptions = remember(events) { FaceRoles.collectEventRoleFilters(events) }
@@ -2090,7 +2304,18 @@ fun EventsPage(
         if (categoryFilter != "face_known") knownRoleFilter = "الكل"
     }
     LaunchedEffect(events, categoryFilter, knownRoleFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
-        val nextKey = "$categoryFilter|$knownRoleFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode"
+        val nextKey = "$categoryFilter|$knownRoleFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode|$filterTimeKey"
+        val curSig = TabViewSnapshotCache.eventsSignature(events)
+        if (TabViewSnapshotCache.eventsSig == curSig &&
+            TabViewSnapshotCache.eventsFilterKey == nextKey &&
+            TabViewSnapshotCache.eventsView != null
+        ) {
+            filteredEvents = TabViewSnapshotCache.eventsView!!.filteredEvents
+            eventsLastFilterKey = nextKey
+            eventsIsFiltering = false
+            eventsFilterReady = true
+            return@LaunchedEffect
+        }
         if (eventsFilterReady && eventsLastFilterKey != nextKey && events.size > 24) {
             eventsIsFiltering = true
         }
@@ -2112,9 +2337,18 @@ fun EventsPage(
     }
 
     // 2) Fast O(k) Off-thread Pagination + Day Grouping slice when visibleLimit or groupByDay changes
-    var eventsViewState by remember { mutableStateOf(EventsViewSnapshot()) }
+    var eventsViewState by remember { mutableStateOf(initialEventsView) }
     LaunchedEffect(filteredEvents, visibleLimit, groupByDay, eventsFilterReady) {
         if (!eventsFilterReady) return@LaunchedEffect
+        val curSig = TabViewSnapshotCache.eventsSignature(events)
+        if (groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE &&
+            TabViewSnapshotCache.eventsSig == curSig &&
+            TabViewSnapshotCache.eventsFilterKey == eventsLastFilterKey &&
+            TabViewSnapshotCache.eventsView != null
+        ) {
+            eventsViewState = TabViewSnapshotCache.eventsView!!
+            return@LaunchedEffect
+        }
         val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
         val computed = withContext(Dispatchers.Default) {
             val win = EventsEngine.paginate(filteredEvents, visibleLimit, EventsEngine.DEFAULT_PAGE_SIZE)
@@ -2127,6 +2361,11 @@ fun EventsPage(
                 pageWindow = win,
                 daySections = sections
             )
+        }
+        if (groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE) {
+            TabViewSnapshotCache.eventsSig = curSig
+            TabViewSnapshotCache.eventsFilterKey = eventsLastFilterKey
+            TabViewSnapshotCache.eventsView = computed
         }
         eventsViewState = computed
     }
@@ -2189,11 +2428,15 @@ fun EventsPage(
     }
 
     val selectedEventsList = remember(events, selectedIds) {
-        val byId = events.associateBy { it.id }
-        selectedIds.mapNotNull { byId[it] }
+        if (selectedIds.isEmpty()) emptyList()
+        else {
+            val byId = events.associateBy { it.id }
+            selectedIds.mapNotNull { byId[it] }
+        }
     }
     val selectedMediaRecordings = remember(selectedEventsList) {
-        selectedEventsList.mapNotNull { ev ->
+        if (selectedEventsList.isEmpty()) emptyList()
+        else selectedEventsList.mapNotNull { ev ->
             val u = EventsEngine.primaryMediaUrl(ev) ?: return@mapNotNull null
             val k = EventsEngine.primaryMediaKind(ev)
             val fname = u.substringBefore('?').substringAfterLast('/')
@@ -2202,7 +2445,7 @@ fun EventsPage(
         }.distinctBy { it.url }
     }
     val allFilteredSelected = remember(filteredEvents, selectedIds) {
-        filteredEvents.isNotEmpty() && filteredEvents.all { it.id in selectedIds }
+        selectedIds.isNotEmpty() && filteredEvents.isNotEmpty() && filteredEvents.all { it.id in selectedIds }
     }
 
     val selectionDockBottom = if (navOnTop) 14.dp else dockPromptClearance
@@ -2421,29 +2664,11 @@ fun EventsPage(
                 }
             }
 
-            // 3) EXPANDABLE CONCENTRIC FILTER & SORT TRAY (Collapsed by default -> frees ~64dp vertically!)
-            LibraryAdvancedFilterTray(
-                expanded = filtersExpanded,
-                sortOptions = EVENTS_SORT_OPTIONS,
-                selectedSort = sortMode,
-                onSelectSort = { sortMode = it },
-                dateRange = dateRange,
-                onSelectDateRange = { range ->
-                    dateRange = range
-                    selectedDayKey = null
-                },
-                timeOfDay = timeOfDay,
-                onSelectTimeOfDay = { timeOfDay = it },
-                groupByDay = groupByDay,
-                onToggleGroupByDay = { groupByDay = it },
-                hasAnyActiveFilter = hasActiveFilters,
-                onResetAll = ::resetAllEventsFilters
-            )
-
-            // 4) LAZY LOADING EVENTS LIST (FRAME-0 RTL SHIMMER -> CROSSFADE -> INFINITE SCROLL; Summary stays usable even on 0-match filter!)
+            // 3+4) FIXED-HEIGHT EVENTS FEED + GPU-OVERLAY CONCENTRIC FILTER TRAY (0 list re-measures on tray open/close!)
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             SkeletonTransition(
                 isLoading = showEventsSkeleton,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxSize(),
                 skeleton = {
                     EventsListSkeleton(
                         modifier = Modifier
@@ -2509,7 +2734,8 @@ fun EventsPage(
                         }
                     }
                 } else {
-                    CompositionLocalProvider(LocalScrollBusyProvider provides { listState.isScrollInProgress }) {
+                    val eventsScrollBusyProvider = remember(listState) { { listState.isScrollInProgress } }
+                    CompositionLocalProvider(LocalScrollBusyProvider provides eventsScrollBusyProvider) {
                         LazyColumn(
                             state = listState,
                             contentPadding = PaddingValues(top = 2.dp, bottom = effectiveListBottomPad),
@@ -2532,7 +2758,7 @@ fun EventsPage(
                             if (groupByDay) {
                                 daySections.forEach { section ->
                                     item(key = "ev_day_${section.dayKey}", contentType = "ev_day_header") {
-                                        val allInDaySelected = section.items.isNotEmpty() && section.items.all { it.id in selectedIds }
+                                        val allInDaySelected = selectionMode && selectedIds.isNotEmpty() && section.items.isNotEmpty() && section.items.all { it.id in selectedIds }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -2753,6 +2979,26 @@ fun EventsPage(
                     }
                 }
             }
+            LibraryAdvancedFilterTray(
+                expanded = filtersExpanded,
+                sortOptions = EVENTS_SORT_OPTIONS,
+                selectedSort = sortMode,
+                onSelectSort = { sortMode = it },
+                dateRange = dateRange,
+                onSelectDateRange = { range ->
+                    dateRange = range
+                    selectedDayKey = null
+                },
+                timeOfDay = timeOfDay,
+                onSelectTimeOfDay = { timeOfDay = it },
+                groupByDay = groupByDay,
+                onToggleGroupByDay = { groupByDay = it },
+                hasAnyActiveFilter = hasActiveFilters,
+                onResetAll = ::resetAllEventsFilters,
+                onDismiss = { filtersExpanded = false },
+                modifier = Modifier.zIndex(4f)
+            )
+            }
         }
 
         // Quick Jump-to-Top Button (automatically clears above FloatingSelectionDock!)
@@ -2955,14 +3201,13 @@ fun EventsPage(
                 )
             }
             Text("اختر الشخص المراد إضافة اللقطة لملفه:", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMuted)
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 220.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .heightIn(max = 220.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                faces.forEach { f ->
+                items(items = faces, key = { it.id }, contentType = { "face_pick_row" }) { f ->
                     val isSel = selectedTargetId == f.id
                     Surface(
                         onClick = { if (!mergingNow) selectedTargetId = f.id },
@@ -3265,14 +3510,13 @@ internal fun CorrectPersonAttributionDialog(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
                 )
             } else {
-                Column(
+                LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 215.dp)
-                        .verticalScroll(rememberScrollState()),
+                        .heightIn(max = 215.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    filteredFaces.forEach { f ->
+                    items(items = filteredFaces, key = { it.id }, contentType = { "face_pick_row" }) { f ->
                         val isCurrent = f.id == currentFaceId
                         val isSel = !isCurrent && selectedTargetId == f.id
                         Surface(
@@ -3511,14 +3755,19 @@ private fun EventRowCard(
                     .clip(RoundedCornerShape(12.dp))
             ) {
                 if (hasMedia) {
-                    val primaryUrl = if (isVideo) event.videoUrl else event.snapshotUrl
-                    val fallbackUrl = if (isVideo) event.snapshotUrl else event.videoUrl
+                    // Always prefer lightweight JPEG snapshotUrl as primary thumbnail (avoids heavy MediaMetadataRetriever
+                    // Range fetches for video events that already carry a crisp snapshot!), while keeping the Video badge & play overlay!
+                    val hasSnap = !event.snapshotUrl.isNullOrBlank()
+                    val primaryUrl = if (hasSnap) event.snapshotUrl else event.videoUrl
+                    val primaryIsVideo = !hasSnap && isVideo
+                    val fallbackUrl = if (hasSnap) event.videoUrl else event.snapshotUrl
+                    val fallbackIsVideo = hasSnap && isVideo
                     MediaThumbnail(
                         cfg = cfg,
                         url = primaryUrl,
-                        isVideo = isVideo,
+                        isVideo = primaryIsVideo,
                         fallbackUrl = fallbackUrl,
-                        fallbackIsVideo = !isVideo,
+                        fallbackIsVideo = fallbackIsVideo,
                         rejectBlankFrame = true,
                         showVideoPlayOverlay = isVideo,
                         emptyContent = {
@@ -3824,7 +4073,6 @@ private fun EventSemanticThumbPlaceholder(
 }
 
 // ==================== PAGE 3: PROFESSIONAL RECORDINGS LIBRARY ====================
-@Immutable
 private data class RecordingsViewSnapshot(
     val ready: Boolean = false,
     val isFiltering: Boolean = false,
@@ -3878,7 +4126,6 @@ fun RecordingsPage(
     var busyActionText by remember { mutableStateOf<String?>(null) }
     var pendingDeleteItems by remember { mutableStateOf<List<RecordingItem>>(emptyList()) }
     var renamingItem by remember { mutableStateOf<RecordingItem?>(null) }
-    var renameInput by remember { mutableStateOf("") }
     var detailsItem by remember { mutableStateOf<RecordingItem?>(null) }
     var correctPersonRec by remember { mutableStateOf<RecordingItem?>(null) }
 
@@ -3916,18 +4163,66 @@ fun RecordingsPage(
 
     val totalPhotos = remember(recordings) { recordings.count { it.kind != "video" } }
     val totalVideos = remember(recordings) { recordings.count { it.kind == "video" } }
-    var dayCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    val initialRecSig = remember { TabViewSnapshotCache.recSignature(recordings) }
+    var dayCounts by remember {
+        val cached = if (TabViewSnapshotCache.recDayCountsSig == initialRecSig) TabViewSnapshotCache.recDayCounts else null
+        mutableStateOf(cached ?: emptyMap())
+    }
     LaunchedEffect(recordings) {
-        dayCounts = withContext(Dispatchers.Default) { RecordingsEngine.countByDay(recordings) }
+        val sig = TabViewSnapshotCache.recSignature(recordings)
+        if (TabViewSnapshotCache.recDayCountsSig == sig && TabViewSnapshotCache.recDayCounts != null) {
+            dayCounts = TabViewSnapshotCache.recDayCounts!!
+            return@LaunchedEffect
+        }
+        val computedCounts = withContext(Dispatchers.Default) { RecordingsEngine.countByDay(recordings) }
+        TabViewSnapshotCache.recDayCountsSig = sig
+        TabViewSnapshotCache.recDayCounts = computedCounts
+        dayCounts = computedCounts
+    }
+
+    // Seed Frame-0 snapshot synchronously when local data is already hydrated (eliminates 50-node skeleton flash on tab re-entry!)
+    val initialRecView = remember {
+        val initFilter = initialFilter ?: "all"
+        val defaultKey = "$initFilter|${DateRangeFilter.ALL}|null|${TimeOfDayFilter.ALL}||${RecordingsSort.NEWEST}|0"
+        val cached = if (TabViewSnapshotCache.recSig == initialRecSig &&
+            TabViewSnapshotCache.recFilterKey == defaultKey
+        ) TabViewSnapshotCache.recView else null
+        when {
+            cached != null -> cached
+            loadingState.initialLocalLoaded && initFilter == "all" -> {
+                val paged = recordings.take(12)
+                val secs = RecordingsEngine.groupByDay(paged, nowEpochSec)
+                RecordingsViewSnapshot(
+                    ready = true,
+                    isFiltering = false,
+                    lastFilterKey = defaultKey,
+                    filteredItems = recordings,
+                    pagedItems = paged,
+                    daySections = secs
+                )
+            }
+            else -> RecordingsViewSnapshot()
+        }
     }
 
     // 1) Off-thread Filter + Sort + Stats ONLY when source/filters change (ZERO re-sorting on scroll pagination!)
-    var recFilterReady by remember { mutableStateOf(false) }
+    var recFilterReady by remember { mutableStateOf(initialRecView.ready) }
     var recIsFiltering by remember { mutableStateOf(false) }
-    var recLastFilterKey by remember { mutableStateOf("") }
-    var recFilteredBundle by remember { mutableStateOf(RecordingsViewSnapshot()) }
+    var recLastFilterKey by remember { mutableStateOf(initialRecView.lastFilterKey) }
+    var recFilteredBundle by remember { mutableStateOf(initialRecView) }
     LaunchedEffect(recordings, kindFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
-        val nextKey = "$kindFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode"
+        val nextKey = "$kindFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode|$filterTimeKey"
+        val curSig = TabViewSnapshotCache.recSignature(recordings)
+        if (TabViewSnapshotCache.recSig == curSig &&
+            TabViewSnapshotCache.recFilterKey == nextKey &&
+            TabViewSnapshotCache.recView != null
+        ) {
+            recFilteredBundle = TabViewSnapshotCache.recView!!
+            recLastFilterKey = nextKey
+            recIsFiltering = false
+            recFilterReady = true
+            return@LaunchedEffect
+        }
         if (recFilterReady && recLastFilterKey != nextKey && recordings.size > 24) {
             recIsFiltering = true
         }
@@ -3950,9 +4245,18 @@ fun RecordingsPage(
     }
 
     // 2) Fast O(k) Off-thread Pagination + Day Grouping slice when visibleLimit or groupByDay changes
-    var recViewState by remember { mutableStateOf(RecordingsViewSnapshot()) }
+    var recViewState by remember { mutableStateOf(initialRecView) }
     LaunchedEffect(recFilteredBundle, visibleLimit, groupByDay, recFilterReady) {
         if (!recFilterReady) return@LaunchedEffect
+        val curSig = TabViewSnapshotCache.recSignature(recordings)
+        if (groupByDay && visibleLimit == 12 &&
+            TabViewSnapshotCache.recSig == curSig &&
+            TabViewSnapshotCache.recFilterKey == recLastFilterKey &&
+            TabViewSnapshotCache.recView != null
+        ) {
+            recViewState = TabViewSnapshotCache.recView!!
+            return@LaunchedEffect
+        }
         val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
         val computed = withContext(Dispatchers.Default) {
             val paged = recFilteredBundle.filteredItems.take(visibleLimit)
@@ -3963,6 +4267,11 @@ fun RecordingsPage(
                 pagedItems = paged,
                 daySections = sections
             )
+        }
+        if (groupByDay && visibleLimit == 12) {
+            TabViewSnapshotCache.recSig = curSig
+            TabViewSnapshotCache.recFilterKey = recLastFilterKey
+            TabViewSnapshotCache.recView = computed
         }
         recViewState = computed
     }
@@ -3991,11 +4300,14 @@ fun RecordingsPage(
     }
 
     val selectedItemsList = remember(filteredItems, recordings, selectedUrls) {
-        val byUrl = recordings.associateBy { it.url }
-        selectedUrls.mapNotNull { byUrl[it] }
+        if (selectedUrls.isEmpty()) emptyList()
+        else {
+            val byUrl = recordings.associateBy { it.url }
+            selectedUrls.mapNotNull { byUrl[it] }
+        }
     }
     val allFilteredSelected = remember(filteredItems, selectedUrls) {
-        filteredItems.isNotEmpty() && filteredItems.all { it.url in selectedUrls }
+        selectedUrls.isNotEmpty() && filteredItems.isNotEmpty() && filteredItems.all { it.url in selectedUrls }
     }
     val advancedFilterCount = LibraryFilterPolicy.countRecordingsAdvancedFilters(
         dateRange = dateRange,
@@ -4044,7 +4356,6 @@ fun RecordingsPage(
 
     fun startRename(item: RecordingItem) {
         renamingItem = item
-        renameInput = item.customTitle ?: RecordingsEngine.displayTitleFor(item)
     }
 
     fun runExport(items: List<RecordingItem>) {
@@ -4206,29 +4517,11 @@ fun RecordingsPage(
                 }
             }
 
-            // 3) EXPANDABLE CONCENTRIC FILTER & SORT TRAY (Collapsed by default -> matches EventsPage 1:1!)
-            LibraryAdvancedFilterTray(
-                expanded = filtersExpanded,
-                sortOptions = RECORDINGS_SORT_OPTIONS,
-                selectedSort = sortMode,
-                onSelectSort = { sortMode = it },
-                dateRange = dateRange,
-                onSelectDateRange = { range ->
-                    dateRange = range
-                    selectedDayKey = null
-                },
-                timeOfDay = timeOfDay,
-                onSelectTimeOfDay = { timeOfDay = it },
-                groupByDay = groupByDay,
-                onToggleGroupByDay = { groupByDay = it },
-                hasAnyActiveFilter = hasActiveFilters,
-                onResetAll = ::resetAllRecordingsFilters
-            )
-
-            // 4) LAZY LOADING GRID (FRAME-0 RTL SHIMMER -> CROSSFADE -> 60/120FPS INFINITE SCROLL GRID)
+            // 3+4) FIXED-HEIGHT RECORDINGS GRID + GPU-OVERLAY CONCENTRIC FILTER TRAY (0 grid re-measures on tray open/close!)
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             SkeletonTransition(
                 isLoading = showRecSkeleton,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxSize(),
                 skeleton = {
                     RecordingsGridSkeleton(
                         modifier = Modifier
@@ -4264,7 +4557,8 @@ fun RecordingsPage(
                         }
                     }
                 } else {
-                    CompositionLocalProvider(LocalScrollBusyProvider provides { gridState.isScrollInProgress }) {
+                    val recScrollBusyProvider = remember(gridState) { { gridState.isScrollInProgress } }
+                    CompositionLocalProvider(LocalScrollBusyProvider provides recScrollBusyProvider) {
                         LazyVerticalGrid(
                             state = gridState,
                             columns = GridCells.Fixed(2),
@@ -4280,7 +4574,7 @@ fun RecordingsPage(
                                         span = { GridItemSpan(maxLineSpan) },
                                         contentType = "rec_day_header"
                                     ) {
-                                        val allInDaySelected = section.items.isNotEmpty() && section.items.all { it.url in selectedUrls }
+                                        val allInDaySelected = selectionMode && selectedUrls.isNotEmpty() && section.items.isNotEmpty() && section.items.all { it.url in selectedUrls }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -4433,6 +4727,26 @@ fun RecordingsPage(
                     }
                 }
             }
+            LibraryAdvancedFilterTray(
+                expanded = filtersExpanded,
+                sortOptions = RECORDINGS_SORT_OPTIONS,
+                selectedSort = sortMode,
+                onSelectSort = { sortMode = it },
+                dateRange = dateRange,
+                onSelectDateRange = { range ->
+                    dateRange = range
+                    selectedDayKey = null
+                },
+                timeOfDay = timeOfDay,
+                onSelectTimeOfDay = { timeOfDay = it },
+                groupByDay = groupByDay,
+                onToggleGroupByDay = { groupByDay = it },
+                hasAnyActiveFilter = hasActiveFilters,
+                onResetAll = ::resetAllRecordingsFilters,
+                onDismiss = { filtersExpanded = false },
+                modifier = Modifier.zIndex(4f)
+            )
+            }
         }
 
         // Quick Jump-to-Top Floating Button when scrolled down (automatically clears above FloatingSelectionDock!)
@@ -4532,54 +4846,17 @@ fun RecordingsPage(
         )
     }
 
-    // ==================== RENAME DIALOG ====================
+    // ==================== ISOLATED RENAME DIALOG (0 grid recompositions while typing!) ====================
     renamingItem?.let { target ->
-        var renamingRecNow by remember(target.url) { mutableStateOf(false) }
-        SmartActionDialog(
-            title = "إعادة تسمية اللقطة",
-            icon = AppIcons.Edit,
-            iconTint = p.accentBlue,
-            confirmBusy = renamingRecNow,
-            onDismiss = { if (!renamingRecNow) renamingItem = null },
-            confirmLabel = if (renamingRecNow) "جاري الحفظ..." else "حفظ الاسم",
-            onConfirm = {
-                if (renamingRecNow) return@SmartActionDialog
-                renamingRecNow = true
-                val draft = renameInput
-                scope.launch {
-                    try {
-                        val (ok, msg) = DoorRepository.renameMedia(ctx, target.url, draft)
-                        onToast(msg)
-                        renamingItem = null
-                        if (ok) onRefresh()
-                    } finally {
-                        renamingRecNow = false
-                    }
-                }
+        RecordingRenameDialog(
+            target = target,
+            onDismiss = { renamingItem = null },
+            onToast = onToast,
+            onRenamed = {
+                renamingItem = null
+                onRefresh()
             }
-        ) {
-            OutlinedTextField(
-                value = renameInput,
-                onValueChange = { if (it.length <= 80) renameInput = it },
-                label = { Text("الاسم الجديد") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Text(
-                text = "${renameInput.length}/80 • اترك الحقل فارغاً لاستعادة الاسم الافتراضي",
-                fontSize = 11.sp,
-                color = p.textMuted
-            )
-            if (!target.customTitle.isNullOrBlank()) {
-                TextButton(
-                    onClick = { renameInput = "" },
-                    contentPadding = PaddingValues(0.dp)
-                ) {
-                    Text("استعادة الاسم الافتراضي", fontSize = 11.5.sp, color = p.accentBlue)
-                }
-            }
-        }
+        )
     }
 
     // ==================== SAFETY CONFIRMATION DIALOG BEFORE DELETE ====================
@@ -5131,24 +5408,30 @@ private fun ArabicMonthCalendarDialog(
                                         } else {
                                             val isSelected = selectedDayKey == cell.dayKey
                                             val hasItems = cell.itemCount > 0
-                                            Surface(
-                                                onClick = { onSelectDay(cell.dayKey) },
-                                                shape = RoundedCornerShape(11.dp),
-                                                color = when {
-                                                    isSelected -> p.activePill
-                                                    hasItems -> p.accentEmerald.copy(alpha = 0.12f)
-                                                    else -> Color.Transparent
-                                                },
-                                                border = when {
-                                                    isSelected -> null
-                                                    cell.isToday -> BorderStroke(1.4.dp, p.accentEmerald)
-                                                    hasItems -> BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.35f))
-                                                    else -> null
-                                                },
-                                                modifier = Modifier.weight(1f).height(42.dp)
+                                            val cellShape = RoundedCornerShape(11.dp)
+                                            val cellBg = when {
+                                                isSelected -> p.activePill
+                                                hasItems -> p.accentEmerald.copy(alpha = 0.12f)
+                                                else -> Color.Transparent
+                                            }
+                                            val cellBorder = when {
+                                                isSelected -> null
+                                                cell.isToday -> BorderStroke(1.4.dp, p.accentEmerald)
+                                                hasItems -> BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.35f))
+                                                else -> null
+                                            }
+                                            // Lightweight Box instead of 42 M3 Surface nodes -> <12ms dialog open!
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(42.dp)
+                                                    .clip(cellShape)
+                                                    .background(cellBg)
+                                                    .then(if (cellBorder != null) Modifier.border(cellBorder, cellShape) else Modifier)
+                                                    .clickable(role = Role.Button) { onSelectDay(cell.dayKey) },
+                                                contentAlignment = Alignment.Center
                                             ) {
                                                 Column(
-                                                    modifier = Modifier.fillMaxSize(),
                                                     horizontalAlignment = Alignment.CenterHorizontally,
                                                     verticalArrangement = Arrangement.Center
                                                 ) {
@@ -5213,6 +5496,67 @@ private fun ArabicMonthCalendarDialog(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordingRenameDialog(
+    target: RecordingItem,
+    onDismiss: () -> Unit,
+    onToast: (String) -> Unit,
+    onRenamed: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var renameInput by remember(target.url) {
+        mutableStateOf(target.customTitle ?: RecordingsEngine.displayTitleFor(target))
+    }
+    var renamingRecNow by remember(target.url) { mutableStateOf(false) }
+
+    SmartActionDialog(
+        title = "إعادة تسمية اللقطة",
+        icon = AppIcons.Edit,
+        iconTint = p.accentBlue,
+        confirmBusy = renamingRecNow,
+        onDismiss = { if (!renamingRecNow) onDismiss() },
+        confirmLabel = if (renamingRecNow) "جاري الحفظ..." else "حفظ الاسم",
+        onConfirm = {
+            if (renamingRecNow) return@SmartActionDialog
+            renamingRecNow = true
+            val draft = renameInput
+            scope.launch {
+                try {
+                    val (ok, msg) = DoorRepository.renameMedia(ctx, target.url, draft)
+                    onToast(msg)
+                    if (ok) onRenamed() else onDismiss()
+                } finally {
+                    renamingRecNow = false
+                }
+            }
+        }
+    ) {
+        OutlinedTextField(
+            value = renameInput,
+            onValueChange = { if (it.length <= 80) renameInput = it },
+            label = { Text("الاسم الجديد") },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = "${renameInput.length}/80 • اترك الحقل فارغاً لاستعادة الاسم الافتراضي",
+            fontSize = 11.sp,
+            color = p.textMuted
+        )
+        if (!target.customTitle.isNullOrBlank()) {
+            TextButton(
+                onClick = { renameInput = "" },
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Text("استعادة الاسم الافتراضي", fontSize = 11.5.sp, color = p.accentBlue)
             }
         }
     }
@@ -5598,7 +5942,10 @@ fun FacesPage(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val syncStatus by FaceSyncManager.status.collectAsState()
-    val liveAiOverlay by OnDeviceVisionEngine.overlayState.collectAsState()
+    // Collect ONLY boolean aiReady so 5-10fps AI bounding-box ticks NEVER recompose FacesPage!
+    val liveAiReady by remember {
+        OnDeviceVisionEngine.overlayState.map { it.aiReady }.distinctUntilChanged()
+    }.collectAsState(initial = OnDeviceVisionEngine.overlayState.value.aiReady)
     var showAddFaceDialog by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf(false) }
     var transferTabIsImport by remember { mutableStateOf(false) }
@@ -5622,8 +5969,8 @@ fun FacesPage(
         if (faces.isEmpty()) 0 else faces.map { it.learningPercent }.average().toInt().coerceIn(0, 100)
     }
     var visibleFaceLimit by remember { mutableIntStateOf(12) }
-    var facesListReady by remember { mutableStateOf(false) }
-    var filteredFaces by remember { mutableStateOf<List<FaceItem>>(emptyList()) }
+    var facesListReady by remember { mutableStateOf(loadingState.initialLocalLoaded) }
+    var filteredFaces by remember { mutableStateOf(if (loadingState.initialLocalLoaded) faces else emptyList()) }
 
     LaunchedEffect(roleFilter) {
         visibleFaceLimit = 12
@@ -5808,7 +6155,8 @@ fun FacesPage(
         }
     }
 
-    CompositionLocalProvider(LocalScrollBusyProvider provides { listState.isScrollInProgress }) {
+    val facesScrollBusyProvider = remember(listState) { { listState.isScrollInProgress } }
+    CompositionLocalProvider(LocalScrollBusyProvider provides facesScrollBusyProvider) {
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -5914,7 +6262,7 @@ fun FacesPage(
         // 2) Compact Live Face Learning Status Card (Engine readiness, enrolled count, samples, DB strength)
         item(key = "faces_learning_status", contentType = "faces_learning") {
             val isDirect = DoorRepository.usesDirectCloud(cfg)
-            val engineActive = !isDirect || (cfg.onDeviceAiEnabled && (FaceAiEngine.isReady() || liveAiOverlay.aiReady))
+            val engineActive = !isDirect || (cfg.onDeviceAiEnabled && (FaceAiEngine.isReady() || liveAiReady))
             val engineStatusLabel = when {
                 !isDirect -> "عبر الكمبيوتر"
                 !cfg.onDeviceAiEnabled -> "متوقف"
@@ -7262,7 +7610,10 @@ fun SecurityPage(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             // Quick Alert Snooze Card (mutes non-critical motion/known-face alerts for 15m/1h; critical alerts stay active!)
-            var snoozeRemMin by remember { mutableStateOf(AlertSnoozeManager.remainingMinutes(ctx)) }
+            var snoozeRemMin by remember { mutableStateOf(0) }
+            LaunchedEffect(ctx) {
+                snoozeRemMin = withContext(Dispatchers.IO) { AlertSnoozeManager.remainingMinutes(ctx) }
+            }
             Surface(shape = RoundedCornerShape(18.dp), color = p.surface, border = BorderStroke(1.dp, if (snoozeRemMin > 0) p.warnAmber.copy(alpha = 0.5f) else p.border)) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -7673,18 +8024,23 @@ internal fun SettingsPage(
     var bgHeadlessMinBat by remember(cfg.backgroundHeadlessMinBatteryPct) { mutableStateOf(cfg.backgroundHeadlessMinBatteryPct) }
     var testingBgBurst by remember { mutableStateOf(false) }
     var lastManualTestMsg by remember { mutableStateOf<String?>(null) }
-    var exactAlarmGranted by remember {
-        mutableStateOf(
+    var exactAlarmGranted by remember { mutableStateOf(true) }
+    LaunchedEffect(ctx) {
+        exactAlarmGranted = withContext(Dispatchers.IO) {
             android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
                 (ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
-        )
+        }
     }
     val settingsLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    DisposableEffect(settingsLifecycleOwner) {
+    DisposableEffect(settingsLifecycleOwner, ctx) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                exactAlarmGranted = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
-                    (ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
+                scope.launch {
+                    exactAlarmGranted = withContext(Dispatchers.IO) {
+                        android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                            (ctx.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
+                    }
+                }
             }
         }
         settingsLifecycleOwner.lifecycle.addObserver(obs)
@@ -7875,21 +8231,22 @@ internal fun SettingsPage(
 
         Spacer(Modifier.height(10.dp))
 
-        // Instant direct sub-tab switching with clean scroll-to-top per tab (zero dual-FBO Crossfade overhead!)
-        val settingsScrollState = rememberScrollState()
-        LaunchedEffect(activeTab) { settingsScrollState.scrollTo(0) }
+        // True LazyColumn sub-tab rendering: inflates ONLY visible cards on entry & during HorizontalPager neighbor swipes!
+        val settingsListState = rememberLazyListState()
+        LaunchedEffect(activeTab) { settingsListState.scrollToItem(0) }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            Column(
+            LazyColumn(
+                state = settingsListState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .imePadding()
-                    .verticalScroll(settingsScrollState)
-                    .padding(bottom = bottomPad),
+                    .imePadding(),
+                contentPadding = PaddingValues(bottom = bottomPad),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 when (activeTab) {
                     // ==================== TAB 1: CONNECTION, MODE & PC SYNC ====================
                     SettingsTab.CONNECTION -> {
+                        item(key = "set_conn_banner", contentType = "banner") {
                         // Live Connection Banner (calm RTL skeleton while first health probe completes)
                         if (health == null && !loadingState.initialHealthLoaded) {
                             SkeletonBox(
@@ -7945,8 +8302,10 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
 
                         // Operating Mode Card
+                        item(key = "set_conn_mode", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.Wifi,
                             title = "طريقة الاتصال",
@@ -7992,8 +8351,10 @@ internal fun SettingsPage(
                                 lineHeight = 17.sp
                             )
                         }
+                        }
 
                         // Instant Incoming Doorbell Call Card (Full-Screen + Floating CallStyle + Tuya Pulsar + Local Simulator)
+                        item(key = "set_conn_doorbell", contentType = "card") {
                         SettingsDoorbellCallCard(
                             cfg = buildCurrentCfg(),
                             opMode = opMode,
@@ -8023,8 +8384,10 @@ internal fun SettingsPage(
                             },
                             onToast = onToast
                         )
+                        }
 
                         // Notifications Card — Rich Status-Bar Photo Notifications & Granular Controls
+                        item(key = "set_conn_alerts", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.Bell,
                             title = "التنبيهات والمراقبة",
@@ -8437,8 +8800,10 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
 
                         // PC Connection Card (clean, everyday labels — no Server URL / API Token / SHA-256 hex clutter!)
+                        item(key = "set_conn_pc_sync", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.Monitor,
                             title = "الربط مع الكمبيوتر",
@@ -8558,10 +8923,12 @@ internal fun SettingsPage(
                                 Text(if (savingConn) "جاري الحفظ..." else "حفظ إعدادات الاتصال", fontWeight = FontWeight.Bold)
                             }
                         }
+                        }
                     }
 
                     // ==================== TAB 2: CAMERA PAIRING & FAMILY TRANSFER ====================
                     SettingsTab.CLOUD -> {
+                        item(key = "set_cloud_creds", contentType = "card") {
                         SkeletonTransition(
                             isLoading = !credsLoaded,
                             skeleton = { SettingsFieldsSkeleton(fieldCount = 5) }
@@ -8652,7 +9019,9 @@ internal fun SettingsPage(
                                                 try {
                                                     withContext(Dispatchers.IO) { SecureCredentialsStore.save(ctx, nextCreds) }
                                                     TuyaCloudClient.invalidateToken()
+                                                    DoorRepository.clearTransientCaches()
                                                     onSaveLocal(buildCurrentCfg(), false)
+                                                    onRefresh()
                                                     onToast("تم حفظ بيانات ربط الكاميرا")
                                                 } finally {
                                                     savingTuya = false
@@ -8674,8 +9043,10 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
 
                         // Family Phone Transfer Card
+                        item(key = "set_cloud_transfer", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.Zap,
                             title = "نقل الإعدادات لهاتف آخر",
@@ -8758,9 +9129,11 @@ internal fun SettingsPage(
                                                     tEndpoint = dec.endpoint; tAccessId = dec.accessId; tAccessSecret = dec.accessSecret
                                                     tUid = dec.uid; tDeviceId = dec.deviceId; tOpenScene = dec.openSceneId
                                                     TuyaCloudClient.invalidateToken()
+                                                    DoorRepository.clearTransientCaches()
                                                     importCredsText = ""
                                                     provPin = ""
                                                     onSaveLocal(buildCurrentCfg(), false)
+                                                    onRefresh()
                                                     onToast("تم استيراد الإعدادات بنجاح")
                                                 } else {
                                                     onToast("الرمز غير صحيح — تحقق من رمز الحماية")
@@ -8780,12 +9153,16 @@ internal fun SettingsPage(
                                 ) { Text("استيراد وتفعيل", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                             }
                         }
+                        }
                     }
 
                     // ==================== TAB 3: DOOR SAFETY & SMART DETECTION ====================
                     SettingsTab.DOOR -> {
-                        AppLockSettingsCard(onToast = onToast)
+                        item(key = "set_door_applock", contentType = "card") {
+                            AppLockSettingsCard(onToast = onToast)
+                        }
 
+                        item(key = "set_door_safety", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.LockOpen,
                             title = "أمان الباب والذكاء",
@@ -8812,7 +9189,9 @@ internal fun SettingsPage(
                                 onCheckedChange = { onDevAi = it; onSaveLocal(buildCurrentCfg().copy(onDeviceAiEnabled = it), true) }
                             )
                         }
+                        }
 
+                        item(key = "set_door_close", contentType = "card") {
                         val saveDoorCloseNow: (Boolean) -> Unit = { enabledVal ->
                             val devIdTrim = closeDevId.trim()
                             val dpCodeTrim = closeDpCode.trim()
@@ -8883,12 +9262,16 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
                     }
 
                     // ==================== TAB 4: CAMERA POWER & HARDWARE CONTROLS ====================
                     SettingsTab.POWER -> {
-                        BatteryBackgroundStatusCard(onToast = onToast)
+                        item(key = "set_power_battery", contentType = "card") {
+                            BatteryBackgroundStatusCard(onToast = onToast)
+                        }
 
+                        item(key = "set_power_controls", contentType = "card") {
                         SkeletonTransition(
                             isLoading = health == null && !loadingState.initialHealthLoaded,
                             skeleton = {
@@ -9097,10 +9480,12 @@ internal fun SettingsPage(
                         }
                         }
                         }
+                        }
                     }
 
                     // ==================== TAB 5: APPEARANCE & FLOATING DOCK ====================
                     SettingsTab.APPEARANCE -> {
+                        item(key = "set_app_theme", contentType = "card") {
                         SettingsSectionCard(
                             icon = if (darkMode) AppIcons.Moon else AppIcons.Sun,
                             title = "مظهر التطبيق"
@@ -9149,7 +9534,9 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
 
+                        item(key = "set_app_dock", contentType = "card") {
                         SettingsSectionCard(
                             icon = if (navPos == "top") AppIcons.DockTop else AppIcons.DockBottom,
                             title = "موقع الشريط العائم"
@@ -9203,7 +9590,9 @@ internal fun SettingsPage(
                                 }
                             }
                         }
+                        }
 
+                        item(key = "set_app_motion", contentType = "card") {
                         SettingsSectionCard(
                             icon = AppIcons.Zap,
                             title = "الحركة والأنيميشن",
@@ -9219,10 +9608,12 @@ internal fun SettingsPage(
                                 }
                             )
                         }
+                        }
                     }
 
                     // ==================== TAB 6: APP UPDATES (GITHUB RELEASES) ====================
                     SettingsTab.UPDATES -> {
+                        item(key = "set_updates", contentType = "card") {
                         SettingsUpdatesTabContent(
                             autoCheckUpdates = autoCheckUpdates,
                             onToggleAutoCheck = { enabled ->
@@ -9231,6 +9622,7 @@ internal fun SettingsPage(
                             },
                             onToast = onToast
                         )
+                        }
                     }
                 }
             }

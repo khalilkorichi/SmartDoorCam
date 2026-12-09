@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -113,12 +114,19 @@ object ResumableUpdateTransfer {
     private const val PROGRESS_EMIT_INTERVAL_MS = 120L
     const val MAX_APK_BYTES = 512L * 1024L * 1024L // Hard safety cap (512 MB)
 
+    data class BoundedTextResponse(
+        val code: Int,
+        val body: String?,
+        val etag: String?
+    )
+
     fun openValidatedConnection(
         initialUrl: String,
         urlValidator: (String) -> Boolean,
         rangeStart: Long = 0L,
         acceptHeader: String = "application/octet-stream",
         userAgent: String = "SmartDoorCam-Android",
+        ifNoneMatch: String? = null,
         activeConnectionRef: AtomicReference<HttpURLConnection?>? = null
     ): HttpURLConnection {
         var currentUrl = initialUrl.trim()
@@ -134,6 +142,9 @@ object ResumableUpdateTransfer {
                 readTimeout = READ_TIMEOUT_MS
                 setRequestProperty("Accept", acceptHeader)
                 setRequestProperty("User-Agent", userAgent)
+                if (!ifNoneMatch.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", ifNoneMatch.trim())
+                }
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
@@ -155,13 +166,14 @@ object ResumableUpdateTransfer {
         }
     }
 
-    fun fetchBoundedText(
+    fun fetchBoundedTextWithHeaders(
         url: String,
         urlValidator: (String) -> Boolean,
         acceptHeader: String = "application/vnd.github+json",
         userAgent: String = "SmartDoorCam-Android",
+        ifNoneMatch: String? = null,
         maxBytes: Int = 512 * 1024
-    ): Pair<Int, String?> {
+    ): BoundedTextResponse {
         var conn: HttpURLConnection? = null
         return try {
             conn = openValidatedConnection(
@@ -169,11 +181,14 @@ object ResumableUpdateTransfer {
                 urlValidator = urlValidator,
                 rangeStart = 0L,
                 acceptHeader = acceptHeader,
-                userAgent = userAgent
+                userAgent = userAgent,
+                ifNoneMatch = ifNoneMatch
             )
             val code = conn.responseCode
+            val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotBlank() }
+            if (code == 304) return BoundedTextResponse(code = 304, body = null, etag = etag ?: ifNoneMatch)
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            if (stream == null) return code to null
+            if (stream == null) return BoundedTextResponse(code, null, etag)
             val out = ByteArrayOutputStream()
             val buf = ByteArray(8192)
             var total = 0
@@ -182,14 +197,32 @@ object ResumableUpdateTransfer {
                     val n = inp.read(buf)
                     if (n <= 0) break
                     total += n
-                    if (total > maxBytes) return code to null
+                    if (total > maxBytes) return BoundedTextResponse(code, null, etag)
                     out.write(buf, 0, n)
                 }
             }
-            code to String(out.toByteArray(), Charsets.UTF_8)
+            BoundedTextResponse(code, String(out.toByteArray(), Charsets.UTF_8), etag)
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    fun fetchBoundedText(
+        url: String,
+        urlValidator: (String) -> Boolean,
+        acceptHeader: String = "application/vnd.github+json",
+        userAgent: String = "SmartDoorCam-Android",
+        maxBytes: Int = 512 * 1024
+    ): Pair<Int, String?> {
+        val resp = fetchBoundedTextWithHeaders(
+            url = url,
+            urlValidator = urlValidator,
+            acceptHeader = acceptHeader,
+            userAgent = userAgent,
+            ifNoneMatch = null,
+            maxBytes = maxBytes
+        )
+        return resp.code to resp.body
     }
 
     suspend fun computeFileSha256Hex(file: File): String = withContext(Dispatchers.IO) {
@@ -426,10 +459,15 @@ object ResumableUpdateTransfer {
 object AppUpdateDownloader {
     private const val PREFS_NAME = "sdc_update_prefs"
     private const val KEY_LAST_CHECKED_MS = "last_checked_ms"
+    private const val KEY_LAST_ERROR_MS = "last_error_ms"
     private const val KEY_LAST_NOTIFIED_TAG = "last_notified_tag"
-    const val SILENT_LAUNCH_COOLDOWN_MS = 6L * 60L * 60L * 1000L // 6 hours cooldown for silent launch checks
+    private const val KEY_CACHED_ETAG = "cached_release_etag"
+    private const val KEY_CACHED_BODY = "cached_release_body"
+    const val SILENT_LAUNCH_COOLDOWN_MS = DataBudgetDecisions.SILENT_UPDATE_COOLDOWN_MS
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val checkCoalescer = InFlightCoalescer<String, ReleaseInfo?>(scope)
+    private val coalescedWantsUiFeedback = AtomicBoolean(false)
     private val transferMutex = Mutex()
     private val transferGen = AtomicLong(0L)
     private val activeDownloadJob = AtomicReference<Job?>(null)
@@ -471,9 +509,22 @@ object AppUpdateDownloader {
     }
 
     fun shouldRunSilentLaunchCheck(ctx: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val lastMs = ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(KEY_LAST_CHECKED_MS, 0L)
-        return lastMs <= 0L || (nowMs - lastMs) >= SILENT_LAUNCH_COOLDOWN_MS
+        val appCtx = ctx.applicationContext
+        val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastMs = sp.getLong(KEY_LAST_CHECKED_MS, 0L)
+        val lastErrMs = sp.getLong(KEY_LAST_ERROR_MS, 0L)
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val isUnmetered = runCatching {
+            val net = cm?.activeNetwork
+            if (net == null) false else !cm.isActiveNetworkMetered
+        }.getOrElse { NetworkStateMonitor.isWifi(appCtx) }
+        return DataBudgetDecisions.shouldRunSilentUpdateCheck(
+            nowMs = nowMs,
+            lastCheckedMs = lastMs,
+            lastErrorMs = lastErrMs,
+            isUnmeteredNetwork = isUnmetered,
+            cooldownMs = SILENT_LAUNCH_COOLDOWN_MS
+        )
     }
 
     fun getLastNotifiedTag(ctx: Context): String =
@@ -507,13 +558,65 @@ object AppUpdateDownloader {
     suspend fun checkForUpdates(
         ctx: Context,
         silent: Boolean = false
-    ): ReleaseInfo? = withContext(Dispatchers.IO) {
+    ): ReleaseInfo? {
         val appCtx = ctx.applicationContext
+        val prevState = _state.value
+        if (prevState.phase == UpdatePhase.DOWNLOADING || prevState.phase == UpdatePhase.VERIFYING) {
+            return prevState.release
+        }
+        if (!silent) {
+            // Upgrade any already in-flight silent check so manual UI taps always get CHECKING/ERROR feedback!
+            coalescedWantsUiFeedback.set(true)
+            _state.update { cur ->
+                if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
+                else cur.copy(
+                    phase = UpdatePhase.CHECKING,
+                    errorMessage = null,
+                    statusMessage = "جاري التحقق من أحدث إصدار على GitHub..."
+                )
+            }
+        }
+        val result = checkCoalescer.coalesce("github_latest") {
+            try {
+                performCheckForUpdates(appCtx, silent)
+            } finally {
+                coalescedWantsUiFeedback.set(false)
+            }
+        }
+        // Guard against narrow race where a manual tap joined an in-flight silent check right as it returned null/error
+        if (!silent && _state.value.phase == UpdatePhase.CHECKING) {
+            _state.update { cur ->
+                if (cur.phase != UpdatePhase.CHECKING) cur
+                else if (result != null) {
+                    val newer = isNewerRelease(result)
+                    cur.copy(
+                        phase = if (newer) UpdatePhase.AVAILABLE else UpdatePhase.UP_TO_DATE,
+                        release = result,
+                        errorMessage = null,
+                        statusMessage = if (newer) "يتوفر إصدار جديد ${result.tagName}" else "لديك أحدث إصدار بالفعل (v${BuildConfig.VERSION_NAME})"
+                    )
+                } else {
+                    cur.copy(
+                        phase = if (isNewerRelease(cur.release)) UpdatePhase.AVAILABLE else UpdatePhase.ERROR,
+                        errorMessage = "تعذر التحقق من التحديثات حالياً — تحقق من الإنترنت وحاول مجدداً",
+                        statusMessage = "تعذر التحقق من التحديثات"
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    private suspend fun performCheckForUpdates(
+        appCtx: Context,
+        initialSilent: Boolean
+    ): ReleaseInfo? = withContext(Dispatchers.IO) {
         val prevState = _state.value
         if (prevState.phase == UpdatePhase.DOWNLOADING || prevState.phase == UpdatePhase.VERIFYING) {
             return@withContext prevState.release
         }
-        if (!silent) {
+        fun isSilentNow(): Boolean = initialSilent && !coalescedWantsUiFeedback.get()
+        if (!isSilentNow()) {
             _state.update { cur ->
                 if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
                 else cur.copy(
@@ -525,14 +628,20 @@ object AppUpdateDownloader {
         }
         val nowMs = System.currentTimeMillis()
         try {
+            val sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val cachedEtag = sp.getString(KEY_CACHED_ETAG, null)?.takeIf { it.isNotBlank() }
+            val cachedBody = sp.getString(KEY_CACHED_BODY, null)?.takeIf { it.isNotBlank() }
             val ua = "SmartDoorCam-Android/${BuildConfig.VERSION_NAME}"
-            val (code, body) = ResumableUpdateTransfer.fetchBoundedText(
+            val resp = ResumableUpdateTransfer.fetchBoundedTextWithHeaders(
                 url = BuildConfig.GITHUB_LATEST_RELEASE_API,
                 urlValidator = AppUpdateEngine::isAllowedGitHubDownloadUrl,
                 acceptHeader = "application/vnd.github+json",
                 userAgent = ua,
+                ifNoneMatch = if (cachedBody != null) cachedEtag else null,
                 maxBytes = 512 * 1024
             )
+            val code = resp.code
+            val body = if (code == 304 && !cachedBody.isNullOrBlank()) cachedBody else resp.body
             if (code == 404) {
                 saveLastChecked(appCtx, nowMs)
                 _state.update { cur ->
@@ -548,7 +657,8 @@ object AppUpdateDownloader {
                 return@withContext null
             }
             if (code == 403 || code == 429) {
-                if (!silent) {
+                saveLastError(appCtx, nowMs)
+                if (!isSilentNow()) {
                     _state.update { cur ->
                         if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
                         else cur.copy(
@@ -560,8 +670,9 @@ object AppUpdateDownloader {
                 }
                 return@withContext null
             }
-            if (code !in 200..299 || body.isNullOrBlank()) {
-                if (!silent) {
+            if ((code !in 200..299 && code != 304) || body.isNullOrBlank()) {
+                saveLastError(appCtx, nowMs)
+                if (!isSilentNow()) {
                     _state.update { cur ->
                         if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
                         else cur.copy(
@@ -576,7 +687,13 @@ object AppUpdateDownloader {
 
             val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
             var parsed = AppUpdateEngine.parseGitHubReleaseJson(body, abis)
-            saveLastChecked(appCtx, nowMs)
+            saveLastChecked(
+                appCtx = appCtx,
+                tsMs = nowMs,
+                etag = if (code == 304) cachedEtag else resp.etag,
+                body = if (code in 200..299) body else null,
+                keepExistingCache = (code == 304)
+            )
 
             if (parsed == null) {
                 _state.update { cur ->
@@ -586,6 +703,22 @@ object AppUpdateDownloader {
                         release = null,
                         errorMessage = null,
                         statusMessage = "تطبيقك محدث إلى أحدث إصدار متاح",
+                        lastCheckedAtMs = nowMs
+                    )
+                }
+                return@withContext null
+            }
+
+            // Check version BEFORE fetching checksums.txt so up-to-date users incur ZERO extra HTTPS calls!
+            val newer = AppUpdateEngine.isNewerVersion(parsed.tagName, BuildConfig.VERSION_NAME)
+            if (!newer) {
+                _state.update { cur ->
+                    if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
+                    else cur.copy(
+                        phase = UpdatePhase.UP_TO_DATE,
+                        release = parsed,
+                        errorMessage = null,
+                        statusMessage = "لديك أحدث إصدار بالفعل (v${BuildConfig.VERSION_NAME})",
                         lastCheckedAtMs = nowMs
                     )
                 }
@@ -609,21 +742,6 @@ object AppUpdateDownloader {
                         parsed = parsed.copy(expectedSha256 = foundSha)
                     }
                 }
-            }
-
-            val newer = AppUpdateEngine.isNewerVersion(parsed.tagName, BuildConfig.VERSION_NAME)
-            if (!newer) {
-                _state.update { cur ->
-                    if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
-                    else cur.copy(
-                        phase = UpdatePhase.UP_TO_DATE,
-                        release = parsed,
-                        errorMessage = null,
-                        statusMessage = "لديك أحدث إصدار بالفعل (v${BuildConfig.VERSION_NAME})",
-                        lastCheckedAtMs = nowMs
-                    )
-                }
-                return@withContext null
             }
 
             // Inspect ONLY files scoped to this exact release tag + asset identity (purging stale cross-version files!)
@@ -717,7 +835,7 @@ object AppUpdateDownloader {
             }
             return@withContext parsed
         } catch (ce: CancellationException) {
-            if (!silent) {
+            if (!isSilentNow()) {
                 _state.update { cur ->
                     if (cur.phase == UpdatePhase.CHECKING) {
                         cur.copy(
@@ -729,7 +847,8 @@ object AppUpdateDownloader {
             }
             throw ce
         } catch (e: Exception) {
-            if (!silent) {
+            saveLastError(appCtx, nowMs)
+            if (!isSilentNow()) {
                 _state.update { cur ->
                     if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
                     else cur.copy(
@@ -743,10 +862,34 @@ object AppUpdateDownloader {
         }
     }
 
-    private fun saveLastChecked(appCtx: Context, tsMs: Long) {
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private fun saveLastChecked(
+        appCtx: Context,
+        tsMs: Long,
+        etag: String? = null,
+        body: String? = null,
+        keepExistingCache: Boolean = false
+    ) {
+        val ed = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_LAST_CHECKED_MS, tsMs)
+            .putLong(KEY_LAST_ERROR_MS, 0L)
+        if (!keepExistingCache) {
+            // Persist ETag strictly paired with its matching body (clear both if body exceeds cap -> zero ETag/body desync!)
+            if (!etag.isNullOrBlank() && !body.isNullOrBlank() && body.length <= 128 * 1024) {
+                ed.putString(KEY_CACHED_ETAG, etag)
+                ed.putString(KEY_CACHED_BODY, body)
+            } else {
+                ed.remove(KEY_CACHED_ETAG)
+                ed.remove(KEY_CACHED_BODY)
+            }
+        }
+        ed.apply()
+    }
+
+    private fun saveLastError(appCtx: Context, tsMs: Long) {
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_ERROR_MS, tsMs)
             .apply()
     }
 

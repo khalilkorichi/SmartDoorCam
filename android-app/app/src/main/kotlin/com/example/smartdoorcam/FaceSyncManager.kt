@@ -23,6 +23,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -813,12 +814,28 @@ object FaceTransferEngine {
  * - Non-destructive multi-angle merge preserves up to 30 distinct angles per person across phones & PC.
  */
 object FaceSyncManager {
+    private const val SYNC_META_PREFS = "sdc_face_sync_meta"
+    private const val KEY_LAST_SUCCESS_MS = "last_success_ms"
+    private const val KEY_LAST_FAILURE_MS = "last_failure_ms"
+    private const val KEY_LAST_SYNCED_HASH = "last_synced_hash"
+
     private val _status = MutableStateFlow(FaceSyncStatus())
     val status: StateFlow<FaceSyncStatus> = _status.asStateFlow()
     private val syncMutex = Mutex()
 
     @Volatile
     private var lastAttemptMs = 0L
+
+    private fun computeLocalFacesSyncFingerprint(ctx: Context): String {
+        val records = LocalMediaStore.loadAllFaceRecords(ctx)
+        val md = MessageDigest.getInstance("SHA-256")
+        val sorted = records.sortedBy { it.id }
+        for (r in sorted) {
+            val line = "${r.id}|${r.name}|${r.role}|${r.deleted}|${r.updatedAt}|${r.imageFile}|${r.effectiveSampleCount()}\n"
+            md.update(line.toByteArray(Charsets.UTF_8))
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     /** Re-compresses a face thumbnail to compact 144x144 JPEG (~3-5 KB) so clipboard PIN bundles stay tiny & reliable. */
     private fun compactThumbnailForTransfer(rawJpeg: ByteArray): ByteArray {
@@ -857,7 +874,8 @@ object FaceSyncManager {
             if (!r.deleted && r.imageFile.isNotBlank()) {
                 val imgBytes = LocalMediaStore.readFaceImageBytes(ctx, r.imageFile)
                 if (imgBytes != null && imgBytes.size in 100..400_000) {
-                    j.put("image_b64", Base64.encodeToString(imgBytes, Base64.NO_WRAP))
+                    val compactBytes = compactThumbnailForTransfer(imgBytes)
+                    j.put("image_b64", Base64.encodeToString(compactBytes, Base64.NO_WRAP))
                 }
             }
             arr.put(j)
@@ -881,8 +899,21 @@ object FaceSyncManager {
             return@withContext false to if (manual) "أدخل رمز الربط مع الكمبيوتر في الإعدادات أولاً" else ""
         }
         val now = System.currentTimeMillis()
-        if (!manual && now - lastAttemptMs < 15_000L) {
-            return@withContext false to ""
+        val metaPrefs = ctx.applicationContext.getSharedPreferences(SYNC_META_PREFS, Context.MODE_PRIVATE)
+        val currentHash = computeLocalFacesSyncFingerprint(ctx)
+        if (!manual) {
+            if (now - lastAttemptMs < 15_000L) return@withContext false to ""
+            val shouldRun = DataBudgetDecisions.shouldRunAutoFaceSync(
+                manual = false,
+                isWifi = true,
+                hasApiToken = cfg.apiToken.isNotBlank(),
+                nowMs = now,
+                lastSuccessMs = metaPrefs.getLong(KEY_LAST_SUCCESS_MS, 0L),
+                lastFailureMs = metaPrefs.getLong(KEY_LAST_FAILURE_MS, 0L),
+                currentPayloadHash = currentHash,
+                lastSyncedHash = metaPrefs.getString(KEY_LAST_SYNCED_HASH, "") ?: ""
+            )
+            if (!shouldRun) return@withContext false to ""
         }
         if (!syncMutex.tryLock()) {
             return@withContext false to if (manual) "المزامنة قيد التنفيذ حالياً..." else ""
@@ -893,6 +924,7 @@ object FaceSyncManager {
         try {
             val workingBase = discoverPcFast(ctx, cfg.serverUrl)
                 ?: run {
+                    metaPrefs.edit().putLong(KEY_LAST_FAILURE_MS, System.currentTimeMillis()).apply()
                     _status.update { cur ->
                         cur.copy(
                             syncing = false,
@@ -963,6 +995,13 @@ object FaceSyncManager {
             }
             applyMergedFacePayloads(ctx, incomingPayloads, isExplicitPinImport = false)
 
+            val postSyncHash = computeLocalFacesSyncFingerprint(ctx)
+            metaPrefs.edit()
+                .putLong(KEY_LAST_SUCCESS_MS, System.currentTimeMillis())
+                .putLong(KEY_LAST_FAILURE_MS, 0L)
+                .putString(KEY_LAST_SYNCED_HASH, postSyncHash)
+                .apply()
+
             val hhmm = SimpleDateFormat("HH:mm", Locale.US).format(Date())
             val activeCount = FaceAiEngine.activeFaceCount()
             val lbl = "تمت المزامنة ($hhmm) • $activeCount وجه"
@@ -972,6 +1011,7 @@ object FaceSyncManager {
             _status.update { it.copy(syncing = false) }
             throw ce
         } catch (_: Exception) {
+            metaPrefs.edit().putLong(KEY_LAST_FAILURE_MS, System.currentTimeMillis()).apply()
             _status.update { it.copy(syncing = false) }
             false to "تعذرت المزامنة مع الكمبيوتر"
         } finally {

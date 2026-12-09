@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -329,10 +330,10 @@ fun BatteryBackgroundStatusCard(
     var openingNotif by remember { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner, ctx) {
-        BatteryOptimizationHelper.refresh(ctx)
+        scope.launch(Dispatchers.IO) { BatteryOptimizationHelper.refresh(ctx) }
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                BatteryOptimizationHelper.refresh(ctx)
+                scope.launch(Dispatchers.IO) { BatteryOptimizationHelper.refresh(ctx) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)

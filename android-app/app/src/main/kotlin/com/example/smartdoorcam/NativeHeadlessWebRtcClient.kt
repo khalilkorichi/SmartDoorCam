@@ -353,11 +353,12 @@ class NativeHeadlessWebRtcClient(
         val sid = sessionIdRef.get() ?: return
         if (!resolutionSent.compareAndSet(false, true)) return
         // Hardware-verified Tuya quirk: 600ms AFTER DTLS settles (PeerConnectionState.CONNECTED),
-        // send ONE cmdValue=0 (hd=true) to wake H.264 HD encoder!
+        // send ONE cmdValue=0 (hd=true) ONLY if the camera has not already started emitting SD frames!
+        // Saves ~60-70% video data when SD frames are already flowing cleanly to YuNet/SFace.
         thread(isDaemon = true, name = "HeadlessHdWake-$sid") {
             try {
                 Thread.sleep(delayMs)
-                if (!closed.get() && sessionIdRef.get() == sid) {
+                if (!closed.get() && sessionIdRef.get() == sid && !firstFrameNotified.get()) {
                     TuyaWebRtcMqttManager.setResolution(sid, hd = true)
                 }
             } catch (_: InterruptedException) {

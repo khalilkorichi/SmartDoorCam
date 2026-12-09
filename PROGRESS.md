@@ -1178,3 +1178,53 @@
   - **Build & JVM Unit Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `93 / 93` JVM tests across 9 suites passing, `0` failures, `PROTO_LOCK_DIFF = 0`)**.
   - **Repository Hygiene Scan (`203` tracked files):** `BAD_TRACKED = 0`, `REAL_SECRET_HITS = 0`.
   - **Live Emulator Verification (`127.0.0.1:16416`, `x86_64`):** `INSTALL=Success`, `versionCode=44`, `versionName=3.33.0`, cold start `1358ms`, `SAFE_STANDBY=True`, `HEADER_SHOWS_V333=True`, `UPDATES_TAB_V333=True`, `BUILD44=True`, tapped Top Bar **"إنهاء الجلسة"** (`164,310`), `WebViews: 0`, `FATALS = 0`.
+
+## Performance & Data-Efficiency Rescue Track (10 Cycles — Starting from `c95e282`)
+### Cycle 1 — Comprehensive 5-Scenario Baseline & Root Cause Audit (`PERF_DATA_AUDIT.md`)
+- **Status:** `DONE`
+- **Live Emulator Baseline (`127.0.0.1:16416`, `1080×2400 @ 420dpi`):**
+  - **Cold Start:** `1634 ms`, `Janky 28.12%`, `p50/p90/p95/p99 = 5 / 400 / 950 / 1100 ms`, `Slow UI = 9`, `Net = 75.4 KB`, `PSS = 133,151 KB`, `Threads = 48`, `WebViews = 0`.
+  - **20× Tab Switching:** `663 frames`, `Janky 7.39%`, `p50/p90/p95/p99 = 6 / 18 / 36 / 200 ms`, `Slow UI = 46`, `Missed Vsync = 25`, `High Input = 183`, `Net = 47.8 KB`, `Native Heap` +14.6 MB (`11.6 -> 26.3 MB`).
+  - **Dialogs / Menus / Filter Trays:** `229 frames`, `Janky 4.80%`, `p95 = 23 ms`, `p99 = 53 ms`, `Slow UI = 10`, `High Input = 57`, `Net = 176.5 KB`.
+  - **Video Open & Playback:** `120 frames`, `Janky 3.33%`, `p99 = 44 ms`, `Net = 49.2 KB`, `PSS = 137,016 KB`.
+  - **60s Idle (Safe Standby):** `Net = 77.3 KB / min` (~4.6 MB/hr), `Threads = 47 -> 38`, `WebViews = 0`, tapped `إنهاء الجلسة`.
+- **Root Causes Documented in `PERF_DATA_AUDIT.md`:** 14 `P0`, 7 `P1`, and 2 `P2` confirmed line-by-line root causes across Networking/Caching, Video Playback, Compose Recomposition, Dialogs/Menus, and ANR Path A.
+
+### Cycles 2–10 — Full Performance & Data-Efficiency Implementation, Profiling, `AGENTS.md` §6 & Final Review (`c95e282..HEAD`)
+- **Status:** `DONE`
+- **Summary of Architectural Fixes Implemented:**
+  - **Cycle 2 (Zero-Waste Data Budget & Caching):** Added pure-Kotlin `DataBudgetPolicy.kt` (`DataBudgetDecisions`, `TtlValueCache`, `NegativeResultCache`, `InFlightCoalescer`) + `DataBudgetPolicyTest.kt`; added cached per-host/fingerprint TLS pooling in `LanTlsTrust.kt`; enforced `repeatOnLifecycle(STARTED)` & off-LIVE polling relaxation in `MainActivity.kt`; stopped `TuyaPulsarClient.kt` / `AlertMonitorService.kt` from overriding `cloudPollSeconds == 0` into 15s wakeups + added SSE exponential backoff; gated LAN `FaceSyncManager.kt` on SHA-256 hash delta + 6h cooldown + 30m failure backoff; added `ETag`/`If-None-Match` (`304 Not Modified`), unmetered gate, and pre-`checksums.txt` semver check in `AppUpdateDownloader.kt`; persisted `TuyaAlarmSnapshotClient.kt` unsupported windows on disk; prioritized `"sd"` on headless bursts in `NativeHeadlessWebRtcClient.kt` (retaining HD hardware-wake fallback) and skipped redundant doorbell WebRTC bursts after fast snapshots in `DoorbellCallCoordinator.kt`; added encrypted persistent disk thumbnail cache + server-scoped keys (`DoorRepository.thumbnailCacheKey`) + `LocalMediaStore.dataVersion` O(1) short-circuit.
+  - **Cycle 3 (Video Playback & Data Rescue):** Added `VideoChunkCacheEngine.kt` (`SparseDiskVideoCache`: 256 KB aligned chunks, 80 MB LRU, 64 MB cap on `200 OK`, 32-stripe locks + `ConcurrentHashMap` refcounted `activeCounts` + `PinnedCompleteFile`) + `VideoChunkCacheEngineTest.kt`; upgraded `EncryptedVideoMediaDataSource` to 16-chunk LRU + reusable buffer; wired `RemoteLanVideoMediaDataSource` with non-blocking IO-dispatched `abortActiveIo()` (`videoAbortScope`) + `networkLock` + pinned export/share; moved `MediaPlayer.setDataSource`/`stop`/`release`/`close` strictly off Main Thread with single-owner `releaseNativeVideo()` (`cancelAndJoin` + synchronous listener clear); eliminated duplicate parallel `MediaMetadataRetriever` on open.
+  - **Cycle 4 & Cycle 5 (Zero-Jank Tab Switching & All 5 Pages):** Migrated `SkeletonSystem.kt` to zero-allocation `ModifierNodeElement` (`RtlShimmerElement` / `RtlButtonShimmerElement`) with idle fast-path, Snapshot-backed `progressState`, and offscreen `!pageVisible` static placeholders (0% idle GPU); enforced constant `50.dp` `TopAppHeaderCard` Row 1 + `.using(null)`; isolated `TopHeaderHost`, `FloatingDockHost`, `LiveAiOverlayCanvas`, `CameraRebootOverlayHost`, `LazyKeepAlivePageHost` (`HorizontalPager(beyondViewportPageCount = 4)` + `visitedPages`), and `snapshotFlow` so tab switches trigger 0 root `SmartDoorCamRoot` recompositions and 0 repeat tab creations; converted `SettingsPage` to keyed `LazyColumn`; seeded Frame-0 `TabViewSnapshotCache` (full O(N) hash + `dataVersion` + `filterTimeKey`); removed misapplied `@Immutable` on collection snapshots; short-circuited empty selection maps.
+  - **Cycle 6 & Cycle 7 (Instant Dialogs/Trays & ANR Path A Elimination):** Decoupled `LibraryAdvancedFilterTray` as GPU-only overlay (`shadowElevation = 0.dp`, `verticalScroll`, non-semantic `detectTapGestures`) over scrim; isolated `RecordingRenameDialog` form state; migrated face-picker dialogs to `LazyColumn` and `ArabicMonthCalendarDialog` to lightweight `Box` cells; added `PersonProfileScreen` Frame-0 seed + gallery skeleton + parallel `loadPersonProfileData` and removed per-tile live blur; offloaded cold-start `SharedPreferences`, Keystore, `WorkManager`, `AppUpdateDownloader.hydrateSavedMeta`, and `AlarmManager`/`PowerManager`/`BiometricManager` Binder IPCs to `Dispatchers.IO`; staggered cold-start ONNX/face-cache warmups past first frame.
+  - **Cycle 9 (`AGENTS.md` §6 Codification):** Codified permanent §6 performance, zero-jank UI, data-budget, caching, and native media concurrency rules in `AGENTS.md` (renumbering GitHub Push & Release Publishing cleanly to §7 and updating Quick Trigger Matrix while preserving §1–§5 and all 20 curated skills intact).
+  - **Cycle 7 Mid-Track (`4efe97f6`) & Cycle 10 Final (`5433ed3e`) Independent Code Reviews:** Resolved 100% of all Critical, Important, and Minor findings (including `ConcurrentHashMap` in `SparseDiskVideoCache`, `TRIM_MEMORY_*` level thresholds in `LocalMediaStore`, server-scoped `deleteMedia` thumb invalidation, `MediaPreviewDialog` superseded-player error guard, and `AppUpdateDownloader` coalesced `CHECKING` guard).
+- **Before vs. After Live Emulator Verification (`127.0.0.1:16416`, Android 15, `1080×2400 @ 420dpi`, `UID=10067`):**
+
+| Scenario | Metric | Cycle 1 Baseline | Cycle 8 Post-Fix | Improvement |
+| :--- | :--- | :---: | :---: | :---: |
+| **1. Cold Start (+6s)** | `TotalTime` / `p90` / `p95` / `p99` | `1634` / `400` / `950` / `1100 ms` | **`1539` / `150` / `650` / `700 ms`** | `p90` **2.67× faster**, `Missed Vsync 7 → 3`, `Frames = 28` (0 idle shimmer) |
+| **1. Cold Start (+6s)** | `Net` / `Native Heap` / `WebViews` | `75.4 KB` / `11.6 MB` / `0` | **`54.4 KB` / `9.4 MB` / `0`** | `-28%` net, `-2.2 MB` Native Heap, `SafeStandby = True` |
+| **2A. 20× Tab Switch (4 cycles)** | `Janky %` / `p99` / `Missed Vsync` | `7.39%` (49) / `200 ms` / `25` | **`5.01%` (28) / `89 ms` / `5`** | **-43%** janky frames, **`2.25×` faster `p99`**, **-80%** missed vsync |
+| **2A. 20× Tab Switch** | `PSS` / `Native Heap` / `Net` | `151.0 MB` / `26.3 MB` / `47.8 KB` | **`127.8 MB` / `18.1 MB` / `29.5 KB`** | **`-23.2 MB` PSS**, **`-8.2 MB` Native Heap**, `-38%` net |
+| **2B. 30× Warm Tab Stress** | `Janky %` / `p50/p90/p95/p99` / `Missed Vsync` | — | **`4.51%` / `7/19/24/46 ms` / `1 / 842`** | **`4.35×` faster `p99`** vs baseline, `0.12%` missed vsync |
+| **2C. `InstantMotionScheme` 5× Tabs** | `Janky %` / `p50/p90/p95/p99` / `Missed Vsync` | — | **`1.59%` (2) / `8/18/19/22 ms` / `0`** | **`9×` faster `p99`** vs baseline, **`0` missed vsync** |
+| **3. Dialogs & Filter Trays (15×)** | `Net` / `p50` / `p90` / `Missed Vsync` | `176.5 KB` / `6 ms` / `17 ms` / `3` | **`40.0 KB` / `7 ms` / `19 ms` / `2 / 550`** | **`-77%` net** across 15× stress cycles; 0 feed layout shift |
+| **4. Video Playback (`MediaPreviewDialog`)** | `Net` / `p50` / `p90` / `Threads` | `49.2 KB` (1×) / `5 ms` / `8 ms` / `47` | **`10.5 KB` (3×) / `6 ms` / `10 ms` / `42`** | **`-79%` total (~93%/open)**, 0 MediaPlayer/Surface/thread leaks |
+| **5. 60s Idle (Safe Standby)** | `Net` / `Threads` / `WebViews` | `77.3 KB` / `47 → 38` / `0` | **`58.1 KB` / `43 → 43` / `0`** | `-25%` system-wide idle net, flat RAM/threads, tapped `إنهاء الجلسة` |
+
+- **Final Verification Evidence (`verification-before-completion`):**
+  - **Build & JVM Unit Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `102 / 102` JVM unit tests passing across `11` suites, `0` failures)**.
+  - **Static Guardrails & Protocol Lock:** `PROTO_LOCK_DIFFS = 0` (`TuyaWebRtcMqttManager.kt`, `TuyaCloudClient.kt`, `LocalTuyaBridgeServer.kt`, `mobile_player.html`, `rust-app/src/webrtc_mqtt.rs`), `Raw AlertDialog = 0`, `CircularProgressIndicator = 0`, `com.tuya.smart = 0`, `NotificationListenerService = 0`, `0` emojis.
+  - **Final Post-Review Emulator Smoke (`127.0.0.1:16416`):** Installed final `app-x86_64-debug.apk`, verified Safe Standby (`WebViews: 0`), cycled all 5 tabs, tapped Top Bar **"إنهاء الجلسة"** `(164, 301)`, verified `FATAL_ANR_ERRS = 0` and crisp Light & Dark screenshots with zero Arabic header clipping.
+
+## Release v3.34.0 (Build 45) — Performance, Zero-Jank UI & Data-Efficiency Release
+- **Status:** `DONE`
+- **Version & Build Artifacts:**
+  - `android-app/app/build.gradle.kts`: Bumped to **`versionCode = 45`**, **`versionName = "3.34.0"`**; updated `README.md`; generated `RELEASE_NOTES_v3.34.0.md` + `checksums.txt` in gitignored `android-app/app/build/outputs/apk/debug/`:
+    - `app-arm64-v8a-debug.apk` (`78.15 MB`, `81945535` bytes) — `ab58bb0326536d45feb0c6ac89a8d059daf666f2d0083c4d32c65cd4b12d503e`
+    - `app-armeabi-v7a-debug.apk` (`68.25 MB`, `71567791` bytes) — `c8913580212e34a3a7493cc7ec1d20865ea9b806a6b9d2f1018d7d7722260a14`
+    - `app-x86_64-debug.apk` (`81.94 MB`, `85920611` bytes) — `8ed0d80fbbae57305c36a9050f713bfb114eb6d984b96f1eaa16bc58dd4ca893`
+- **Verification Evidence:**
+  - **Build & JVM Unit Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `102 / 102` JVM tests across `11` suites passing, `0` failures, `PROTO_LOCK_DIFFS = 0`)**.
+  - **Live Emulator Verification (`127.0.0.1:16416`, `x86_64`):** `INSTALL=Success`, `versionCode=45`, `versionName=3.34.0`, `SAFE_STANDBY=True`, tapped Top Bar **"إنهاء الجلسة"** `(164, 301)`, `WebViews: 0`, `FATAL_ANR_ERRS = 0`.

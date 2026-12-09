@@ -1,6 +1,5 @@
 package com.example.smartdoorcam
 
-import androidx.compose.runtime.Immutable
 import java.util.Locale
 
 enum class EventsSort(val label: String) {
@@ -9,14 +8,12 @@ enum class EventsSort(val label: String) {
     PRIORITY("الأهم")
 }
 
-@Immutable
 data class DayEventSection(
     val dayKey: String,
     val arabicTitle: String,
     val items: List<DoorEventItem>
 )
 
-@Immutable
 data class EventsPageWindow(
     val visibleItems: List<DoorEventItem>,
     val totalCount: Int,

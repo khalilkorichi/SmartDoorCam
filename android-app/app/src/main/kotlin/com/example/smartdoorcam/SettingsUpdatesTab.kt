@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,9 +56,12 @@ internal fun SettingsUpdatesTabContent(
     var installPermissionDialog by remember { mutableStateOf(false) }
     var pendingInstallAfterPermission by rememberSaveable { mutableStateOf(false) }
 
-    // Hydrate saved last-check timestamp & re-check install permission live on ON_RESUME (never cached!)
+    // Hydrate saved last-check metadata off Main Thread (0 SharedPreferences/File disk I/O on tab switch!)
+    LaunchedEffect(ctx) {
+        withContext(Dispatchers.IO) { AppUpdateDownloader.hydrateSavedMeta(ctx) }
+    }
+    // Re-check install permission live on ON_RESUME (never cached!)
     DisposableEffect(lifecycleOwner, ctx) {
-        AppUpdateDownloader.hydrateSavedMeta(ctx)
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && pendingInstallAfterPermission) {
                 pendingInstallAfterPermission = false

@@ -657,7 +657,10 @@ fun AppLockSettingsCard(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val lockState by AppLockManager.settings.collectAsState()
-    val canBiometric = remember(ctx) { AppLockManager.canUseSystemBiometric(ctx) }
+    var canBiometric by remember(ctx) { mutableStateOf(false) }
+    LaunchedEffect(ctx) {
+        canBiometric = withContext(Dispatchers.IO) { AppLockManager.canUseSystemBiometric(ctx) }
+    }
 
     var showSetupPinDialog by remember { mutableStateOf(false) }
     var showDisableAuthDialog by remember { mutableStateOf(false) }

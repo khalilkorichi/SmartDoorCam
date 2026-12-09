@@ -24,7 +24,6 @@ enum class RecordingsSort(val label: String) {
     LARGEST("الأكبر")
 }
 
-@Immutable
 data class DayRecordingSection(
     val dayKey: String,
     val arabicTitle: String,

@@ -35,11 +35,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -70,6 +69,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -114,6 +114,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -128,11 +129,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -200,11 +203,13 @@ class MainActivity : ComponentActivity() {
     }
     private val initialPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            BatteryOptimizationHelper.refresh(applicationContext)
+            val appCtx = applicationContext
+            prefsSaveExecutor.execute { runCatching { BatteryOptimizationHelper.refresh(appCtx) } }
         }
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            BatteryOptimizationHelper.refresh(applicationContext)
+            val appCtx = applicationContext
+            prefsSaveExecutor.execute { runCatching { BatteryOptimizationHelper.refresh(appCtx) } }
             if (!granted &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
@@ -230,7 +235,8 @@ class MainActivity : ComponentActivity() {
         // themes.xml / values-night already set pre-create windowBackground; sync saved in-app dark/light mode right after super.onCreate.
         val fastUiCfg = AppPrefs.loadFastUiOnly(this)
         AppLockManager.init(applicationContext)
-        BatteryOptimizationHelper.refresh(applicationContext)
+        val startupAppCtx = applicationContext
+        prefsSaveExecutor.execute { runCatching { BatteryOptimizationHelper.refresh(startupAppCtx) } }
         latestServerCfgForDestroy = fastUiCfg
         window.setBackgroundDrawable(
             ColorDrawable(if (fastUiCfg.darkMode) 0xFF0B0E14.toInt() else 0xFFF4F5F7.toInt())
@@ -256,11 +262,13 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(runtimeReady, appIsLocked, extAnswerCallId) {
                 if (runtimeReady && !appIsLocked && extAnswerCallId == null) {
                     delay(650L)
-                    BatteryOptimizationHelper.refresh(applicationContext)
+                    val shouldShowFsi = withContext(Dispatchers.IO) {
+                        BatteryOptimizationHelper.refresh(applicationContext)
+                        !BatteryOptimizationHelper.shouldPromptOnLaunch(BatteryOptimizationHelper.status.value, appLocked = false) &&
+                            FullScreenCallPermissionHelper.shouldShowOneTimePrompt(applicationContext, serverCfg.doorbellFullScreenEnabled)
+                    }
                     batteryPromptReady = true
-                    if (!BatteryOptimizationHelper.shouldPromptOnLaunch(BatteryOptimizationHelper.status.value, appLocked = false) &&
-                        FullScreenCallPermissionHelper.shouldShowOneTimePrompt(applicationContext, serverCfg.doorbellFullScreenEnabled)
-                    ) {
+                    if (shouldShowFsi) {
                         showFsiPromptDialog = true
                     }
                 }
@@ -281,7 +289,12 @@ class MainActivity : ComponentActivity() {
                 val appCtx = applicationContext
                 launch(Dispatchers.IO) { SmartNotificationCenter.ensureChannels(appCtx) }
                 launch(Dispatchers.IO) { NetworkStateMonitor.start(appCtx) }
-                launch(Dispatchers.IO) { OnDeviceVisionEngine.init(appCtx) }
+                launch(Dispatchers.IO) { TuyaAlarmSnapshotClient.init(appCtx) }
+                // Defer FaceAiEngine face-cache decryption past initial UI hydration so it never contends for LocalMediaStore.ioLock on cold start!
+                launch(Dispatchers.IO) {
+                    delay(1_200L)
+                    OnDeviceVisionEngine.init(appCtx)
+                }
                 launch(Dispatchers.IO) { LocalMediaStore.migrateLegacyPlaintextToEncrypted(appCtx) }
                 launch(Dispatchers.IO) { LocalMediaStore.getMediaTitles(appCtx) }
 
@@ -307,25 +320,26 @@ class MainActivity : ComponentActivity() {
                 latestServerCfgForDestroy = fullCfg
                 playerTemplate = htmlTpl
                 runtimeReady = true
-                if (fullCfg.alertsEnabled) {
-                    MonitorWatchdogWorker.schedule(appCtx)
-                    AlertMonitorService.ensureRunning(appCtx)
-                } else {
-                    MonitorWatchdogWorker.cancel(appCtx)
-                }
-                AppUpdateDownloader.hydrateSavedMeta(appCtx)
-                if (fullCfg.autoCheckUpdates) {
-                    UpdateCheckWorker.schedule(appCtx)
-                    launch(Dispatchers.IO) {
+                // Offload WorkManager Room DB enqueue, FGS start, and update check strictly to Dispatchers.IO (0 Main-Thread IPC!)
+                launch(Dispatchers.IO) {
+                    if (fullCfg.alertsEnabled) {
+                        MonitorWatchdogWorker.schedule(appCtx)
+                        AlertMonitorService.ensureRunning(appCtx)
+                    } else {
+                        MonitorWatchdogWorker.cancel(appCtx)
+                    }
+                    AppUpdateDownloader.hydrateSavedMeta(appCtx)
+                    if (fullCfg.autoCheckUpdates) {
+                        UpdateCheckWorker.schedule(appCtx)
                         if (AppUpdateDownloader.shouldRunSilentLaunchCheck(appCtx)) {
                             val found = AppUpdateDownloader.checkForUpdates(appCtx, silent = true)
                             if (found != null) {
                                 SmartNotificationCenter.notifyAppUpdateAvailable(appCtx, found)
                             }
                         }
+                    } else {
+                        UpdateCheckWorker.cancel(appCtx)
                     }
-                } else {
-                    UpdateCheckWorker.cancel(appCtx)
                 }
             }
 
@@ -526,7 +540,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        BatteryOptimizationHelper.refresh(applicationContext)
+        val appCtx = applicationContext
+        prefsSaveExecutor.execute { runCatching { BatteryOptimizationHelper.refresh(appCtx) } }
     }
 
     override fun onStop() {
@@ -556,8 +571,8 @@ class MainActivity : ComponentActivity() {
             val appCtx = applicationContext
             prefsSaveExecutor.execute {
                 runCatching { LocalMediaStore.cleanupOldShareTempFiles(appCtx, maxAgeMs = 0L) }
+                runCatching { OnDeviceVisionEngine.onStreamStopped() }
             }
-            runCatching { OnDeviceVisionEngine.onStreamStopped() }
             val cfgNow = latestServerCfgForDestroy
             val needsRemoteTerminate = cameraMountedForDestroy && cfgNow != null && !DoorRepository.usesLocalBridgeForPlayer(cfgNow)
             // Zero-delay exit when camera is idle; only wait briefly if an active WebRTC/MQTT session needs immediate release!
@@ -613,9 +628,13 @@ fun SmartDoorCamRoot(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var activePage by remember { mutableStateOf(AppPage.LIVE) }
+    val visitedPages = remember { mutableStateMapOf(AppPage.LIVE to true) }
+    val activePageProvider = remember { { activePage } }
     val pagerState = rememberPagerState(initialPage = AppPage.LIVE.ordinal) { AppPage.entries.size }
     var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
+    val programmaticTargetProvider = remember { { programmaticTargetPage } }
     var lastLocalRefreshAtMs by remember { mutableStateOf(0L) }
+    var lastSeenLocalDataVersion by remember { mutableStateOf(0L) }
     var activeSecurityTab by remember { mutableStateOf(SecurityHubTab.FACES) }
     var requestedSettingsTab by remember { mutableStateOf<SettingsTab?>(null) }
     var requestedRecordingsFilter by remember { mutableStateOf<String?>(null) }
@@ -629,8 +648,17 @@ fun SmartDoorCamRoot(
     var lastFlushCompletedAtMs by remember { mutableStateOf(0L) }
     var lastFlushBasicPrivateSupported by remember { mutableStateOf(false) }
     var confirmOverlayRebootDialog by remember { mutableStateOf(false) }
-    val rebootState by CameraRebootController.state.collectAsState()
-    val isCameraRebooting = rebootState.isRebooting
+    // Collect only boolean/tick transitions at root so 5fps reboot countdowns NEVER recompose SmartDoorCamRoot!
+    val rebootSummary by remember {
+        CameraRebootController.state
+            .map { Triple(it.isRebooting, it.completionTick, it.autoReconnectOnFinish) }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = CameraRebootController.state.value.let { Triple(it.isRebooting, it.completionTick, it.autoReconnectOnFinish) }
+    )
+    val isCameraRebooting = rebootSummary.first
+    val rebootCompletionTick = rebootSummary.second
+    val rebootAutoReconnect = rebootSummary.third
     var handledRebootCompletionTick by remember { mutableStateOf(CameraRebootController.state.value.completionTick) }
     LaunchedEffect(pendingSessionPrompt) {
         if (pendingSessionPrompt != null) renderedSessionPrompt = pendingSessionPrompt
@@ -689,37 +717,18 @@ fun SmartDoorCamRoot(
     var timelineFilter by remember { mutableStateOf("all") }
 
     val netKind by NetworkStateMonitor.networkKind.collectAsState()
-    val aiOverlay by OnDeviceVisionEngine.overlayState.collectAsState()
-    val isStandalone = DoorRepository.usesDirectCloud(serverCfg)
-    val faceSyncing by remember {
-        FaceSyncManager.status.map { it.syncing }.distinctUntilChanged()
-    }.collectAsState(initial = FaceSyncManager.status.value.syncing)
-    val updateHeaderMeta by remember {
-        AppUpdateDownloader.state
-            .map { it.hasAvailableUpdate to it.release?.tagName }
+    // Collect ONLY low-frequency summary flags at root so 5-10fps AI bounding-box ticks NEVER recompose SmartDoorCamRoot!
+    val aiSummary by remember {
+        OnDeviceVisionEngine.overlayState
+            .map { Triple(it.suspiciousActive, it.suspiciousReason, it.recordingActive) }
             .distinctUntilChanged()
     }.collectAsState(
-        initial = AppUpdateDownloader.state.value.hasAvailableUpdate to AppUpdateDownloader.state.value.release?.tagName
+        initial = OnDeviceVisionEngine.overlayState.value.let { Triple(it.suspiciousActive, it.suspiciousReason, it.recordingActive) }
     )
-    val eventsHeaderStats = remember(events) {
-        var media = 0
-        var sus = 0
-        for (ev in events) {
-            if (EventsEngine.hasMedia(ev)) media++
-            if (EventsEngine.matchesCategory(ev, "suspicious")) sus++
-        }
-        Triple(events.size, media, sus)
-    }
-    val recordingsHeaderStats = remember(recordings) {
-        var photos = 0
-        var videos = 0
-        var bytes = 0L
-        for (rec in recordings) {
-            if (rec.kind == "video") videos++ else photos++
-            bytes += rec.sizeBytes.coerceAtLeast(0L)
-        }
-        Triple(photos, videos, bytes)
-    }
+    val aiSuspiciousActive = aiSummary.first
+    val aiSuspiciousReason = aiSummary.second
+    val aiRecordingActive = aiSummary.third
+    val isStandalone = DoorRepository.usesDirectCloud(serverCfg)
 
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -728,18 +737,27 @@ fun SmartDoorCamRoot(
     var navDockHeightPx by remember { mutableStateOf(0) }
     var contentAreaHeightPx by remember { mutableStateOf(0) }
     var contentAreaWidthPx by remember { mutableStateOf(0) }
-    val dockMeasuredDp = if (navDockHeightPx > 0) with(density) { navDockHeightPx.toDp().value } else 66f
+    val dockMeasuredDp = if (navDockHeightPx > 0) with(density) { navDockHeightPx.toDp().value } else 74f
     val dockGeometry = SessionLifecyclePolicy.computeFloatingDockClearances(dockMeasuredDp, navOnTop)
-    val pageTopClearance by animateDpAsState(
-        targetValue = dockGeometry.pageTopClearanceDp.dp,
-        animationSpec = AppMotion.defaultSpatial(),
-        label = "pageTopClearance"
-    )
-    val pageBottomClearance by animateDpAsState(
-        targetValue = dockGeometry.pageBottomClearanceDp.dp,
-        animationSpec = AppMotion.defaultSpatial(),
-        label = "pageBottomClearance"
-    )
+    val topClearanceAnim = remember { Animatable(dockGeometry.pageTopClearanceDp.dp, Dp.VectorConverter) }
+    val bottomClearanceAnim = remember { Animatable(dockGeometry.pageBottomClearanceDp.dp, Dp.VectorConverter) }
+    var clearanceLastNavOnTop by remember { mutableStateOf(navOnTop) }
+    LaunchedEffect(navOnTop, dockGeometry.pageTopClearanceDp, dockGeometry.pageBottomClearanceDp) {
+        val targetTop = dockGeometry.pageTopClearanceDp.dp
+        val targetBottom = dockGeometry.pageBottomClearanceDp.dp
+        if (clearanceLastNavOnTop != navOnTop) {
+            clearanceLastNavOnTop = navOnTop
+            val spec = AppMotion.defaultSpatial<Dp>(latestMotionScheme)
+            launch { topClearanceAnim.animateTo(targetTop, spec) }
+            launch { bottomClearanceAnim.animateTo(targetBottom, spec) }
+        } else {
+            // Snap cleanly on initial measure so launch has ZERO padding-animation frames across tabs!
+            topClearanceAnim.snapTo(targetTop)
+            bottomClearanceAnim.snapTo(targetBottom)
+        }
+    }
+    val pageTopClearance = topClearanceAnim.value
+    val pageBottomClearance = bottomClearanceAnim.value
     val sessionPromptClearance = dockGeometry.promptOffsetDp.dp
 
     // Smooth draggable magnetic-snap state for FloatingNavDock (drag vertically anywhere on dock -> auto-snaps Top/Bottom!)
@@ -805,9 +823,8 @@ fun SmartDoorCamRoot(
         isFullscreen = false
     }
 
-    // Forward-declared below after player readiness states so BackHandler & all navigation paths share one gate
-    var requestAppExitCallback: (() -> Unit)? by remember { mutableStateOf(null) }
-    var navigateToLiveCallback: (() -> Unit)? by remember { mutableStateOf(null) }
+    // Plain non-Snapshot callback ref holder (zero Snapshot writes in SideEffect!)
+    val backNavRefs = remember { RootBackNavRefs() }
     BackHandler(enabled = true) {
         when {
             pendingSessionPrompt != null -> pendingSessionPrompt = null
@@ -815,8 +832,8 @@ fun SmartDoorCamRoot(
             isFullscreen && showGradePanel -> showGradePanel = false
             showVolumeBar -> showVolumeBar = false
             isFullscreen -> exitFullscreen()
-            activePage != AppPage.LIVE -> navigateToLiveCallback?.invoke() ?: run { activePage = AppPage.LIVE }
-            else -> requestAppExitCallback?.invoke() ?: (context as? ComponentActivity)?.finish()
+            activePage != AppPage.LIVE -> backNavRefs.navigateToLive?.invoke() ?: run { activePage = AppPage.LIVE }
+            else -> backNavRefs.requestAppExit?.invoke() ?: (context as? ComponentActivity)?.finish()
         }
     }
 
@@ -882,12 +899,28 @@ fun SmartDoorCamRoot(
         }
     }
 
-    /** Fast local-only refresh used when switching tabs (throttled to avoid disk-decryption stutter during rapid swipes). */
+    /**
+     * Zero-waste tab-switch refresh:
+     * - `direct_cloud`: 0 KB network & O(1) skip whenever `LocalMediaStore.dataVersion` is unchanged.
+     * - `pc_server`: 0 KB network on rapid tab switches (throttled to >= 60s unless `force = true`).
+     */
     suspend fun refreshLocalOnly(force: Boolean = true) = coroutineScope {
         val now = System.currentTimeMillis()
-        if (!force && now - lastLocalRefreshAtMs < 15_000L) return@coroutineScope
-        lastLocalRefreshAtMs = now
         val currentCfg = serverCfg
+        val isDirect = DoorRepository.usesDirectCloud(currentCfg)
+        val currentLocalVer = LocalMediaStore.dataVersion.get()
+        if (!force && !DataBudgetDecisions.shouldRefreshOnTabSwitch(
+                isDirectCloud = isDirect,
+                alreadyLoaded = initialLocalLoaded,
+                nowMs = now,
+                lastRefreshMs = lastLocalRefreshAtMs,
+                localDataVersion = currentLocalVer,
+                lastSeenLocalVersion = lastSeenLocalDataVersion
+            )
+        ) {
+            return@coroutineScope
+        }
+        lastLocalRefreshAtMs = now
         val eventsDef = async { DoorRepository.getEvents(context, currentCfg) }
         val facesDef = async { DoorRepository.getFaces(context, currentCfg) }
         val recsDef = async { DoorRepository.getRecordings(context, currentCfg) }
@@ -898,20 +931,26 @@ fun SmartDoorCamRoot(
         val fc = cfgDef.await()
         fullConfigJson = fc
         schedules = DoorApiClient.parseSchedules(fc)
+        if (isDirect) lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
         initialLocalLoaded = true
     }
 
     suspend fun refreshAll(manual: Boolean = false) = coroutineScope {
-        if (manual) isManualRefreshing = true
+        if (manual) {
+            isManualRefreshing = true
+            DoorRepository.clearTransientCaches()
+            LocalMediaStore.invalidateRecordingsCache()
+        }
         try {
             var currentCfg = serverCfg
+            val nowMs = System.currentTimeMillis()
             if (DoorRepository.usesDirectCloud(currentCfg)) {
                 // ZERO Network Waterfall: load ALL local data immediately in parallel WITH remote Tuya Cloud health!
                 val eventsDef = async { DoorRepository.getEvents(context, currentCfg) }
                 val facesDef = async { DoorRepository.getFaces(context, currentCfg) }
                 val recsDef = async { DoorRepository.getRecordings(context, currentCfg) }
                 val cfgDef = async { DoorRepository.getFullConfig(context, currentCfg) }
-                val healthDef = async { DoorRepository.getHealth(context, currentCfg) }
+                val healthDef = async { DoorRepository.getHealth(context, currentCfg, forceRefresh = manual) }
 
                 events = eventsDef.await()
                 faces = facesDef.await()
@@ -919,6 +958,8 @@ fun SmartDoorCamRoot(
                 val fc = cfgDef.await()
                 fullConfigJson = fc
                 schedules = DoorApiClient.parseSchedules(fc)
+                lastLocalRefreshAtMs = nowMs
+                lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
                 initialLocalLoaded = true
 
                 val h = healthDef.await()
@@ -926,13 +967,14 @@ fun SmartDoorCamRoot(
                 initialHealthLoaded = true
                 if (h.ok) everConnected = true
             } else {
-                var h = DoorRepository.getHealth(context, currentCfg)
-                if (!h.ok) {
+                var h = DoorRepository.getHealth(context, currentCfg, forceRefresh = manual)
+                // Only run 254-host LAN subnet scan on explicit manual refresh — NEVER auto-scan on cold launch!
+                if (!h.ok && manual) {
                     val found = DoorApiClient.discoverWorkingServerUrl(currentCfg.serverUrl)
                     if (found != null && found != currentCfg.serverUrl) {
                         currentCfg = currentCfg.copy(serverUrl = found)
                         onUpdateConfig(currentCfg)
-                        h = DoorRepository.getHealth(context, currentCfg)
+                        h = DoorRepository.getHealth(context, currentCfg, forceRefresh = true)
                     }
                 }
                 health = h
@@ -949,6 +991,7 @@ fun SmartDoorCamRoot(
                     val fc = cfgDef.await()
                     fullConfigJson = fc
                     schedules = DoorApiClient.parseSchedules(fc)
+                    lastLocalRefreshAtMs = nowMs
                 }
                 initialLocalLoaded = true
             }
@@ -957,7 +1000,12 @@ fun SmartDoorCamRoot(
         }
     }
 
-    // Wait for fast IO bootstrap before firing network/sync tasks, then run everything concurrently
+    val latestCameraSessionActiveForPoll by rememberUpdatedState(
+        cameraMountRequested && !playerState.idle && !sessionTerminatedByUser && !playerState.paused &&
+            (playerState.connected || playerState.connecting || playerState.hasVideo)
+    )
+
+    // Wait for fast IO bootstrap before firing network/sync tasks; pause foreground polling strictly on ON_STOP!
     LaunchedEffect(runtimeReady, serverCfg.operationMode, serverCfg.serverUrl, serverCfg.apiToken) {
         if (!runtimeReady) return@LaunchedEffect
         NetworkStateMonitor.setListeners(
@@ -988,31 +1036,41 @@ fun SmartDoorCamRoot(
         }
         refreshAll()
         var failStreak = 0
-        while (true) {
-            delay(if (DoorRepository.usesDirectCloud(serverCfg)) 60_000L else 8_000L)
-            val next = DoorRepository.getHealth(context, serverCfg)
-            if (next.ok) {
-                failStreak = 0
-                everConnected = true
-                health = next
-            } else {
-                failStreak++
-                if (failStreak >= 2) health = next
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val intervalMs = DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(
+                    isDirectCloud = DoorRepository.usesDirectCloud(serverCfg),
+                    isLiveTab = activePage == AppPage.LIVE,
+                    isStreamActive = latestCameraSessionActiveForPoll,
+                    isForegroundStarted = true
+                ) ?: break
+                delay(intervalMs)
+                val next = DoorRepository.getHealth(context, serverCfg, forceRefresh = false)
+                if (next.ok) {
+                    failStreak = 0
+                    everConnected = true
+                    health = next
+                } else {
+                    failStreak++
+                    if (failStreak >= 2) health = next
+                }
             }
         }
     }
 
-    // Periodic lightweight Night Watch start/end transition watcher while app is active
+    // Periodic lightweight Night Watch start/end transition watcher — paused automatically when app is backgrounded!
     LaunchedEffect(runtimeReady, serverCfg.alertsEnabled, serverCfg.notifyNightWatch) {
         if (!runtimeReady || !serverCfg.alertsEnabled || !serverCfg.notifyNightWatch) return@LaunchedEffect
-        while (true) {
-            withContext(Dispatchers.IO) {
-                NightWatchTransitionTracker.checkAndNotify(
-                    context,
-                    fullConfigJson?.optJSONObject("suspicious_rules")
-                )
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                withContext(Dispatchers.IO) {
+                    NightWatchTransitionTracker.checkAndNotify(
+                        context,
+                        fullConfigJson?.optJSONObject("suspicious_rules")
+                    )
+                }
+                delay(60_000L)
             }
-            delay(30_000L)
         }
     }
 
@@ -1023,6 +1081,7 @@ fun SmartDoorCamRoot(
         if (secTab != null) activeSecurityTab = secTab
         if (setTab != null) requestedSettingsTab = setTab
         if (targetPage != activePage) {
+            visitedPages[targetPage] = true
             programmaticTargetPage = targetPage.ordinal
             activePage = targetPage
             scope.launch {
@@ -1037,12 +1096,16 @@ fun SmartDoorCamRoot(
     }
 
     // Pause on-device AI frame tapping whenever user is off the Live page, viewing a Person Profile, or viewing a media preview
-    LaunchedEffect(activePage, mediaPreview, selectedProfileFaceId, webViewRef) {
-        val shouldPauseAi = (activePage != AppPage.LIVE) || (mediaPreview != null) || (selectedProfileFaceId != null)
-        webViewRef?.evaluateJavascript(
-            "window.__setAiTapPaused && window.__setAiTapPaused($shouldPauseAi);",
-            null
-        )
+    // Uses snapshotFlow so activePage changes NEVER recompose SmartDoorCamRoot!
+    LaunchedEffect(webViewRef) {
+        snapshotFlow {
+            (activePage != AppPage.LIVE) || (mediaPreview != null) || (selectedProfileFaceId != null)
+        }.distinctUntilChanged().collect { shouldPauseAi ->
+            webViewRef?.evaluateJavascript(
+                "window.__setAiTapPaused && window.__setAiTapPaused($shouldPauseAi);",
+                null
+            )
+        }
     }
 
     // Pause live WebRTC video decode cleanly if user lingers off Live tab > 30s (ONLY if camera was genuinely active!)
@@ -1084,12 +1147,12 @@ fun SmartDoorCamRoot(
         }
     }
 
-    // Live authoritative recording state (uses real-time aiOverlay StateFlow in standalone mode — NEVER stale 60s health!)
-    val isLiveRecordingActive = playerState.recording || (if (isStandalone) aiOverlay.recordingActive else health?.recordingActive == true)
+    // Live authoritative recording state (uses real-time aiRecordingActive in standalone mode — NEVER stale 60s health!)
+    val isLiveRecordingActive = playerState.recording || (if (isStandalone) aiRecordingActive else health?.recordingActive == true)
 
     // Unified, race-free manual video record toggle with direct native stop safety net so timer NEVER sticks & file ALWAYS saves!
     fun triggerManualRecordToggle() {
-        val currentlyRec = playerState.recording || (if (isStandalone) aiOverlay.recordingActive else health?.recordingActive == true)
+        val currentlyRec = playerState.recording || (if (isStandalone) aiRecordingActive else health?.recordingActive == true)
         if (currentlyRec) {
             manualStopSuppressRecUntilMs = System.currentTimeMillis() + 1500L
             evalJs("window.__stopManualRecord && window.__stopManualRecord();")
@@ -1254,11 +1317,11 @@ fun SmartDoorCamRoot(
         return true
     }
 
-    LaunchedEffect(rebootState.completionTick) {
-        if (rebootState.completionTick > handledRebootCompletionTick) {
-            handledRebootCompletionTick = rebootState.completionTick
+    LaunchedEffect(rebootCompletionTick) {
+        if (rebootCompletionTick > handledRebootCompletionTick) {
+            handledRebootCompletionTick = rebootCompletionTick
             lastFlushCompletedAtMs = 0L
-            if (rebootState.autoReconnectOnFinish) {
+            if (rebootAutoReconnect) {
                 evalJs("window.__reconnectAfterFlush && window.__reconnectAfterFlush();")
             }
             refreshAll()
@@ -1370,6 +1433,7 @@ fun SmartDoorCamRoot(
     ) {
         if (settingsTab != null) requestedSettingsTab = settingsTab
         if (recordingsFilter != null) requestedRecordingsFilter = recordingsFilter
+        if (visitedPages[page] != true) visitedPages[page] = true
         activePage = page
         if (page != AppPage.LIVE) scope.launch { refreshLocalOnly(force = false) }
         val targetIdx = page.ordinal
@@ -1395,11 +1459,21 @@ fun SmartDoorCamRoot(
         }
     }
 
+    // Lazy-once tab hydration when user begins swiping toward an unvisited neighbor tab
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.targetPage }.collect { targetIdx ->
+            AppPage.entries.getOrNull(targetIdx)?.let { target ->
+                if (visitedPages[target] != true) visitedPages[target] = true
+            }
+        }
+    }
+
     // Keep activePage synced when user swipes horizontally between tabs via HorizontalPager
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.collect { settled ->
             if (programmaticTargetPage != null) return@collect
             val target = AppPage.entries.getOrNull(settled) ?: return@collect
+            if (visitedPages[target] != true) visitedPages[target] = true
             if (target != activePage) {
                 activePage = target
                 if (target != AppPage.LIVE) scope.launch { refreshLocalOnly(force = false) }
@@ -1435,8 +1509,8 @@ fun SmartDoorCamRoot(
         }
     }
     SideEffect {
-        requestAppExitCallback = ::requestAppExit
-        navigateToLiveCallback = { executeTabNavigation(AppPage.LIVE) }
+        backNavRefs.requestAppExit = ::requestAppExit
+        backNavRefs.navigateToLive = { executeTabNavigation(AppPage.LIVE) }
     }
 
     fun terminateSessionImmediately(onFinished: (() -> Unit)? = null) {
@@ -1574,25 +1648,28 @@ fun SmartDoorCamRoot(
     val latestPlayerPaused by rememberUpdatedState(playerState.paused)
 
     // Strict off-tab guard: NEVER marks pausedByOffTab or auto-resumes unless camera was genuinely active!
-    LaunchedEffect(activePage, webViewRef) {
+    // Uses snapshotFlow + collectLatest so activePage changes NEVER recompose SmartDoorCamRoot!
+    LaunchedEffect(webViewRef) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (activePage == AppPage.LIVE) {
-            if (pausedByOffTab) {
-                pausedByOffTab = false
-                if (!latestSessionTerminatedByUser && cameraMountRequested && !CameraRebootController.isRebootingNow()) {
-                    wv.evaluateJavascript("window.__resumeStream && window.__resumeStream();", null)
+        snapshotFlow { activePage == AppPage.LIVE }.distinctUntilChanged().collectLatest { isLive ->
+            if (isLive) {
+                if (pausedByOffTab) {
+                    pausedByOffTab = false
+                    if (!latestSessionTerminatedByUser && cameraMountRequested && !CameraRebootController.isRebootingNow()) {
+                        wv.evaluateJavascript("window.__resumeStream && window.__resumeStream();", null)
+                    }
                 }
-            }
-        } else {
-            delay(30_000L)
-            if (latestCameraSessionActive &&
-                !latestSessionTerminatedByUser &&
-                !latestPlayerPaused &&
-                !playerState.recording &&
-                !OnDeviceVisionEngine.isRecordingActive()
-            ) {
-                pausedByOffTab = true
-                wv.evaluateJavascript("window.__pauseStream && window.__pauseStream();", null)
+            } else {
+                delay(30_000L)
+                if (latestCameraSessionActive &&
+                    !latestSessionTerminatedByUser &&
+                    !latestPlayerPaused &&
+                    !playerState.recording &&
+                    !OnDeviceVisionEngine.isRecordingActive()
+                ) {
+                    pausedByOffTab = true
+                    wv.evaluateJavascript("window.__pauseStream && window.__pauseStream();", null)
+                }
             }
         }
     }
@@ -2640,120 +2717,26 @@ fun SmartDoorCamRoot(
                     .padding(innerPadding)
                     .consumeWindowInsets(innerPadding)
             ) {
-                    // Contextual unified top header: full camera header on LIVE, sleek page-contextual header on all other tabs!
-                    val headerActivePage = AppPage.entries.getOrElse(pagerState.currentPage) { activePage }
-                    val susNowHeader = aiOverlay.suspiciousActive || health?.suspiciousActive == true
-                    val isLiveLoadingHeader = health == null && !loadingState.initialHealthLoaded
-                    val liveStatusAccent = when {
-                        susNowHeader -> p.dangerRed
-                        isCameraSessionActive -> p.accentEmerald
-                        isLiveLoadingHeader -> p.accentEmerald
-                        health?.deviceOnline == true -> p.accentEmerald
-                        else -> p.dangerRed
-                    }
-                    val topHeaderContext = when (headerActivePage) {
-                        AppPage.LIVE -> TopHeaderContext(
-                            page = AppPage.LIVE,
-                            title = "كاميرا الباب الذكية",
-                            subtitle = "",
-                            icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.Video,
-                            accent = liveStatusAccent,
-                            showLiveCameraMeta = true,
-                            showAlertDot = susNowHeader,
-                            isLoading = isLiveLoadingHeader,
-                            refreshContentDesc = "تحديث"
-                        )
-                        AppPage.EVENTS -> {
-                            val evLoading = !loadingState.initialLocalLoaded && events.isEmpty()
-                            TopHeaderContext(
-                                page = AppPage.EVENTS,
-                                title = "الأحداث والتنبيهات",
-                                subtitle = HeaderContextPolicy.buildEventsSubtitle(
-                                    totalCount = eventsHeaderStats.first,
-                                    mediaCount = eventsHeaderStats.second,
-                                    suspiciousCount = eventsHeaderStats.third,
-                                    isLoading = evLoading
-                                ),
-                                icon = AppIcons.Bell,
-                                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
-                                showLiveCameraMeta = false,
-                                showAlertDot = susNowHeader,
-                                isLoading = evLoading,
-                                refreshContentDesc = "تحديث الأحداث"
-                            )
-                        }
-                        AppPage.RECORDINGS -> {
-                            val recLoading = !loadingState.initialLocalLoaded && recordings.isEmpty()
-                            TopHeaderContext(
-                                page = AppPage.RECORDINGS,
-                                title = "مكتبة التسجيلات",
-                                subtitle = HeaderContextPolicy.buildRecordingsSubtitle(
-                                    totalCount = recordings.size,
-                                    photoCount = recordingsHeaderStats.first,
-                                    videoCount = recordingsHeaderStats.second,
-                                    totalBytes = recordingsHeaderStats.third,
-                                    isLoading = recLoading
-                                ),
-                                icon = AppIcons.Film,
-                                accent = p.accentBlue,
-                                showLiveCameraMeta = false,
-                                showAlertDot = false,
-                                isLoading = recLoading,
-                                refreshContentDesc = "تحديث التسجيلات"
-                            )
-                        }
-                        AppPage.SECURITY_HUB -> {
-                            val secLoading = !loadingState.initialLocalLoaded && faces.isEmpty() && schedules.isEmpty()
-                            TopHeaderContext(
-                                page = AppPage.SECURITY_HUB,
-                                title = "مركز الأمان",
-                                subtitle = HeaderContextPolicy.buildSecuritySubtitle(
-                                    tabKey = activeSecurityTab.name,
-                                    facesCount = faces.size,
-                                    schedulesCount = schedules.size,
-                                    suspiciousActive = susNowHeader,
-                                    isLoading = secLoading
-                                ),
-                                icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.ShieldCheck,
-                                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
-                                showLiveCameraMeta = false,
-                                showAlertDot = susNowHeader && activeSecurityTab == SecurityHubTab.SUSPICIOUS,
-                                isLoading = secLoading,
-                                refreshContentDesc = if (activeSecurityTab == SecurityHubTab.FACES) "مزامنة الوجوه والتحديث" else "تحديث الأمان"
-                            )
-                        }
-                        AppPage.SETTINGS -> TopHeaderContext(
-                            page = AppPage.SETTINGS,
-                            title = "الإعدادات",
-                            subtitle = HeaderContextPolicy.buildSettingsSubtitle(
-                                versionName = BuildConfig.VERSION_NAME,
-                                hasAvailableUpdate = updateHeaderMeta.first,
-                                latestTag = updateHeaderMeta.second,
-                                isConnected = health?.ok == true,
-                                isDirectCloud = isStandalone
-                            ),
-                            icon = AppIcons.Settings,
-                            accent = if (updateHeaderMeta.first) p.accentEmerald else p.textMain,
-                            showLiveCameraMeta = false,
-                            showAlertDot = updateHeaderMeta.first,
-                            isLoading = false,
-                            refreshContentDesc = "تحديث البيانات"
-                        )
-                    }
-                    val headerRefreshing = loadingState.isManualRefreshing ||
-                        headerRefreshRunning ||
-                        (headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES && faceSyncing)
-
-                    TopAppHeaderCard(
-                        headerContext = topHeaderContext,
+                    // Contextual unified top header isolated in narrow TopHeaderHost so pagerState.currentPage,
+                    // FaceSyncManager.status, and AppUpdateDownloader.state NEVER recompose SmartDoorCamRoot!
+                    TopHeaderHost(
+                        pagerState = pagerState,
+                        activePageProvider = activePageProvider,
+                        events = events,
+                        recordings = recordings,
+                        faces = faces,
+                        schedules = schedules,
+                        activeSecurityTab = activeSecurityTab,
                         health = health,
-                        aiOverlay = aiOverlay,
+                        aiSuspiciousActive = aiSuspiciousActive,
+                        aiSuspiciousReason = aiSuspiciousReason,
                         netKind = netKind,
                         darkMode = serverCfg.darkMode,
-                        isHealthLoading = isLiveLoadingHeader,
-                        isRefreshing = headerRefreshing,
-                        isSessionActive = isCameraSessionActive,
+                        isStandalone = isStandalone,
+                        loadingState = loadingState,
+                        isCameraSessionActive = isCameraSessionActive,
                         isTerminatingSession = terminatingSession,
+                        headerRefreshRunning = headerRefreshRunning,
                         onTerminateSession = {
                             val wasActive = isCameraSessionActive || cameraMountRequested || TuyaWebRtcMqttManager.hasActiveSession()
                             terminateSessionImmediately {
@@ -2766,9 +2749,8 @@ fun SmartDoorCamRoot(
                         onToggleDarkMode = {
                             onUpdateConfig(serverCfg.copy(darkMode = !serverCfg.darkMode))
                         },
-                        onRefreshAll = {
-                            if (headerRefreshRunning) return@TopAppHeaderCard
-                            val syncFacesNow = headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES
+                        onRefreshForPage = { syncFacesNow ->
+                            if (headerRefreshRunning) return@TopHeaderHost
                             headerRefreshRunning = true
                             scope.launch {
                                 try {
@@ -2793,11 +2775,12 @@ fun SmartDoorCamRoot(
                             .weight(1f)
                             .fillMaxWidth()
                             .onSizeChanged {
-                                if (it.height > 0) contentAreaHeightPx = it.height
-                                if (it.width > 0) contentAreaWidthPx = it.width
+                                if (it.height > 0 && abs(it.height - contentAreaHeightPx) > 2) contentAreaHeightPx = it.height
+                                if (it.width > 0 && abs(it.width - contentAreaWidthPx) > 2) contentAreaWidthPx = it.width
                             }
                     ) {
-                        val blockLiveSwipeForSessionGuard = activePage == AppPage.LIVE && isCameraSessionActive && !keepSessionAlive
+                        val isLivePage by remember { derivedStateOf { activePage == AppPage.LIVE } }
+                        val blockLiveSwipeForSessionGuard = isLivePage && isCameraSessionActive && !keepSessionAlive
                         val pagerUserScrollEnabled = !blockLiveSwipeForSessionGuard &&
                             !roiEditing && !isDraggingDock && !inFullscreenSurface && pendingSessionPrompt == null
                         val pagerFling = PagerDefaults.flingBehavior(
@@ -2807,15 +2790,17 @@ fun SmartDoorCamRoot(
                             snapAnimationSpec = AppMotion.defaultSpatial()
                         )
                         val latestIsRtl by rememberUpdatedState(isRtlLayout)
-                        val latestActivePage by rememberUpdatedState(activePage)
                         val swipeGuardPx = with(density) { 56.dp.toPx() }
 
+                        // Lazy-once + keep-alive retention (beyondViewportPageCount = 4):
+                        // Cold start mounts ONLY LIVE (0ms offscreen overhead); once a tab is visited it stays warm
+                        // so revisiting ANY of the 5 tabs has ZERO page creation/disposal jank!
                         HorizontalPager(
                             state = pagerState,
                             userScrollEnabled = pagerUserScrollEnabled,
                             flingBehavior = pagerFling,
                             overscrollEffect = null,
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = 4,
                             key = { AppPage.entries[it].name },
                             modifier = Modifier.fillMaxSize()
                         ) { pageIdx ->
@@ -2866,6 +2851,12 @@ fun SmartDoorCamRoot(
                             }
 
                             Box(modifier = pageContainerMod) {
+                                LazyKeepAlivePageHost(
+                                    page = page,
+                                    visitedPages = visitedPages,
+                                    activePageProvider = activePageProvider,
+                                    bgColor = p.bg
+                                ) {
                                 when (page) {
                                     AppPage.LIVE -> {
                                 val executeActualOpen = {
@@ -2909,8 +2900,8 @@ fun SmartDoorCamRoot(
                                     verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     // Suspicious alert banner if active
-                                    val liveSusActive = aiOverlay.suspiciousActive || health?.suspiciousActive == true
-                                    val liveSusReason = aiOverlay.suspiciousReason.ifBlank { health?.suspiciousReason ?: "" }
+                                    val liveSusActive = aiSuspiciousActive || health?.suspiciousActive == true
+                                    val liveSusReason = aiSuspiciousReason.ifBlank { health?.suspiciousReason ?: "" }
                                     if (liveSusActive) {
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
@@ -3013,81 +3004,11 @@ fun SmartDoorCamRoot(
                                                         }
                                                     } else Modifier.fillMaxSize()
 
-                                                    // Hoisted paints & dash effect — zero per-frame allocations inside Canvas draw!
-                                                    val roiDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 10f)) }
-                                                    val faceTextPaint = remember {
-                                                        android.graphics.Paint().apply {
-                                                            color = android.graphics.Color.WHITE
-                                                            textSize = 28f
-                                                            isAntiAlias = true
-                                                            isFakeBoldText = true
-                                                        }
-                                                    }
-                                                    val faceBgPaint = remember {
-                                                        android.graphics.Paint().apply { isAntiAlias = true }
-                                                    }
-
-                                                    Canvas(modifier = roiMod) {
-                                                        // Draw Door ROI Polygon
-                                                        if (activePoly.size >= 2) {
-                                                            val path = Path().apply {
-                                                                moveTo(activePoly[0].first * size.width, activePoly[0].second * size.height)
-                                                                for (i in 1 until activePoly.size) {
-                                                                    lineTo(activePoly[i].first * size.width, activePoly[i].second * size.height)
-                                                                }
-                                                                if (activePoly.size >= 3) close()
-                                                            }
-                                                            val strokeColor = when {
-                                                                roiEditing -> Color(0xFFF59E0B)
-                                                                aiOverlay.suspiciousActive -> Color(0xFFEF4444)
-                                                                else -> Color(0x883B82F6)
-                                                            }
-                                                            drawPath(
-                                                                path = path,
-                                                                color = strokeColor,
-                                                                style = Stroke(
-                                                                    width = if (roiEditing) 5f else 2.5f,
-                                                                    pathEffect = roiDashEffect
-                                                                )
-                                                            )
-                                                            if (roiEditing) {
-                                                                activePoly.forEach { (px, py) ->
-                                                                    drawCircle(Color(0xFFF59E0B), radius = 10f, center = Offset(px * size.width, py * size.height))
-                                                                }
-                                                            }
-                                                        }
-
-                                                        // Draw Recognized Face Bounding Boxes & Arabic Name Tags
-                                                        for (f in aiOverlay.faces) {
-                                                            val fx = f.bboxNorm[0] * size.width
-                                                            val fy = f.bboxNorm[1] * size.height
-                                                            val fw = f.bboxNorm[2] * size.width
-                                                            val fh = f.bboxNorm[3] * size.height
-                                                            val boxColor = when {
-                                                                f.known -> Color(0xFF10B981)
-                                                                aiOverlay.suspiciousActive -> Color(0xFFEF4444)
-                                                                else -> Color(0xFFF59E0B)
-                                                            }
-                                                            drawRect(
-                                                                color = boxColor,
-                                                                topLeft = Offset(fx, fy),
-                                                                size = Size(fw, fh),
-                                                                style = Stroke(width = 4f)
-                                                            )
-                                                            val lbl = if (f.known) "${f.name} ${(f.score * 100).toInt()}%" else "مجهول"
-                                                            val tw = faceTextPaint.measureText(lbl) + 18f
-                                                            faceBgPaint.color = when {
-                                                                f.known -> android.graphics.Color.parseColor("#CC059669")
-                                                                aiOverlay.suspiciousActive -> android.graphics.Color.parseColor("#CCDC2626")
-                                                                else -> android.graphics.Color.parseColor("#CCD97706")
-                                                            }
-                                                            val topTag = (fy - 36f).coerceAtLeast(4f)
-                                                            drawContext.canvas.nativeCanvas.drawRoundRect(
-                                                                fx, topTag, fx + tw, topTag + 34f, 8f, 8f, faceBgPaint
-                                                            )
-                                                            drawContext.canvas.nativeCanvas.drawText(lbl, fx + 9f, topTag + 25f, faceTextPaint)
-                                                        }
-                                                    }
+                                                    LiveAiOverlayCanvas(
+                                                        activePoly = activePoly,
+                                                        roiEditing = roiEditing,
+                                                        modifier = roiMod
+                                                    )
                                                 }
 
                                                 // Subtle shutter flash inside compact card too when snapping a photo
@@ -3147,13 +3068,14 @@ fun SmartDoorCamRoot(
                                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                                 ) {
                                                                     Icon(AppIcons.Power, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(13.dp))
-                                                                    Text(
-                                                                        text = if (rebootState.sending) "جاري إعادة تشغيل الكاميرا..."
-                                                                        else "الكاميرا قيد إعادة التشغيل (${rebootState.remainingSec}ث)",
+                                                                    CameraRebootStatusText(
+                                                                        format = { sending, rem ->
+                                                                            if (sending) "جاري إعادة تشغيل الكاميرا..."
+                                                                            else "الكاميرا قيد إعادة التشغيل (${rem}ث)"
+                                                                        },
                                                                         color = Color(0xFFFDE68A),
                                                                         fontSize = 11.sp,
-                                                                        fontWeight = FontWeight.Bold,
-                                                                        maxLines = 1
+                                                                        fontWeight = FontWeight.Bold
                                                                     )
                                                                 }
                                                             }
@@ -3377,8 +3299,7 @@ fun SmartDoorCamRoot(
                                                                 else -> playerState.statusText
                                                             }
                                                             val centerSub = when {
-                                                                isCameraRebooting && rebootState.sending -> "جاري إرسال أمر إعادة التشغيل..."
-                                                                isCameraRebooting -> "تعود للعمل تلقائياً خلال ${rebootState.remainingSec}ث"
+                                                                isCameraRebooting -> null
                                                                 flushingSession && flushStepText.isNotBlank() -> flushStepText
                                                                 suggestRebootAfterFlush -> "أغلق الكاميرا من الجهاز الآخر أو أعد تشغيلها"
                                                                 else -> playerState.subText
@@ -3395,7 +3316,18 @@ fun SmartDoorCamRoot(
                                                             // Real-time 4-step live connection stage indicator while connecting
                                                             if (playerState.connecting && !flushingSession && !isCameraRebooting && playerState.connectStage in 1..4) {
                                                                 LiveConnectionStageStrip(currentStage = playerState.connectStage)
-                                                            } else if (centerSub.isNotBlank()) {
+                                                            } else if (isCameraRebooting) {
+                                                                CameraRebootStatusText(
+                                                                    format = { sending, rem ->
+                                                                        if (sending) "جاري إرسال أمر إعادة التشغيل..."
+                                                                        else "تعود للعمل تلقائياً خلال ${rem}ث"
+                                                                    },
+                                                                    color = Color(0xFFB4BDCB),
+                                                                    fontSize = 10.sp,
+                                                                    fontWeight = FontWeight.Normal,
+                                                                    textAlign = TextAlign.Center
+                                                                )
+                                                            } else if (!centerSub.isNullOrBlank()) {
                                                                 Text(
                                                                     text = centerSub,
                                                                     color = Color(0xFFB4BDCB),
@@ -4282,7 +4214,7 @@ fun SmartDoorCamRoot(
                                 bottomPad = pageBottomClearance,
                                 dockPromptClearance = sessionPromptClearance,
                                 navOnTop = navOnTop,
-                                onRefresh = { scope.launch { refreshAll(manual = true) } },
+                                onRefresh = { scope.launch { refreshLocalOnly(force = true) } },
                                 onPreview = { mediaPreview = it },
                                 onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
                                 onToast = ::toast
@@ -4300,7 +4232,7 @@ fun SmartDoorCamRoot(
                                 navOnTop = navOnTop,
                                 initialFilter = requestedRecordingsFilter,
                                 onConsumeInitialFilter = { requestedRecordingsFilter = null },
-                                onRefresh = { scope.launch { refreshAll(manual = true) } },
+                                onRefresh = { scope.launch { refreshLocalOnly(force = true) } },
                                 onPreview = { mediaPreview = it },
                                 onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
                                 onToast = ::toast
@@ -4312,7 +4244,7 @@ fun SmartDoorCamRoot(
                                 fullConfig = fullConfigJson,
                                 schedules = schedules,
                                 loadingState = loadingState,
-                                suspiciousActive = aiOverlay.suspiciousActive || health?.suspiciousActive == true,
+                                suspiciousActive = aiSuspiciousActive || health?.suspiciousActive == true,
                                 activeTab = activeSecurityTab,
                                 onSelectTab = { activeSecurityTab = it },
                                 topPad = pageTopClearance,
@@ -4320,7 +4252,7 @@ fun SmartDoorCamRoot(
                                 onPushLiveFrame = { evalJs("window.__pushLiveFrameNow && window.__pushLiveFrameNow();") },
                                 onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
                                 onToast = ::toast,
-                                onRefresh = { scope.launch { refreshAll(manual = true) } }
+                                onRefresh = { scope.launch { refreshLocalOnly(force = true) } }
                             )
 
                             AppPage.SETTINGS -> SettingsPage(
@@ -4343,19 +4275,29 @@ fun SmartDoorCamRoot(
                                             doorbellFullScreenEnabled = prevCfg.doorbellFullScreenEnabled,
                                             doorbellRingTimeoutSec = prevCfg.doorbellRingTimeoutSec
                                         ) == prevCfg
+                                    val endpointKeysChanged =
+                                        newCfg.operationMode != prevCfg.operationMode ||
+                                            newCfg.serverUrl != prevCfg.serverUrl ||
+                                            newCfg.apiToken != prevCfg.apiToken
+                                    if (endpointKeysChanged) {
+                                        DoorRepository.clearTransientCaches()
+                                    }
                                     onUpdateConfig(newCfg)
                                     if (!onlyLocalUiOrUpdatePrefChanged) {
                                         credsCheckTick++
                                         val shouldRunSvc = newCfg.alertsEnabled && (newCfg.operationMode == "pc_server" || newCfg.cloudPollSeconds > 0 || newCfg.backgroundHeadlessAiEnabled || newCfg.pulsarInstantEnabled)
                                         onToggleAlertsService(shouldRunSvc)
-                                        scope.launch { refreshAll() }
+                                        // Avoid double refreshAll(): endpointKeysChanged already re-triggers the LaunchedEffect!
+                                        if (!endpointKeysChanged) {
+                                            scope.launch { refreshLocalOnly(force = true) }
+                                        }
                                     }
                                     if (showSavedToast) toast("تم حفظ الإعدادات")
                                 },
                                 onSaveServerConfig = { updatedJson ->
                                     scope.launch {
                                         if (DoorRepository.saveFullConfig(context, serverCfg, updatedJson)) {
-                                            refreshAll()
+                                            refreshLocalOnly(force = true)
                                             toast("تم حفظ إعدادات زر الغلق")
                                         } else {
                                             toast("تعذر حفظ الإعدادات")
@@ -4368,9 +4310,10 @@ fun SmartDoorCamRoot(
                                     evalJs("window.__terminateSessionNow && window.__terminateSessionNow(true);")
                                     scope.launch { DoorRepository.terminateActiveSession(context, serverCfg, forceDisconnect = true) }
                                 },
-                                onRefresh = { scope.launch { refreshAll() } },
+                                onRefresh = { scope.launch { refreshAll(manual = true) } },
                                 onToast = ::toast
                             )
+                                }
                                 }
                             }
                         }
@@ -4439,11 +4382,6 @@ fun SmartDoorCamRoot(
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         }
 
-                        val dockDisplayPage = if (programmaticTargetPage != null) {
-                            activePage
-                        } else {
-                            AppPage.entries.getOrElse(pagerState.currentPage) { activePage }
-                        }
                         val dockHorizSwipeMinPx = with(density) { 44.dp.toPx() }
                         val hasCriticalAlert = remember(events) { events.any { it.severity == "critical" } }
                         val imeInsets = WindowInsets.ime
@@ -4451,10 +4389,12 @@ fun SmartDoorCamRoot(
                             derivedStateOf { imeInsets.getBottom(density) > 0 }
                         }
                         if (navOnTop || !isImeVisible) {
-                        FloatingNavDock(
-                            activePage = dockDisplayPage,
+                        FloatingDockHost(
+                            pagerState = pagerState,
+                            activePageProvider = activePageProvider,
+                            programmaticTargetProvider = programmaticTargetProvider,
                             hasCriticalAlert = hasCriticalAlert,
-                            hasSuspiciousAlert = aiOverlay.suspiciousActive || health?.suspiciousActive == true,
+                            hasSuspiciousAlert = aiSuspiciousActive || health?.suspiciousActive == true,
                             navOnTop = navOnTop,
                             isDragging = isDraggingDock,
                             onSelect = { page -> requestNavigateToPage(page) },
@@ -4464,7 +4404,7 @@ fun SmartDoorCamRoot(
                                     scaleX = dockScale
                                     scaleY = dockScale
                                 }
-                                .onSizeChanged { if (it.height > 0) navDockHeightPx = it.height }
+                                .onSizeChanged { if (it.height > 0 && abs(it.height - navDockHeightPx) > 4) navDockHeightPx = it.height }
                                 .pointerInput(Unit) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -4517,7 +4457,7 @@ fun SmartDoorCamRoot(
                                                 } else if (swipingHoriz) {
                                                     change.consume()
                                                     val nextIdx = SessionLifecyclePolicy.resolveSwipeTabIndex(
-                                                        currentIndex = latestActivePage.ordinal,
+                                                        currentIndex = activePageProvider().ordinal,
                                                         pageCount = AppPage.entries.size,
                                                         deltaXPx = totalDx,
                                                         minSwipePx = dockHorizSwipeMinPx,
@@ -4605,11 +4545,9 @@ fun SmartDoorCamRoot(
                         }
 
                         // ==================== FLOATING SIDE CAMERA REBOOT PROGRESS BOX (ABOVE FLOATING DOCK) ====================
-                        // Stays visible across ALL pages while soft reboot runs — never interrupts when switching tabs!
-                        androidx.compose.animation.AnimatedVisibility(
+                        // Scoped host collects 5fps countdown ticks locally — 0 recompositions of SmartDoorCamRoot!
+                        CameraRebootOverlayHost(
                             visible = isCameraRebooting && pendingSessionPrompt == null,
-                            enter = AppMotion.bottomSheetEnter(extraTravelPx = 32),
-                            exit = AppMotion.bottomSheetExit(extraTravelPx = 32),
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(
@@ -4617,15 +4555,9 @@ fun SmartDoorCamRoot(
                                     start = 14.dp,
                                     bottom = if (navOnTop) 72.dp else sessionPromptClearance
                                 )
-                                .zIndex(13f)
-                        ) {
-                            CameraRebootFloatingBox(
-                                state = rebootState,
-                                onTap = {
-                                    toast(CameraRebootMath.formatBlockingConnectMessage(rebootState.sending, rebootState.remainingSec))
-                                }
-                            )
-                        }
+                                .zIndex(13f),
+                            onToast = ::toast
+                        )
 
                         // Soft tap-to-dismiss backdrop behind the floating session confirmation box
                         androidx.compose.animation.AnimatedVisibility(
@@ -4752,8 +4684,8 @@ fun SmartDoorCamRoot(
             req = req,
             onDismiss = { mediaPreview = null },
             onToast = ::toast,
-            onDeleted = { scope.launch { refreshAll() } },
-            onRenamed = { scope.launch { refreshLocalOnly() } }
+            onDeleted = { scope.launch { refreshLocalOnly(force = true) } },
+            onRenamed = { scope.launch { refreshLocalOnly(force = true) } }
         )
     }
 
@@ -4860,6 +4792,370 @@ fun SmartDoorCamRoot(
 
 // ==================== TOP HEADER CARD, FLOATING NAVIGATION DOCK & COMPACT UI HELPERS ====================
 
+private class RootBackNavRefs {
+    var requestAppExit: (() -> Unit)? = null
+    var navigateToLive: (() -> Unit)? = null
+}
+
+@Composable
+private fun LiveAiOverlayCanvas(
+    activePoly: List<Pair<Float, Float>>,
+    roiEditing: Boolean,
+    modifier: Modifier = Modifier
+) {
+    // Scoped collector so 5-10fps AI bounding-box ticks ONLY redraw this Canvas (ZERO SmartDoorCamRoot recompositions!)
+    val aiOverlay by OnDeviceVisionEngine.overlayState.collectAsState()
+    val roiDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 10f)) }
+    val faceTextPaint = remember {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 28f
+            isAntiAlias = true
+            isFakeBoldText = true
+        }
+    }
+    val faceBgPaint = remember {
+        android.graphics.Paint().apply { isAntiAlias = true }
+    }
+    val roiPath = remember { Path() }
+
+    Canvas(modifier = modifier) {
+        if (activePoly.size >= 2) {
+            roiPath.reset()
+            roiPath.moveTo(activePoly[0].first * size.width, activePoly[0].second * size.height)
+            for (i in 1 until activePoly.size) {
+                roiPath.lineTo(activePoly[i].first * size.width, activePoly[i].second * size.height)
+            }
+            if (activePoly.size >= 3) roiPath.close()
+            val strokeColor = when {
+                roiEditing -> Color(0xFFF59E0B)
+                aiOverlay.suspiciousActive -> Color(0xFFEF4444)
+                else -> Color(0x883B82F6)
+            }
+            drawPath(
+                path = roiPath,
+                color = strokeColor,
+                style = Stroke(
+                    width = if (roiEditing) 5f else 2.5f,
+                    pathEffect = roiDashEffect
+                )
+            )
+            if (roiEditing) {
+                activePoly.forEach { (px, py) ->
+                    drawCircle(Color(0xFFF59E0B), radius = 10f, center = Offset(px * size.width, py * size.height))
+                }
+            }
+        }
+
+        for (f in aiOverlay.faces) {
+            val fx = f.bboxNorm[0] * size.width
+            val fy = f.bboxNorm[1] * size.height
+            val fw = f.bboxNorm[2] * size.width
+            val fh = f.bboxNorm[3] * size.height
+            val boxColor = when {
+                f.known -> Color(0xFF10B981)
+                aiOverlay.suspiciousActive -> Color(0xFFEF4444)
+                else -> Color(0xFFF59E0B)
+            }
+            drawRect(
+                color = boxColor,
+                topLeft = Offset(fx, fy),
+                size = Size(fw, fh),
+                style = Stroke(width = 4f)
+            )
+            val lbl = if (f.known) "${f.name} ${(f.score * 100).toInt()}%" else "مجهول"
+            val tw = faceTextPaint.measureText(lbl) + 18f
+            faceBgPaint.color = when {
+                f.known -> android.graphics.Color.parseColor("#CC059669")
+                aiOverlay.suspiciousActive -> android.graphics.Color.parseColor("#CCDC2626")
+                else -> android.graphics.Color.parseColor("#CCD97706")
+            }
+            val topTag = (fy - 36f).coerceAtLeast(4f)
+            drawContext.canvas.nativeCanvas.drawRoundRect(
+                fx, topTag, fx + tw, topTag + 34f, 8f, 8f, faceBgPaint
+            )
+            drawContext.canvas.nativeCanvas.drawText(lbl, fx + 9f, topTag + 25f, faceTextPaint)
+        }
+    }
+}
+
+@Composable
+private fun CameraRebootStatusText(
+    format: (sending: Boolean, remainingSec: Int) -> String,
+    color: Color,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    fontWeight: FontWeight,
+    textAlign: TextAlign? = null
+) {
+    val st by CameraRebootController.state.collectAsState()
+    Text(
+        text = format(st.sending, st.remainingSec),
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        textAlign = textAlign,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun CameraRebootOverlayHost(
+    visible: Boolean,
+    modifier: Modifier,
+    onToast: (String) -> Unit
+) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = AppMotion.bottomSheetEnter(extraTravelPx = 32),
+        exit = AppMotion.bottomSheetExit(extraTravelPx = 32),
+        modifier = modifier
+    ) {
+        val rebootState by CameraRebootController.state.collectAsState()
+        CameraRebootFloatingBox(
+            state = rebootState,
+            onTap = {
+                onToast(CameraRebootMath.formatBlockingConnectMessage(rebootState.sending, rebootState.remainingSec))
+            }
+        )
+    }
+}
+
+/**
+ * Lazy-once + keep-alive tab wrapper for HorizontalPager(beyondViewportPageCount = 4):
+ * - Unvisited tabs render a 1-node opaque placeholder (0ms cold-start cost, 0 offscreen decodes/shimmers).
+ * - Visited tabs stay warm in memory and isolate `LocalPageVisible` via `derivedStateOf` so non-participating
+ *   tabs undergo ZERO recompositions on tab switches!
+ */
+@Composable
+private fun LazyKeepAlivePageHost(
+    page: AppPage,
+    visitedPages: Map<AppPage, Boolean>,
+    activePageProvider: () -> AppPage,
+    bgColor: Color,
+    content: @Composable () -> Unit
+) {
+    val mounted by remember(page) { derivedStateOf { visitedPages[page] == true } }
+    if (!mounted) {
+        Box(modifier = Modifier.fillMaxSize().background(bgColor))
+    } else {
+        val isVisible by remember(page) { derivedStateOf { activePageProvider() == page } }
+        CompositionLocalProvider(LocalPageVisible provides isVisible) {
+            content()
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FloatingDockHost(
+    pagerState: PagerState,
+    activePageProvider: () -> AppPage,
+    programmaticTargetProvider: () -> Int?,
+    hasCriticalAlert: Boolean,
+    hasSuspiciousAlert: Boolean,
+    navOnTop: Boolean,
+    isDragging: Boolean,
+    onSelect: (AppPage) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val dockDisplayPage by remember(pagerState) {
+        derivedStateOf {
+            val active = activePageProvider()
+            if (programmaticTargetProvider() != null) active
+            else AppPage.entries.getOrElse(pagerState.currentPage) { active }
+        }
+    }
+    FloatingNavDock(
+        activePage = dockDisplayPage,
+        hasCriticalAlert = hasCriticalAlert,
+        hasSuspiciousAlert = hasSuspiciousAlert,
+        navOnTop = navOnTop,
+        isDragging = isDragging,
+        onSelect = onSelect,
+        modifier = modifier
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TopHeaderHost(
+    pagerState: PagerState,
+    activePageProvider: () -> AppPage,
+    events: List<DoorEventItem>,
+    recordings: List<RecordingItem>,
+    faces: List<FaceItem>,
+    schedules: List<ScheduleItem>,
+    activeSecurityTab: SecurityHubTab,
+    health: HealthStatus?,
+    aiSuspiciousActive: Boolean,
+    aiSuspiciousReason: String,
+    netKind: NetworkKind,
+    darkMode: Boolean,
+    isStandalone: Boolean,
+    loadingState: AppLoadingState,
+    isCameraSessionActive: Boolean,
+    isTerminatingSession: Boolean,
+    headerRefreshRunning: Boolean,
+    onTerminateSession: () -> Unit,
+    onToggleDarkMode: () -> Unit,
+    onRefreshForPage: (syncFacesNow: Boolean) -> Unit
+) {
+    val p = LocalAppPalette.current
+    val headerActivePage by remember(pagerState) {
+        derivedStateOf { AppPage.entries.getOrElse(pagerState.currentPage) { activePageProvider() } }
+    }
+    val faceSyncing by remember {
+        FaceSyncManager.status.map { it.syncing }.distinctUntilChanged()
+    }.collectAsState(initial = FaceSyncManager.status.value.syncing)
+    val updateHeaderMeta by remember {
+        AppUpdateDownloader.state
+            .map { it.hasAvailableUpdate to it.release?.tagName }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = AppUpdateDownloader.state.value.hasAvailableUpdate to AppUpdateDownloader.state.value.release?.tagName
+    )
+    val eventsHeaderStats = remember(events) {
+        var media = 0
+        var sus = 0
+        for (ev in events) {
+            if (EventsEngine.hasMedia(ev)) media++
+            if (EventsEngine.matchesCategory(ev, "suspicious")) sus++
+        }
+        Triple(events.size, media, sus)
+    }
+    val recordingsHeaderStats = remember(recordings) {
+        var photos = 0
+        var videos = 0
+        var bytes = 0L
+        for (rec in recordings) {
+            if (rec.kind == "video") videos++ else photos++
+            bytes += rec.sizeBytes.coerceAtLeast(0L)
+        }
+        Triple(photos, videos, bytes)
+    }
+
+    val susNowHeader = aiSuspiciousActive || health?.suspiciousActive == true
+    val isLiveLoadingHeader = health == null && !loadingState.initialHealthLoaded
+    val liveStatusAccent = when {
+        susNowHeader -> p.dangerRed
+        isCameraSessionActive -> p.accentEmerald
+        isLiveLoadingHeader -> p.accentEmerald
+        health?.deviceOnline == true -> p.accentEmerald
+        else -> p.dangerRed
+    }
+    val topHeaderContext = when (headerActivePage) {
+        AppPage.LIVE -> TopHeaderContext(
+            page = AppPage.LIVE,
+            title = "كاميرا الباب الذكية",
+            subtitle = "",
+            icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.Video,
+            accent = liveStatusAccent,
+            showLiveCameraMeta = true,
+            showAlertDot = susNowHeader,
+            isLoading = isLiveLoadingHeader,
+            refreshContentDesc = "تحديث"
+        )
+        AppPage.EVENTS -> {
+            val evLoading = !loadingState.initialLocalLoaded && events.isEmpty()
+            TopHeaderContext(
+                page = AppPage.EVENTS,
+                title = "الأحداث والتنبيهات",
+                subtitle = HeaderContextPolicy.buildEventsSubtitle(
+                    totalCount = eventsHeaderStats.first,
+                    mediaCount = eventsHeaderStats.second,
+                    suspiciousCount = eventsHeaderStats.third,
+                    isLoading = evLoading
+                ),
+                icon = AppIcons.Bell,
+                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
+                showLiveCameraMeta = false,
+                showAlertDot = susNowHeader,
+                isLoading = evLoading,
+                refreshContentDesc = "تحديث الأحداث"
+            )
+        }
+        AppPage.RECORDINGS -> {
+            val recLoading = !loadingState.initialLocalLoaded && recordings.isEmpty()
+            TopHeaderContext(
+                page = AppPage.RECORDINGS,
+                title = "مكتبة التسجيلات",
+                subtitle = HeaderContextPolicy.buildRecordingsSubtitle(
+                    totalCount = recordings.size,
+                    photoCount = recordingsHeaderStats.first,
+                    videoCount = recordingsHeaderStats.second,
+                    totalBytes = recordingsHeaderStats.third,
+                    isLoading = recLoading
+                ),
+                icon = AppIcons.Film,
+                accent = p.accentBlue,
+                showLiveCameraMeta = false,
+                showAlertDot = false,
+                isLoading = recLoading,
+                refreshContentDesc = "تحديث التسجيلات"
+            )
+        }
+        AppPage.SECURITY_HUB -> {
+            val secLoading = !loadingState.initialLocalLoaded && faces.isEmpty() && schedules.isEmpty()
+            TopHeaderContext(
+                page = AppPage.SECURITY_HUB,
+                title = "مركز الأمان",
+                subtitle = HeaderContextPolicy.buildSecuritySubtitle(
+                    tabKey = activeSecurityTab.name,
+                    facesCount = faces.size,
+                    schedulesCount = schedules.size,
+                    suspiciousActive = susNowHeader,
+                    isLoading = secLoading
+                ),
+                icon = if (susNowHeader) AppIcons.ShieldAlert else AppIcons.ShieldCheck,
+                accent = if (susNowHeader) p.dangerRed else p.accentEmerald,
+                showLiveCameraMeta = false,
+                showAlertDot = susNowHeader && activeSecurityTab == SecurityHubTab.SUSPICIOUS,
+                isLoading = secLoading,
+                refreshContentDesc = if (activeSecurityTab == SecurityHubTab.FACES) "مزامنة الوجوه والتحديث" else "تحديث الأمان"
+            )
+        }
+        AppPage.SETTINGS -> TopHeaderContext(
+            page = AppPage.SETTINGS,
+            title = "الإعدادات",
+            subtitle = HeaderContextPolicy.buildSettingsSubtitle(
+                versionName = BuildConfig.VERSION_NAME,
+                hasAvailableUpdate = updateHeaderMeta.first,
+                latestTag = updateHeaderMeta.second,
+                isConnected = health?.ok == true,
+                isDirectCloud = isStandalone
+            ),
+            icon = AppIcons.Settings,
+            accent = if (updateHeaderMeta.first) p.accentEmerald else p.textMain,
+            showLiveCameraMeta = false,
+            showAlertDot = updateHeaderMeta.first,
+            isLoading = false,
+            refreshContentDesc = "تحديث البيانات"
+        )
+    }
+    val headerRefreshing = loadingState.isManualRefreshing ||
+        headerRefreshRunning ||
+        (headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES && faceSyncing)
+
+    TopAppHeaderCard(
+        headerContext = topHeaderContext,
+        health = health,
+        aiSuspiciousActive = aiSuspiciousActive,
+        aiSuspiciousReason = aiSuspiciousReason,
+        netKind = netKind,
+        darkMode = darkMode,
+        isHealthLoading = isLiveLoadingHeader,
+        isRefreshing = headerRefreshing,
+        isSessionActive = isCameraSessionActive,
+        isTerminatingSession = isTerminatingSession,
+        onTerminateSession = onTerminateSession,
+        onToggleDarkMode = onToggleDarkMode,
+        onRefreshAll = {
+            onRefreshForPage(headerActivePage == AppPage.SECURITY_HUB && activeSecurityTab == SecurityHubTab.FACES)
+        }
+    )
+}
+
 @Immutable
 private data class TopHeaderContext(
     val page: AppPage,
@@ -4877,7 +5173,8 @@ private data class TopHeaderContext(
 private fun TopAppHeaderCard(
     headerContext: TopHeaderContext,
     health: HealthStatus?,
-    aiOverlay: LiveAiOverlayState,
+    aiSuspiciousActive: Boolean,
+    aiSuspiciousReason: String,
     netKind: NetworkKind,
     darkMode: Boolean,
     isHealthLoading: Boolean = false,
@@ -4889,10 +5186,9 @@ private fun TopAppHeaderCard(
     onRefreshAll: () -> Unit
 ) {
     val p = LocalAppPalette.current
-    val isLive = headerContext.showLiveCameraMeta
     val isOnline = health?.deviceOnline == true
-    val susNow = aiOverlay.suspiciousActive || health?.suspiciousActive == true
-    val susMsg = aiOverlay.suspiciousReason.ifBlank { health?.suspiciousReason ?: "سلوك مشبوه" }
+    val susNow = aiSuspiciousActive || health?.suspiciousActive == true
+    val susMsg = aiSuspiciousReason.ifBlank { health?.suspiciousReason ?: "سلوك مشبوه" }
     val netColor = if (netKind == NetworkKind.CELLULAR) p.accentBlue else p.accentEmerald
     val cardBorderColor by animateColorAsState(
         targetValue = when {
@@ -4905,8 +5201,9 @@ private fun TopAppHeaderCard(
     )
     val motionScheme = MaterialTheme.motionScheme
 
+    // Strictly uniform geometry across ALL 5 tabs (0px height delta -> 0 Box(weight(1f)) resize -> 0 tab-switch jank!)
     Surface(
-        shape = RoundedCornerShape(if (isLive) 22.dp else 20.dp),
+        shape = RoundedCornerShape(20.dp),
         color = p.surface,
         border = BorderStroke(
             width = if (susNow || isSessionActive) 1.2.dp else 1.dp,
@@ -4915,43 +5212,32 @@ private fun TopAppHeaderCard(
         shadowElevation = if (p.isDark) 2.dp else 3.5.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(
-                start = 12.dp,
-                end = 12.dp,
-                top = if (isLive) 6.dp else 4.dp,
-                bottom = 2.dp
-            )
+            .padding(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 2.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(
-                    horizontal = 12.dp,
-                    vertical = if (isLive) 8.dp else 6.dp
-                ),
-            verticalArrangement = Arrangement.spacedBy(if (isLive) 6.dp else 4.dp)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             // Row 1: Contextual Page Identity (LIVE camera header OR active tab identity/stats) + Theme & Unified Refresh
             val headerSnapshots = remember { EnumMap<AppPage, TopHeaderContext>(AppPage::class.java) }
             headerSnapshots[headerContext.page] = headerContext
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Keyed strictly on AppPage so same-page stat/health updates recompose smoothly in-place without re-fading from blank!
+                // Keyed strictly on AppPage with SizeTransform disabled (.using(null)) so tab switches NEVER animate header height!
                 AnimatedContent(
                     targetState = headerContext.page,
                     transitionSpec = {
                         (fadeIn(animationSpec = AppMotion.fastEffects(motionScheme)) +
                             slideInVertically(animationSpec = AppMotion.fastSpatial(motionScheme)) { it / 5 })
                             .togetherWith(fadeOut(animationSpec = AppMotion.fastEffects(motionScheme)))
-                            .using(
-                                SizeTransform(
-                                    clip = false,
-                                    sizeAnimationSpec = { _, _ -> AppMotion.fastSpatial(motionScheme) }
-                                )
-                            )
+                            .using(null)
                     },
                     modifier = Modifier.weight(1f),
                     label = "topHeaderIdentity"
@@ -4963,17 +5249,18 @@ private fun TopAppHeaderCard(
                     }
                     val accentColor = ctxState.accent
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(modifier = Modifier.size(if (ctxState.showLiveCameraMeta) 38.dp else 34.dp)) {
+                        Box(modifier = Modifier.size(36.dp)) {
                             if (ctxState.showLiveCameraMeta && isHealthLoading && !susNow) {
-                                SkeletonBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(13.dp))
+                                SkeletonBox(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(12.dp))
                             } else {
-                                val iconCorner = if (ctxState.showLiveCameraMeta) 13.dp else 11.dp
                                 Surface(
-                                    shape = RoundedCornerShape(iconCorner),
+                                    shape = RoundedCornerShape(12.dp),
                                     color = accentColor.copy(alpha = if (p.isDark) 0.16f else 0.11f),
                                     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.26f)),
                                     modifier = Modifier.fillMaxSize()
@@ -4983,14 +5270,14 @@ private fun TopAppHeaderCard(
                                             imageVector = ctxState.icon,
                                             contentDescription = null,
                                             tint = accentColor,
-                                            modifier = Modifier.size(if (ctxState.showLiveCameraMeta) 19.dp else 17.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
                                 if (ctxState.showLiveCameraMeta || ctxState.showAlertDot) {
                                     Box(
                                         modifier = Modifier
-                                            .size(if (ctxState.showLiveCameraMeta) 10.dp else 8.dp)
+                                            .size(9.dp)
                                             .align(Alignment.BottomEnd)
                                             .clip(CircleShape)
                                             .background(accentColor)
@@ -5199,7 +5486,7 @@ private fun TopAppHeaderCard(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isLive) 5.dp else 4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -5211,7 +5498,7 @@ private fun TopAppHeaderCard(
                         )
                         Text(
                             text = if (isSessionActive) "جلسة الكاميرا نشطة" else "الكاميرا متوقفة بأمان",
-                            fontSize = if (isLive) 11.sp else 10.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = if (isSessionActive) FontWeight.Bold else FontWeight.SemiBold,
                             color = sessionChipColor,
                             maxLines = 1
@@ -5219,7 +5506,7 @@ private fun TopAppHeaderCard(
                     }
                 }
 
-                // Prominent, accessible Top Bar End Session safety switch (>= 36dp height, clear Arabic label)
+                // Prominent, accessible Top Bar End Session safety switch (fixed 36dp height, clear Arabic label)
                 Surface(
                     onClick = onTerminateSession,
                     enabled = !isTerminatingSession,
@@ -5234,7 +5521,7 @@ private fun TopAppHeaderCard(
                         color = if (isSessionActive) Color.Transparent else p.dangerRed.copy(alpha = 0.35f)
                     ),
                     modifier = Modifier
-                        .heightIn(min = 36.dp)
+                        .height(36.dp)
                         .rtlButtonShimmer(
                             busy = isTerminatingSession,
                             shape = RoundedCornerShape(999.dp),
@@ -5242,7 +5529,7 @@ private fun TopAppHeaderCard(
                         )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = if (isLive) 6.dp else 5.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {

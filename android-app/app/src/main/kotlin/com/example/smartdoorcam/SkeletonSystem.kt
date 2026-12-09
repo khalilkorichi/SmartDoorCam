@@ -20,16 +20,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.LayoutAwareModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -49,6 +56,18 @@ import androidx.compose.ui.unit.dp
 object RtlShimmerMath {
     const val CYCLE_DURATION_MS = 1250
 
+    /** Zero-allocation primitive helpers used on every draw frame by `RtlShimmerNode`. */
+    fun computeRtlBandWidth(refWidthPx: Float): Float =
+        (refWidthPx.coerceAtLeast(180f) * 0.65f).coerceAtLeast(180f)
+
+    fun computeRtlStartX(progress: Float, refWidthPx: Float, itemOffsetXPx: Float = 0f): Float {
+        val p = progress.coerceIn(0f, 1f)
+        val w = refWidthPx.coerceAtLeast(180f)
+        val bandW = (w * 0.65f).coerceAtLeast(180f)
+        val globalStartX = (w + bandW) - p * (w + 2f * bandW)
+        return globalStartX - itemOffsetXPx
+    }
+
     /**
      * Returns (localStartX, localEndX) for the shimmer gradient band moving strictly Right -> Left.
      * Subtracting [itemOffsetXPx] synchronizes disparate skeleton cards across the window into one unified sheen.
@@ -58,11 +77,8 @@ object RtlShimmerMath {
         refWidthPx: Float,
         itemOffsetXPx: Float = 0f
     ): Pair<Float, Float> {
-        val p = progress.coerceIn(0f, 1f)
-        val w = refWidthPx.coerceAtLeast(180f)
-        val bandW = (w * 0.65f).coerceAtLeast(180f)
-        val globalStartX = (w + bandW) - p * (w + 2f * bandW)
-        val localStartX = globalStartX - itemOffsetXPx
+        val bandW = computeRtlBandWidth(refWidthPx)
+        val localStartX = computeRtlStartX(progress, refWidthPx, itemOffsetXPx)
         return localStartX to (localStartX + bandW)
     }
 }
@@ -104,11 +120,15 @@ fun skeletonToneFor(p: AppPalette, darkStage: Boolean = false): SkeletonTone = w
  */
 @Stable
 class ShimmerClockController(
-    val reducedMotion: Boolean,
-    val windowWidthPx: Float
+    reducedMotion: Boolean,
+    windowWidthPx: Float
 ) {
+    var reducedMotion by mutableStateOf(reducedMotion)
+    @Volatile
+    var windowWidthPx: Float = windowWidthPx
     private var activeCount by mutableIntStateOf(0)
-    internal var progressState: State<Float>? = null
+    // Snapshot-backed State holder so nodes attaching on 0 -> 1 automatically subscribe & redraw when clock starts!
+    internal var progressState by mutableStateOf<State<Float>?>(null)
 
     val isRunning: Boolean
         get() = activeCount > 0 && !reducedMotion
@@ -125,9 +145,6 @@ class ShimmerClockController(
 }
 
 val LocalShimmerClock = staticCompositionLocalOf<ShimmerClockController?> { null }
-
-/** Zero-recomposition draw-time float holder (avoids Snapshot writes during HorizontalPager swipes). */
-private class ShimmerFloatRef(var value: Float = 0f)
 
 /**
  * Provides a non-recomposition-triggering lambda indicating whether the enclosing LazyList/LazyGrid
@@ -158,8 +175,13 @@ fun ShimmerClockHost(
     }
     val userDisableAnims = forceReducedMotion || LocalAnimationsDisabled.current
     val reducedMotion = MotionPolicy.effectiveReducedMotion(userDisableAnims, systemReducedMotion)
-    val controller = remember(reducedMotion, windowWidthPx) {
+    // Stable single controller instance so attached Modifier.Nodes always acquire/release 1:1 across config changes
+    val controller = remember {
         ShimmerClockController(reducedMotion = reducedMotion, windowWidthPx = windowWidthPx)
+    }
+    SideEffect {
+        controller.reducedMotion = reducedMotion
+        controller.windowWidthPx = windowWidthPx
     }
 
     // derivedStateOf ensures mounting/unmounting 36 skeleton blocks only recomposes ShimmerClockHost once!
@@ -175,10 +197,10 @@ fun ShimmerClockHost(
             ),
             label = "rtl_shimmer_progress"
         )
-        // Direct State<Float> handoff read strictly inside DrawScope (ZERO snapshotFlow coroutine wake-ups/frame!)
-        controller.progressState = animProgress
+        // Direct State<Float> handoff written in SideEffect and read inside DrawScope (0 recompositions/frame!)
+        SideEffect { controller.progressState = animProgress }
     } else {
-        controller.progressState = null
+        SideEffect { controller.progressState = null }
     }
 
     CompositionLocalProvider(LocalShimmerClock provides controller) {
@@ -187,136 +209,192 @@ fun ShimmerClockHost(
 }
 
 /**
- * Reusable high-performance RTL Shimmer modifier:
- * - Draws directly in drawBehind (zero per-frame Compose recomposition, zero FBO saveLayer!).
- * - Moves strictly Right -> Left synchronized across the screen (with automatic local fallback inside Dialogs).
- * - Adapts automatically to Light / Dark / Dark Media Stage palettes and Reduced Motion.
+ * Reusable zero-allocation RTL Shimmer modifier implemented via `ModifierNodeElement`:
+ * - Idle fast-path (`if (!enabled) return this`): 0 modifier nodes & 0 composition overhead.
+ * - Uses `LayoutAwareModifierNode.onPlaced` (zero `onGloballyPositioned`) and caches its gradient `Brush`
+ *   using canvas `translate(left = startX)` -> 0 `LinearGradient` / `Pair` / `List` allocations per frame!
+ * - Strictly Right -> Left synchronized across the window, adapting automatically to Light/Dark & Reduced Motion.
  */
 fun Modifier.rtlShimmer(
     enabled: Boolean = true,
     shape: Shape = RoundedCornerShape(10.dp),
     darkStage: Boolean = false
-): Modifier = composed {
-    if (!enabled) return@composed this
-    val p = LocalAppPalette.current
-    val tone = skeletonToneFor(p, darkStage)
-    val gradientColors = remember(tone) { listOf(tone.base, tone.highlight, tone.base) }
-    val clock = LocalShimmerClock.current
-    val ctx = LocalContext.current
-    val userDisableAnims = LocalAnimationsDisabled.current
-    val effectiveReducedMotion = remember(clock, ctx, userDisableAnims) {
-        val sysReduced = clock?.reducedMotion ?: runCatching {
-            Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-        }.getOrDefault(false)
-        MotionPolicy.effectiveReducedMotion(userDisableAnims, sysReduced)
-    }
-    val offsetXRef = remember { ShimmerFloatRef(0f) }
+): Modifier {
+    if (!enabled) return this
+    return this.clip(shape).then(RtlShimmerElement(darkStage = darkStage, toneOverride = null))
+}
 
-    // Support standalone usage inside Dialog windows even if clock isn't mounted (fallback local transition)
-    DisposableEffect(clock, enabled) {
-        clock?.acquire()
-        onDispose { clock?.release() }
-    }
+internal fun Modifier.rtlShimmerWithTone(
+    tone: SkeletonTone,
+    shape: Shape = RoundedCornerShape(10.dp),
+    darkStage: Boolean = false
+): Modifier = this.clip(shape).then(RtlShimmerElement(darkStage = darkStage, toneOverride = tone))
 
-    val fallbackProgress: State<Float>? = if (clock == null && !effectiveReducedMotion) {
-        val tr = rememberInfiniteTransition(label = "dialog_rtl_shimmer")
-        tr.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = RtlShimmerMath.CYCLE_DURATION_MS, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "dialog_rtl_progress"
-        )
-    } else null
-
-    this
-        .clip(shape)
-        .onGloballyPositioned { coords ->
-            val x = coords.positionInWindow().x
-            if (x.isFinite()) offsetXRef.value = x
+private data class RtlShimmerElement(
+    val darkStage: Boolean,
+    val toneOverride: SkeletonTone?
+) : ModifierNodeElement<RtlShimmerNode>() {
+    override fun create(): RtlShimmerNode = RtlShimmerNode(darkStage, toneOverride)
+    override fun update(node: RtlShimmerNode) {
+        if (node.darkStage != darkStage || node.toneOverride != toneOverride) {
+            node.darkStage = darkStage
+            node.toneOverride = toneOverride
+            node.invalidateDraw()
         }
-        .drawBehind {
-            if (effectiveReducedMotion) {
-                drawRect(color = tone.base)
-                return@drawBehind
-            }
-            val progress = clock?.currentProgress() ?: fallbackProgress?.value ?: 0f
-            val offXVal = offsetXRef.value
-            val useWindowSync = clock != null && offXVal >= 0f && offXVal <= clock.windowWidthPx
-            val refW = if (useWindowSync) clock.windowWidthPx else size.width.coerceAtLeast(180f)
+    }
+    override fun InspectorInfo.inspectableProperties() {
+        name = "rtlShimmer"
+        properties["darkStage"] = darkStage
+    }
+}
+
+private class RtlShimmerNode(
+    var darkStage: Boolean,
+    var toneOverride: SkeletonTone?
+) : Modifier.Node(), DrawModifierNode, LayoutAwareModifierNode, CompositionLocalConsumerModifierNode {
+    private var clock: ShimmerClockController? = null
+    private var offsetXPx: Float = 0f
+    private var cachedBandW: Float = -1f
+    private var cachedHeight: Float = -1f
+    private var cachedHighlight: Color = Color.Unspecified
+    private var cachedSweepBrush: Brush? = null
+
+    override fun onAttach() {
+        val c = currentValueOf(LocalShimmerClock)
+        clock = c
+        c?.acquire()
+    }
+
+    override fun onDetach() {
+        clock?.release()
+        clock = null
+        cachedSweepBrush = null
+    }
+
+    override fun onPlaced(coordinates: LayoutCoordinates) {
+        val x = coordinates.positionInWindow().x
+        if (x.isFinite()) offsetXPx = x
+    }
+
+    override fun ContentDrawScope.draw() {
+        val tone = toneOverride ?: skeletonToneFor(currentValueOf(LocalAppPalette), darkStage)
+        drawRect(color = tone.base)
+
+        val c = clock ?: currentValueOf(LocalShimmerClock)
+        val userDisableAnims = currentValueOf(LocalAnimationsDisabled)
+        if (c != null && !MotionPolicy.effectiveReducedMotion(userDisableAnims, c.reducedMotion)) {
+            val progress = c.currentProgress()
+            val offXVal = offsetXPx
+            val useWindowSync = offXVal >= 0f && offXVal <= c.windowWidthPx
+            val refW = if (useWindowSync) c.windowWidthPx else size.width.coerceAtLeast(180f)
             val offX = if (useWindowSync) offXVal else 0f
-            val (startX, endX) = RtlShimmerMath.computeRtlBand(progress, refW, offX)
-            val brush = Brush.linearGradient(
-                colors = gradientColors,
-                start = Offset(startX, 0f),
-                end = Offset(endX, size.height * 0.25f)
-            )
-            drawRect(brush = brush)
+            val bandW = RtlShimmerMath.computeRtlBandWidth(refW)
+            val startX = RtlShimmerMath.computeRtlStartX(progress, refW, offX)
+
+            val brush = cachedSweepBrush?.takeIf {
+                cachedBandW == bandW && cachedHeight == size.height && cachedHighlight == tone.highlight
+            } ?: Brush.linearGradient(
+                colors = listOf(Color.Transparent, tone.highlight, Color.Transparent),
+                start = Offset.Zero,
+                end = Offset(bandW, size.height * 0.25f)
+            ).also {
+                cachedBandW = bandW
+                cachedHeight = size.height
+                cachedHighlight = tone.highlight
+                cachedSweepBrush = it
+            }
+
+            translate(left = startX) {
+                drawRect(brush = brush, topLeft = Offset.Zero, size = Size(bandW, size.height))
+            }
         }
+        // Always draw child content on top (matches drawBehind semantics so wrapped composables remain visible!)
+        drawContent()
+    }
 }
 
 /**
  * Translucent Right -> Left highlight sweep overlay for ANY busy button, chip, or action banner!
- * Keeps button background color & label intact while communicating live activity smoothly at 60fps.
+ * - Zero-cost idle fast-path (`if (!busy) return this`): skips modifier chain & composition work on all idle buttons!
+ * - Zero per-frame allocations when busy via cached gradient `Brush` + canvas `translate(left = startX)`.
  */
 fun Modifier.rtlButtonShimmer(
     busy: Boolean,
     shape: Shape = RoundedCornerShape(12.dp),
     highlightAlpha: Float = 0.28f
-): Modifier = composed {
-    if (!busy) return@composed this
-    val clock = LocalShimmerClock.current
-    val ctx = LocalContext.current
-    val userDisableAnims = LocalAnimationsDisabled.current
-    val effectiveReducedMotion = remember(clock, ctx, userDisableAnims) {
-        val sysReduced = clock?.reducedMotion ?: runCatching {
-            Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-        }.getOrDefault(false)
-        MotionPolicy.effectiveReducedMotion(userDisableAnims, sysReduced)
-    }
-    val sweepColors = remember(highlightAlpha) {
-        listOf(
-            Color.Transparent,
-            Color.White.copy(alpha = highlightAlpha),
-            Color.Transparent
-        )
-    }
-    DisposableEffect(clock, busy) {
-        clock?.acquire()
-        onDispose { clock?.release() }
-    }
-    val fallbackProgress: State<Float>? = if (clock == null && !effectiveReducedMotion) {
-        val tr = rememberInfiniteTransition(label = "btn_rtl_shimmer")
-        tr.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = RtlShimmerMath.CYCLE_DURATION_MS, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "btn_rtl_progress"
-        )
-    } else null
+): Modifier {
+    if (!busy) return this
+    return this.clip(shape).then(RtlButtonShimmerElement(highlightAlpha = highlightAlpha))
+}
 
-    this
-        .clip(shape)
-        .drawWithContent {
-            drawContent()
-            if (effectiveReducedMotion) {
-                drawRect(Color.White.copy(alpha = highlightAlpha * 0.35f))
-                return@drawWithContent
-            }
-            val progress = clock?.currentProgress() ?: fallbackProgress?.value ?: 0f
-            val (startX, endX) = RtlShimmerMath.computeRtlBand(progress, size.width.coerceAtLeast(140f), 0f)
-            val sweep = Brush.linearGradient(
-                colors = sweepColors,
-                start = Offset(startX, 0f),
-                end = Offset(endX, size.height * 0.3f)
-            )
-            drawRect(brush = sweep)
+private data class RtlButtonShimmerElement(
+    val highlightAlpha: Float
+) : ModifierNodeElement<RtlButtonShimmerNode>() {
+    override fun create(): RtlButtonShimmerNode = RtlButtonShimmerNode(highlightAlpha)
+    override fun update(node: RtlButtonShimmerNode) {
+        if (node.highlightAlpha != highlightAlpha) {
+            node.highlightAlpha = highlightAlpha
+            node.invalidateDraw()
         }
+    }
+    override fun InspectorInfo.inspectableProperties() {
+        name = "rtlButtonShimmer"
+        properties["highlightAlpha"] = highlightAlpha
+    }
+}
+
+private class RtlButtonShimmerNode(
+    var highlightAlpha: Float
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var clock: ShimmerClockController? = null
+    private var cachedBandW: Float = -1f
+    private var cachedHeight: Float = -1f
+    private var cachedAlpha: Float = -1f
+    private var cachedSweepBrush: Brush? = null
+
+    override fun onAttach() {
+        val c = currentValueOf(LocalShimmerClock)
+        clock = c
+        c?.acquire()
+    }
+
+    override fun onDetach() {
+        clock?.release()
+        clock = null
+        cachedSweepBrush = null
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        val c = clock ?: currentValueOf(LocalShimmerClock)
+        val userDisableAnims = currentValueOf(LocalAnimationsDisabled)
+        if (c == null || MotionPolicy.effectiveReducedMotion(userDisableAnims, c.reducedMotion)) {
+            drawRect(Color.White.copy(alpha = highlightAlpha * 0.35f))
+            return
+        }
+
+        val progress = c.currentProgress()
+        val refW = size.width.coerceAtLeast(140f)
+        val bandW = RtlShimmerMath.computeRtlBandWidth(refW)
+        val startX = RtlShimmerMath.computeRtlStartX(progress, refW, 0f)
+
+        val brush = cachedSweepBrush?.takeIf {
+            cachedBandW == bandW && cachedHeight == size.height && cachedAlpha == highlightAlpha
+        } ?: Brush.linearGradient(
+            colors = listOf(Color.Transparent, Color.White.copy(alpha = highlightAlpha), Color.Transparent),
+            start = Offset.Zero,
+            end = Offset(bandW, size.height * 0.3f)
+        ).also {
+            cachedBandW = bandW
+            cachedHeight = size.height
+            cachedAlpha = highlightAlpha
+            cachedSweepBrush = it
+        }
+
+        translate(left = startX) {
+            drawRect(brush = brush, topLeft = Offset.Zero, size = Size(bandW, size.height))
+        }
+    }
 }
 
 // ==================== REUSABLE SKELETON PRIMITIVES ====================
@@ -327,10 +405,12 @@ fun SkeletonBox(
     shape: Shape = RoundedCornerShape(10.dp),
     darkStage: Boolean = false
 ) {
+    // Pass explicit tone so staticCompositionLocalOf Light/Dark switches ALWAYS trigger update() -> invalidateDraw()!
+    val tone = skeletonToneFor(LocalAppPalette.current, darkStage)
     Box(
         modifier = modifier
             .clearAndSetSemantics {}
-            .rtlShimmer(enabled = true, shape = shape, darkStage = darkStage)
+            .rtlShimmerWithTone(tone = tone, shape = shape, darkStage = darkStage)
     )
 }
 

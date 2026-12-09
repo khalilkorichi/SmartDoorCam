@@ -128,9 +128,11 @@ class TuyaPulsarClientTest {
 
     @Test
     fun enforcesRfc6455HandshakeGuardsFallbackPollPolicyOversizedFrameAndMidFrameTimeout() {
-        // Fallback shadow-poll activation when Pulsar is unavailable & configuredPoll == 0
-        assertEquals(15, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.SERVICE_UNAVAILABLE))
-        assertEquals(15, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.RECONNECTING))
+        // Data-safe fallback shadow-poll policy when configuredPoll == 0:
+        // OFFLINE & permanent SERVICE_UNAVAILABLE stay 0 (zero silent quota/battery burn); RECONNECTING uses gentle 60s
+        assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.OFFLINE))
+        assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.SERVICE_UNAVAILABLE))
+        assertEquals(60, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.RECONNECTING))
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.CONNECTED))
         assertEquals(30, TuyaPulsarProtocol.effectiveFallbackPollSeconds(30, true, PulsarConnectionState.CONNECTED))
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, false, PulsarConnectionState.DISABLED))
@@ -208,7 +210,7 @@ class TuyaPulsarClientTest {
         assertEquals(10_000L, TuyaPulsarProtocol.computeBackoffMs(1))
         assertEquals(20_000L, TuyaPulsarProtocol.computeBackoffMs(2))
         assertEquals(300_000L, TuyaPulsarProtocol.computeBackoffMs(10))
-        assertEquals(300_000L, TuyaPulsarProtocol.computeBackoffMs(0, serviceUnavailable = true))
+        assertEquals(1_800_000L, TuyaPulsarProtocol.computeBackoffMs(0, serviceUnavailable = true))
 
         val accessId = "testAccess99"
         val accessSecret = "12345678secretKey16Bytes99999999"

@@ -396,19 +396,20 @@ object SecurityCrypto {
         hdr: SeekableVideoHeader,
         raf: RandomAccessFile,
         chunkIdx: Long,
-        cipher: Cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher: Cipher = Cipher.getInstance("AES/GCM/NoPadding"),
+        encScratch: ByteArray? = null
     ): ByteArray {
         val plainOffset = chunkIdx * hdr.chunkSize.toLong()
         val expectedPlainLen = minOf(hdr.chunkSize.toLong(), hdr.plainSize - plainOffset).toInt()
         val encLen = expectedPlainLen + SDCV1_TAG_SIZE
         val diskOffset = SDCV1_HEADER_SIZE.toLong() + chunkIdx * (hdr.chunkSize.toLong() + SDCV1_TAG_SIZE.toLong())
-        val encBuf = ByteArray(encLen)
+        val encBuf = if (encScratch != null && encScratch.size >= encLen) encScratch else ByteArray(encLen)
         raf.seek(diskOffset)
-        raf.readFully(encBuf)
+        raf.readFully(encBuf, 0, encLen)
         val iv = deriveChunkIv(hdr.noncePrefix, chunkIdx)
         cipher.init(Cipher.DECRYPT_MODE, dek, GCMParameterSpec(128, iv))
         cipher.updateAAD(buildChunkAad(chunkIdx, hdr.plainSize))
-        return cipher.doFinal(encBuf)
+        return cipher.doFinal(encBuf, 0, encLen)
     }
 
     /** O(1) random-access decrypted read used by Android `MediaDataSource` for in-memory thumbnail extraction. */

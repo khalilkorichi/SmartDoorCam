@@ -1008,8 +1008,8 @@ object LocalMediaStore {
     }
 
     /**
-     * Seekable AES-256-GCM MediaDataSource with a 16-chunk (1 MB) LRU cache, reusable encrypted scratch buffer,
-     * reusable Cipher instance, and synchronized close/readAt lifecycle (zero GC churn & zero close race!).
+     * Seekable AES-256-GCM MediaDataSource with a 24-chunk (1.5 MB) LRU cache, reusable encrypted scratch buffer,
+     * reusable Cipher instance, and synchronized close/readAt lifecycle (zero GC churn & 0-decrypt looping!).
      */
     private class EncryptedVideoMediaDataSource(
         private val dek: SecretKeySpec,
@@ -1020,8 +1020,8 @@ object LocalMediaStore {
         private val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
         private val closed = AtomicBoolean(false)
         private val encScratch: ByteArray
-        private val maxCachedChunks = 16
-        private val chunkLru = object : LinkedHashMap<Long, ByteArray>(24, 0.75f, true) {
+        private val maxCachedChunks = 24
+        private val chunkLru = object : LinkedHashMap<Long, ByteArray>(32, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
                 size > maxCachedChunks
         }
@@ -1233,19 +1233,80 @@ object LocalMediaStore {
         }
     }
 
-    fun pushEvent(
+    data class PushEventResult(
+        val event: DoorEventItem,
+        val suppressed: Boolean
+    )
+
+    /**
+     * Atomically reuses any active-visit snapshot (<= 30s), enriches the door action with recognized person metadata,
+     * and persists the event under a single `ioLock` acquisition (zero TOCTOU race with concurrent face/motion upgrades!).
+     */
+    fun pushDoorActionEventAtomic(
+        ctx: Context,
+        kind: String,
+        title: String,
+        details: String,
+        fallbackFrameJpeg: ByteArray?
+    ): PushEventResult {
+        var orphanSnapshotToDelete: String? = null
+        val res = synchronized(ioLock) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val existing = getEvents(ctx)
+            val reusedSnap = VisitEventCoalescer.findReusableRecentSnapshotUrl(existing, nowSec)
+            val snapUrl = reusedSnap ?: fallbackFrameJpeg?.let {
+                saveSnapshotBytes(ctx, it, kind).second
+            }
+            val enriched = VisitEventCoalescer.enrichDoorEventFromRecent(
+                existing = existing,
+                doorTitle = title,
+                doorDetails = details,
+                doorSnapshotUrl = snapUrl,
+                nowEpochSec = nowSec
+            )
+            val (pushRes, orphan) = pushEventLocked(
+                ctx = ctx,
+                kind = kind,
+                severity = "info",
+                title = enriched.title,
+                details = enriched.details,
+                snapshotUrl = enriched.snapshotUrl,
+                videoUrl = null,
+                faceId = enriched.faceId,
+                personName = enriched.personName,
+                personRole = enriched.personRole,
+                suggestionId = null,
+                coalesce = true
+            )
+            orphanSnapshotToDelete = orphan
+            pushRes
+        }
+        orphanSnapshotToDelete?.let { orphanUrl ->
+            runCatching { deleteMedia(ctx, orphanUrl) }
+        }
+        return res
+    }
+
+    private fun isSafeOrphanSnapshot(url: String?, liveEvents: List<DoorEventItem>): Boolean {
+        if (url.isNullOrBlank()) return false
+        if (!url.startsWith("/media/snapshots/")) return false
+        return liveEvents.none { it.snapshotUrl == url || it.videoUrl == url }
+    }
+
+    private fun pushEventLocked(
         ctx: Context,
         kind: String,
         severity: String,
         title: String,
         details: String,
-        snapshotUrl: String? = null,
-        videoUrl: String? = null,
-        faceId: String? = null,
-        personName: String? = null,
-        personRole: String? = null,
-        suggestionId: String? = null
-    ): DoorEventItem = synchronized(ioLock) {
+        snapshotUrl: String?,
+        videoUrl: String?,
+        faceId: String?,
+        personName: String?,
+        personRole: String?,
+        suggestionId: String?,
+        coalesce: Boolean
+    ): Pair<PushEventResult, String?> {
         val item = DoorEventItem(
             id = UUID.randomUUID().toString(),
             timestamp = nowTimestamp(),
@@ -1261,11 +1322,103 @@ object LocalMediaStore {
             suggestionId = suggestionId?.takeIf { it.isNotBlank() }
         )
         val existing = getEvents(ctx).toMutableList()
-        existing.add(0, item)
-        val trimmed = existing.take(300)
-        saveEventsLocked(ctx, trimmed)
-        item
+        val decision = if (coalesce) {
+            VisitEventCoalescer.planPush(
+                existing = existing,
+                incoming = item,
+                nowEpochSec = System.currentTimeMillis() / 1000L
+            )
+        } else {
+            VisitEventCoalescer.CoalesceDecision.InsertNew
+        }
+
+        return when (decision) {
+            is VisitEventCoalescer.CoalesceDecision.InsertNew -> {
+                existing.add(0, item)
+                saveEventsLocked(ctx, existing.take(300))
+                PushEventResult(item, suppressed = false) to null
+            }
+            is VisitEventCoalescer.CoalesceDecision.UpgradeInPlace -> {
+                if (decision.targetIndex in existing.indices) {
+                    existing.removeAt(decision.targetIndex)
+                }
+                existing.add(0, decision.mergedEvent)
+                val trimmed = existing.take(300)
+                saveEventsLocked(ctx, trimmed)
+                val orphan = decision.supersededSnapshotUrl?.takeIf { isSafeOrphanSnapshot(it, trimmed) }
+                PushEventResult(decision.mergedEvent, suppressed = false) to orphan
+            }
+            is VisitEventCoalescer.CoalesceDecision.SuppressDuplicate -> {
+                val orphan = decision.discardIncomingSnapshotUrl?.takeIf { isSafeOrphanSnapshot(it, existing) }
+                PushEventResult(decision.existingEvent, suppressed = true) to orphan
+            }
+        }
     }
+
+    fun pushEventDetailed(
+        ctx: Context,
+        kind: String,
+        severity: String,
+        title: String,
+        details: String,
+        snapshotUrl: String? = null,
+        videoUrl: String? = null,
+        faceId: String? = null,
+        personName: String? = null,
+        personRole: String? = null,
+        suggestionId: String? = null,
+        coalesce: Boolean = true
+    ): PushEventResult {
+        val (resultItem, orphanSnapshotToDelete) = synchronized(ioLock) {
+            pushEventLocked(
+                ctx = ctx,
+                kind = kind,
+                severity = severity,
+                title = title,
+                details = details,
+                snapshotUrl = snapshotUrl,
+                videoUrl = videoUrl,
+                faceId = faceId,
+                personName = personName,
+                personRole = personRole,
+                suggestionId = suggestionId,
+                coalesce = coalesce
+            )
+        }
+        // Delete superseded/redundant snapshot file outside ioLock to avoid nested lock hold during filesystem I/O
+        orphanSnapshotToDelete?.let { orphanUrl ->
+            runCatching { deleteMedia(ctx, orphanUrl) }
+        }
+        return resultItem
+    }
+
+    fun pushEvent(
+        ctx: Context,
+        kind: String,
+        severity: String,
+        title: String,
+        details: String,
+        snapshotUrl: String? = null,
+        videoUrl: String? = null,
+        faceId: String? = null,
+        personName: String? = null,
+        personRole: String? = null,
+        suggestionId: String? = null,
+        coalesce: Boolean = true
+    ): DoorEventItem = pushEventDetailed(
+        ctx = ctx,
+        kind = kind,
+        severity = severity,
+        title = title,
+        details = details,
+        snapshotUrl = snapshotUrl,
+        videoUrl = videoUrl,
+        faceId = faceId,
+        personName = personName,
+        personRole = personRole,
+        suggestionId = suggestionId,
+        coalesce = coalesce
+    ).event
 
     fun patchEventSuggestionId(ctx: Context, eventId: String, suggestionId: String?): Boolean = synchronized(ioLock) {
         val list = getEvents(ctx).toMutableList()

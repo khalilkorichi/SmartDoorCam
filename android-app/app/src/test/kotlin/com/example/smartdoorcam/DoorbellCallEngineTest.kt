@@ -381,4 +381,123 @@ class DoorbellCallEngineTest {
         val deepNested = "{\"a\":".repeat(500) + "1" + "}".repeat(500)
         assertNull(DoorbellCallEngine.parsePulsarBusinessPayload(deepNested, targetDev))
     }
+
+    @Test
+    fun samsungCircularDragMathClamps360AndEnforces82PercentThreshold() {
+        val maxR = 100f
+
+        // 1. Center / tiny accidental tap must NOT trigger
+        val tap = DoorbellCallEngine.evaluateCircularDrag(0f, 0f, maxR)
+        assertEquals(0f, tap.clampedDx, 0.001f)
+        assertEquals(0f, tap.clampedDy, 0.001f)
+        assertEquals(0f, tap.progress, 0.001f)
+        assertFalse(tap.thresholdReached)
+
+        // 2. Short drag (81% < 82%) must NOT trigger
+        val shortDrag = DoorbellCallEngine.evaluateCircularDrag(81f, 0f, maxR)
+        assertEquals(81f, shortDrag.clampedDx, 0.001f)
+        assertEquals(0f, shortDrag.clampedDy, 0.001f)
+        assertEquals(0.81f, shortDrag.progress, 0.001f)
+        assertFalse(shortDrag.thresholdReached)
+
+        // 3. Exact boundary (82%) triggers cleanly
+        val exactBoundary = DoorbellCallEngine.evaluateCircularDrag(0f, -82f, maxR)
+        assertEquals(0f, exactBoundary.clampedDx, 0.001f)
+        assertEquals(-82f, exactBoundary.clampedDy, 0.001f)
+        assertEquals(0.82f, exactBoundary.progress, 0.001f)
+        assertTrue(exactBoundary.thresholdReached)
+
+        // 4. Diagonal overshoot (120, -160 -> dist=200 > maxR=100) clamps strictly onto circle radius 100
+        val diagOvershoot = DoorbellCallEngine.evaluateCircularDrag(120f, -160f, maxR)
+        assertEquals(60f, diagOvershoot.clampedDx, 0.01f)
+        assertEquals(-80f, diagOvershoot.clampedDy, 0.01f)
+        assertEquals(1.0f, diagOvershoot.progress, 0.001f)
+        assertTrue(diagOvershoot.thresholdReached)
+
+        // 5. Invalid/zero/NaN inputs fail safely without NaN propagation
+        for (bad in listOf(
+            DoorbellCallEngine.evaluateCircularDrag(Float.NaN, 10f, maxR),
+            DoorbellCallEngine.evaluateCircularDrag(10f, Float.POSITIVE_INFINITY, maxR),
+            DoorbellCallEngine.evaluateCircularDrag(90f, 0f, 0f),
+            DoorbellCallEngine.evaluateCircularDrag(90f, 0f, -50f)
+        )) {
+            assertFalse(bad.thresholdReached)
+            assertEquals(0f, bad.progress, 0.001f)
+            assertEquals(0f, bad.clampedDx, 0.001f)
+            assertEquals(0f, bad.clampedDy, 0.001f)
+        }
+    }
+
+    @Test
+    fun hardwareVolumeKeyMuteAndDefaultMutedPostAnswerMicPolicyAreEnforced() {
+        val t0 = 1_765_500_000_000L
+        assertFalse(DoorbellCallEngine.shouldInterceptVolumeKey(DoorbellCallState.Idle))
+
+        val ringing = DoorbellCallEngine.startRinging("call-vol-1", t0)
+        assertTrue(DoorbellCallEngine.shouldInterceptVolumeKey(ringing))
+        assertFalse(ringing.muted)
+        assertFalse(ringing.mutedByVolumeKey)
+
+        // Volume key press mutes immediately and marks mutedByVolumeKey=true
+        val mutedOnce = DoorbellCallEngine.muteByVolumeKey(ringing, "call-vol-1") as DoorbellCallState.Ringing
+        assertTrue(mutedOnce.muted)
+        assertTrue(mutedOnce.mutedByVolumeKey)
+        assertTrue(DoorbellCallEngine.shouldInterceptVolumeKey(mutedOnce))
+
+        // Second volume press is idempotent (stays muted, never unmutes or ends call)
+        val mutedTwice = DoorbellCallEngine.muteByVolumeKey(mutedOnce, "call-vol-1") as DoorbellCallState.Ringing
+        assertTrue(mutedTwice.muted)
+        assertTrue(mutedTwice.mutedByVolumeKey)
+
+        // Mismatched callId is ignored
+        val wrongId = DoorbellCallEngine.muteByVolumeKey(ringing, "other-call") as DoorbellCallState.Ringing
+        assertFalse(wrongId.muted)
+
+        // Post-answer privacy invariant: microphone ALWAYS starts muted even if caller asks for false
+        assertTrue(DoorbellCallEngine.ANSWER_STARTS_MIC_MUTED)
+        assertTrue(DoorbellCallEngine.resolvePostAnswerMicMuted(null))
+        assertTrue(DoorbellCallEngine.resolvePostAnswerMicMuted(true))
+        assertTrue(DoorbellCallEngine.resolvePostAnswerMicMuted(false))
+
+        // Answered state no longer intercepts hardware volume keys
+        val answered = DoorbellCallEngine.answer(mutedTwice, "call-vol-1", t0 + 3_000L)
+        assertFalse(DoorbellCallEngine.shouldInterceptVolumeKey(answered))
+    }
+
+    @Test
+    fun progressivePhotoFirstThenIdentityEnrichmentDoesNotBumpPhotoVersionOrFlicker() {
+        val t0 = 1_765_600_000_000L
+        val ringing = DoorbellCallEngine.startRinging("call-fast-1", t0, source = DoorbellTriggerSource.PULSAR_INSTANT)
+        assertTrue(ringing.photoLoading)
+        assertEquals(0L, ringing.photoVersion)
+
+        // Phase 1: Instant photo published BEFORE ONNX Face AI finishes -> photoVersion bumps 0 -> 1, photoLoading = false
+        val withInstantPhoto = DoorbellCallEngine.enrichRinging(
+            current = ringing,
+            callId = "call-fast-1",
+            photoLoading = false,
+            incrementPhotoVersion = true
+        ) as DoorbellCallState.Ringing
+        assertFalse(withInstantPhoto.photoLoading)
+        assertEquals(1L, withInstantPhoto.photoVersion)
+        assertFalse(withInstantPhoto.isKnown)
+
+        // Phase 2: ONNX resolves visitor identity -> enriches Name/Role/Confidence WITHOUT bumping photoVersion!
+        val withIdentity = DoorbellCallEngine.enrichRinging(
+            current = withInstantPhoto,
+            callId = "call-fast-1",
+            visitorName = "خليل",
+            visitorRole = "عائلة",
+            isKnown = true,
+            matchConfidencePct = 95,
+            photoLoading = false,
+            incrementPhotoVersion = false
+        ) as DoorbellCallState.Ringing
+        assertEquals(1L, withIdentity.photoVersion)
+        assertFalse(withIdentity.photoLoading)
+        assertTrue(withIdentity.isKnown)
+        assertEquals("خليل", DoorbellCallEngine.visitorDisplayName(withIdentity))
+        assertEquals("عائلة", DoorbellCallEngine.visitorRoleBadge(withIdentity))
+        assertEquals(95, withIdentity.matchConfidencePct)
+    }
 }

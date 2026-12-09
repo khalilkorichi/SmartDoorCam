@@ -112,7 +112,8 @@ object OnDeviceVisionEngine {
         val knownRole: String? = null,
         val knownScorePct: Int = 0,
         val unknownFaceDetected: Boolean = false,
-        val isNightWatchActive: Boolean = false
+        val isNightWatchActive: Boolean = false,
+        val isNightIr: Boolean = false
     )
 
     /** Fast helper checking whether a JPEG snapshot is blank-black and whether Night Watch is active right now. */
@@ -179,7 +180,7 @@ object OnDeviceVisionEngine {
                 rules.optString("night_end", "05:30")
             )
 
-            // Quick luminance check for night-IR contrast boost decision
+            // Quick monochrome-IR + luminance scene analysis for Night-IR CLAHE enhancement decision
             val small = Bitmap.createScaledBitmap(bmp, 64, 36, false)
             val px = IntArray(64 * 36)
             try {
@@ -187,63 +188,74 @@ object OnDeviceVisionEngine {
             } finally {
                 if (small !== bmp) small.recycle()
             }
-            var sumLum = 0.0
-            for (c in px) {
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                sumLum += (r * 77 + g * 150 + b * 29) shr 8
-            }
-            val meanLum = sumLum / px.size
+            val sceneStats = NightIrVisionPolicy.analyzeScene(px)
 
             if (!FaceAiEngine.ensureInitialized(ctx)) {
-                return InstantAlarmAnalysis(analyzed = true, isNightWatchActive = nightActive)
+                return InstantAlarmAnalysis(
+                    analyzed = true,
+                    isNightWatchActive = nightActive,
+                    isNightIr = sceneStats.isNightIr
+                )
             }
 
-            val detThresh = if (meanLum < 75.0) 0.56f else 0.64f
-            var rawFaces = FaceAiEngine.detectFaces(ctx, bmp, scoreThreshold = detThresh)
-            if (rawFaces.isEmpty() && meanLum < 75.0) {
-                val boosted = createLowLightBoostedBitmap(bmp)
-                if (boosted != null) {
-                    try {
-                        rawFaces = FaceAiEngine.detectFaces(ctx, boosted, scoreThreshold = 0.52f)
-                    } finally {
-                        boosted.recycle()
-                    }
-                }
-            }
-
-            var bestKnown: FaceAiEngine.FaceMatchDetail? = null
-            var unknownClear = false
-            for (f in rawFaces) {
-                val aligned = FaceAiEngine.alignFace112(bmp, f.landmarks)
-                val feat = try {
-                    FaceAiEngine.extractEmbedding(ctx, aligned)
-                } finally {
-                    aligned.recycle()
-                }
-                val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
-                val bestScore = match?.score ?: 0f
-                val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
-                if (match != null && bestScore >= faceThresh && marginOk) {
-                    if (bestKnown == null || match.score > bestKnown.score) {
-                        bestKnown = match
-                    }
-                } else if (f.w >= 36f && f.h >= 36f) {
-                    val sharp = FaceAiEngine.computeLaplacianSharpness(bmp, f)
-                    if (sharp >= 12f) unknownClear = true
-                }
-            }
-
-            InstantAlarmAnalysis(
-                analyzed = true,
-                knownFaceId = bestKnown?.id,
-                knownName = bestKnown?.name,
-                knownRole = bestKnown?.role,
-                knownScorePct = bestKnown?.let { (it.score * 100f).toInt().coerceIn(1, 100) } ?: 0,
-                unknownFaceDetected = bestKnown == null && unknownClear,
-                isNightWatchActive = nightActive
+            val detThresh = NightIrVisionPolicy.recommendedFaceThreshold(
+                isNightIr = sceneStats.isNightIr,
+                headlessBurst = true
             )
+            var rawFaces = FaceAiEngine.detectFaces(ctx, bmp, scoreThreshold = detThresh)
+            var boostedBmp: Bitmap? = null
+            var faceSourceBmp: Bitmap = bmp
+            try {
+                if (rawFaces.isEmpty() && sceneStats.isNightIr) {
+                    boostedBmp = createLowLightBoostedBitmap(bmp)
+                    if (boostedBmp != null) {
+                        val retryThresh = (detThresh - 0.04f).coerceAtLeast(0.44f)
+                        val boostedFaces = FaceAiEngine.detectFaces(ctx, boostedBmp, scoreThreshold = retryThresh)
+                        if (boostedFaces.isNotEmpty()) {
+                            rawFaces = boostedFaces
+                            faceSourceBmp = boostedBmp
+                        }
+                    }
+                }
+
+                val minUnknownPx = NightIrVisionPolicy.recommendedUnknownMinFacePx(sceneStats.isNightIr)
+                val minUnknownSharp = NightIrVisionPolicy.recommendedUnknownMinSharpness(sceneStats.isNightIr)
+                var bestKnown: FaceAiEngine.FaceMatchDetail? = null
+                var unknownClear = false
+                for (f in rawFaces) {
+                    // Align & score on `faceSourceBmp` (CLAHE-boosted when Night-IR retry detected the face!)
+                    val aligned = FaceAiEngine.alignFace112(faceSourceBmp, f.landmarks)
+                    val feat = try {
+                        FaceAiEngine.extractEmbedding(ctx, aligned)
+                    } finally {
+                        aligned.recycle()
+                    }
+                    val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
+                    val bestScore = match?.score ?: 0f
+                    val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
+                    if (match != null && bestScore >= faceThresh && marginOk) {
+                        if (bestKnown == null || match.score > bestKnown.score) {
+                            bestKnown = match
+                        }
+                    } else if (f.w >= minUnknownPx && f.h >= minUnknownPx) {
+                        val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
+                        if (sharp >= minUnknownSharp) unknownClear = true
+                    }
+                }
+
+                InstantAlarmAnalysis(
+                    analyzed = true,
+                    knownFaceId = bestKnown?.id,
+                    knownName = bestKnown?.name,
+                    knownRole = bestKnown?.role,
+                    knownScorePct = bestKnown?.let { (it.score * 100f).toInt().coerceIn(1, 100) } ?: 0,
+                    unknownFaceDetected = bestKnown == null && unknownClear,
+                    isNightWatchActive = nightActive,
+                    isNightIr = sceneStats.isNightIr
+                )
+            } finally {
+                boostedBmp?.recycle()
+            }
         } finally {
             bmp.recycle()
         }
@@ -685,8 +697,8 @@ object OnDeviceVisionEngine {
                 } else if (detached.kind == "manual_record") {
                     LocalMediaStore.pushEvent(
                         ctx, "scheduled_video", "info",
-                        "تم حفظ تسجيل فيديو يدوي",
-                        "تم حفظ مقطع فيديو (${plainSize / 1024} KB) على الهاتف",
+                        "تسجيل فيديو يدوي",
+                        "مقطع فيديو محفوظ",
                         videoUrl = fin.second
                     )
                     if (!fromManualStop) {
@@ -795,10 +807,15 @@ object OnDeviceVisionEngine {
         // Store only verified non-black frames so instant snapshots never save a blank image
         LocalMediaStore.updateLatestFrame(jpegBytes)
 
-        // Fast cached-mask ROI motion check (<0.1ms!) BEFORE invoking heavy ONNX YuNet CNN
+        // Detect monochrome Night-IR scenes directly from already-extracted smallPx (handles bright IR walls > 75 luma!)
+        val sceneStats = NightIrVisionPolicy.analyzeScene(smallPx)
+
+        // Fast cached-mask ROI motion + multi-blob Person/Vehicle vs Shadow check (<0.5ms!) BEFORE invoking heavy ONNX YuNet CNN
         val (roiMask, totalInRoi) = getRoiMask(roiPoly)
         var motionInRoi = false
         var vehicleCandidateNow = false
+        var personCandidateNow = false
+        var personBlobCountNow = 0
         var dtSec = 999.0
         var isContinuous = false
         var shouldRunFaceAi = true
@@ -822,11 +839,17 @@ object OnDeviceVisionEngine {
                             if (diff > 40) changedInRoi++
                         }
                     }
-                    // Require significant close-up movement (>12% of ROI) so outdoor swaying tree leaves never false-trigger!
-                    if (changedInRoi.toDouble() / totalInRoi.toDouble() > 0.12) {
+                    // Require significant close-up movement (>12% of ROI) OR coherent Night-IR upright person / vehicle blob!
+                    val motionMetrics = VehicleShadowClassifier.analyze(prev, luma, LUMA_W, LUMA_H, roiMask)
+                    vehicleCandidateNow = motionMetrics.isVehicleCandidate
+                    personCandidateNow = motionMetrics.isPersonCandidate
+                    personBlobCountNow = motionMetrics.personBlobCount
+                    if (changedInRoi.toDouble() / totalInRoi.toDouble() > 0.12 ||
+                        vehicleCandidateNow ||
+                        personCandidateNow
+                    ) {
                         motionInRoi = true
                     }
-                    vehicleCandidateNow = VehicleShadowClassifier.analyze(prev, luma, LUMA_W, LUMA_H, roiMask).isVehicleCandidate
                 }
                 prevLuma = luma
                 motionStreak = if (motionInRoi) motionStreak + 1 else 0
@@ -854,73 +877,87 @@ object OnDeviceVisionEngine {
         val knownInRoi = mutableListOf<KnownFaceDetection>()
         var unknownInRoi = false
         var unknownQualityPass = false
+        var maxUnknownDetScore = 0f
         var primaryUnknownEmbedding: FloatArray? = null
 
         if (aiReady && shouldRunFaceAi) {
             lastFaceDetectMs = now
-            // Slightly more sensitive face proposal threshold in dark night-IR headless bursts while keeping strict SFace/quality gates
-            val detThresh = if (headlessModeSuppressGenericMotion && meanLum < 75.0) 0.56f else 0.68f
+            val detThresh = NightIrVisionPolicy.recommendedFaceThreshold(
+                isNightIr = sceneStats.isNightIr,
+                headlessBurst = headlessModeSuppressGenericMotion
+            )
             var rawFaces = FaceAiEngine.detectFaces(ctx, bmp, scoreThreshold = detThresh)
-            // Fast low-light night-IR contrast boost retry (ONLY during dark headless bursts when raw YuNet found 0 faces)
-            if (rawFaces.isEmpty() && headlessModeSuppressGenericMotion && meanLum < 75.0) {
-                val boosted = createLowLightBoostedBitmap(bmp)
-                if (boosted != null) {
-                    try {
-                        rawFaces = FaceAiEngine.detectFaces(ctx, boosted, scoreThreshold = 0.52f)
-                    } finally {
-                        boosted.recycle()
+            var boostedBmp: Bitmap? = null
+            var faceSourceBmp: Bitmap = bmp
+            try {
+                // Night-IR clipped-CDF CLAHE + adaptive gamma retry whenever monochrome/low-light raw YuNet finds 0 faces!
+                if (rawFaces.isEmpty() && sceneStats.isNightIr && (headlessModeSuppressGenericMotion || motionInRoi)) {
+                    boostedBmp = createLowLightBoostedBitmap(bmp)
+                    if (boostedBmp != null) {
+                        val retryThresh = (detThresh - 0.04f).coerceAtLeast(0.44f)
+                        val boostedFaces = FaceAiEngine.detectFaces(ctx, boostedBmp, scoreThreshold = retryThresh)
+                        if (boostedFaces.isNotEmpty()) {
+                            rawFaces = boostedFaces
+                            faceSourceBmp = boostedBmp
+                        }
                     }
                 }
-            }
-            for (f in rawFaces) {
-                val cx = (f.x + f.w * 0.5f) / w.toFloat()
-                val cy = (f.y + f.h * 0.5f) / h.toFloat()
-                // During on-demand headless bursts, never drop a clear human face near the doorway edge!
-                val inRoi = headlessModeSuppressGenericMotion || pointInPolygon(cx, cy, roiPoly)
-                val aligned = FaceAiEngine.alignFace112(bmp, f.landmarks)
-                val feat = try {
-                    FaceAiEngine.extractEmbedding(ctx, aligned)
-                } finally {
-                    aligned.recycle()
-                }
-                val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
-                val bestName = match?.name
-                val bestScore = match?.score ?: 0f
-                val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
-                val isKnown = match != null && bestScore >= faceThresh && marginOk
-                if (inRoi) {
-                    if (isKnown && feat != null) {
-                        val sharp = FaceAiEngine.computeLaplacianSharpness(bmp, f)
-                        val maxCos = FaceAiEngine.maxCosineForFace(match.id, feat)
-                        knownInRoi.add(KnownFaceDetection(match, f, feat, sharp, maxCos))
-                    } else if (!isKnown) {
-                        unknownInRoi = true
-                        // Quality gate for unknown-stranger alerting (avoids single blurry/tiny family frame false alarms!)
-                        if (f.w >= 40f && f.h >= 40f) {
-                            val sharp = FaceAiEngine.computeLaplacianSharpness(bmp, f)
-                            if (sharp >= 14f) {
-                                unknownQualityPass = true
-                                if (primaryUnknownEmbedding == null && feat != null) {
-                                    primaryUnknownEmbedding = feat
+                val minUnknownPx = NightIrVisionPolicy.recommendedUnknownMinFacePx(sceneStats.isNightIr)
+                val minUnknownSharp = NightIrVisionPolicy.recommendedUnknownMinSharpness(sceneStats.isNightIr)
+                for (f in rawFaces) {
+                    val cx = (f.x + f.w * 0.5f) / w.toFloat()
+                    val cy = (f.y + f.h * 0.5f) / h.toFloat()
+                    // During on-demand headless bursts, never drop a clear human face near the doorway edge!
+                    val inRoi = headlessModeSuppressGenericMotion || pointInPolygon(cx, cy, roiPoly)
+                    // Align & score strictly on `faceSourceBmp` (CLAHE-boosted when Night-IR retry detected the face!)
+                    val aligned = FaceAiEngine.alignFace112(faceSourceBmp, f.landmarks)
+                    val feat = try {
+                        FaceAiEngine.extractEmbedding(ctx, aligned)
+                    } finally {
+                        aligned.recycle()
+                    }
+                    val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
+                    val bestName = match?.name
+                    val bestScore = match?.score ?: 0f
+                    val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
+                    val isKnown = match != null && bestScore >= faceThresh && marginOk
+                    if (inRoi) {
+                        if (isKnown && feat != null) {
+                            val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
+                            val maxCos = FaceAiEngine.maxCosineForFace(match.id, feat)
+                            knownInRoi.add(KnownFaceDetection(match, f, feat, sharp, maxCos))
+                        } else if (!isKnown) {
+                            unknownInRoi = true
+                            // Quality gate for unknown-stranger alerting (Night-IR adaptive size & sharpness!)
+                            if (f.w >= minUnknownPx && f.h >= minUnknownPx) {
+                                val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
+                                if (sharp >= minUnknownSharp) {
+                                    unknownQualityPass = true
+                                    if (f.score > maxUnknownDetScore) maxUnknownDetScore = f.score
+                                    if (primaryUnknownEmbedding == null && feat != null) {
+                                        primaryUnknownEmbedding = feat
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                overlays.add(
-                    RecognizedFaceOverlay(
-                        bboxNorm = floatArrayOf(
-                            (f.x / w).coerceIn(0f, 1f),
-                            (f.y / h).coerceIn(0f, 1f),
-                            (f.w / w).coerceIn(0f, 1f),
-                            (f.h / h).coerceIn(0f, 1f)
-                        ),
-                        known = isKnown,
-                        name = if (isKnown && bestName != null) bestName else "مجهول",
-                        score = bestScore,
-                        inRoi = inRoi
+                    overlays.add(
+                        RecognizedFaceOverlay(
+                            bboxNorm = floatArrayOf(
+                                (f.x / w).coerceIn(0f, 1f),
+                                (f.y / h).coerceIn(0f, 1f),
+                                (f.w / w).coerceIn(0f, 1f),
+                                (f.h / h).coerceIn(0f, 1f)
+                            ),
+                            known = isKnown,
+                            name = if (isKnown && bestName != null) bestName else "مجهول",
+                            score = bestScore,
+                            inRoi = inRoi
+                        )
                     )
-                )
+                }
+            } finally {
+                boostedBmp?.recycle()
             }
             prevFaceSeen = overlays.isNotEmpty()
             lastOverlays = overlays
@@ -955,6 +992,7 @@ object OnDeviceVisionEngine {
         var suspiciousReason = ""
         var loiterElapsed = 0.0
         var recActiveNow = false
+        var unknownConfirmedNow = false
         val preFramesToEncode = mutableListOf<Pair<Long, ByteArray>>()
         var encoderToFeed: LocalH264VideoEncoder? = null
         var expiredDetached: DetachedRecording? = null
@@ -1072,13 +1110,18 @@ object OnDeviceVisionEngine {
                 }
             }
 
-            // Require 2 consecutive quality-gated unknown frames (with no known face present) to eliminate blurry false alarms!
+            // Require consecutive quality-gated unknown frames (1 strong frame in Night-IR burst, 2 in normal daylight)
+            val requiredUnknownStreak = NightIrVisionPolicy.recommendedUnknownConfirmStreak(
+                isNightIr = sceneStats.isNightIr,
+                headlessBurst = headlessModeSuppressGenericMotion,
+                bestFaceScore = maxUnknownDetScore
+            )
             if (unknownInRoi && unknownQualityPass && knownInRoi.isEmpty()) {
                 unknownConsecutiveStreak++
             } else {
                 unknownConsecutiveStreak = 0
             }
-            val confirmedUnknownEntry = unknownConsecutiveStreak == 2 && !prevUnknownPresent
+            val confirmedUnknownEntry = unknownConsecutiveStreak >= requiredUnknownStreak && !prevUnknownPresent
             if (confirmedUnknownEntry) {
                 unknownVisitClusters.addLast(now to primaryUnknownEmbedding)
                 while (unknownVisitClusters.size > 40) unknownVisitClusters.removeFirst()
@@ -1087,13 +1130,13 @@ object OnDeviceVisionEngine {
                     if (bypassUnk) headlessBypassFaceCooldown = false
                     lastUnknownEventMs = now
                     val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(ctx, jpegBytes, "unknown")
-                    LocalMediaStore.pushEvent(
+                    val pushRes = LocalMediaStore.pushEventDetailed(
                         ctx, "face_unknown", "warning",
                         "شخص مجهول أمام الباب",
-                        "الاسم: مجهول — تم رصد وجه غير مسجل في منطقة الباب",
+                        "وجه غير مسجل أمام الباب",
                         snapshotUrl = snapUrl
                     )
-                    if (!headlessSuppressFaceNotifications) {
+                    if (!pushRes.suppressed && !headlessSuppressFaceNotifications) {
                         val replaceId = headlessDoorbellReplaceNotifId
                         if (replaceId != null) headlessDoorbellReplaceNotifId = null
                         SmartNotificationCenter.dispatch(
@@ -1111,7 +1154,8 @@ object OnDeviceVisionEngine {
                     }
                 }
             }
-            prevUnknownPresent = unknownConsecutiveStreak >= 2
+            unknownConfirmedNow = unknownConsecutiveStreak >= requiredUnknownStreak
+            prevUnknownPresent = unknownConfirmedNow
 
             // 4. Suspicious Behavior Engine (strictly continuous stream, never hijacks manual recording!)
             if (susEnabled && isContinuous) {
@@ -1317,27 +1361,56 @@ object OnDeviceVisionEngine {
                 }
             }
 
-            // 4B. Close-up ROI Motion Alert (suppressed during Headless Burst so coordinator applies People+Vehicles filter cleanly!)
+            // 4B. Close-up ROI Person/Motion Alert (suppressed during Headless Burst so coordinator applies People+Vehicles filter cleanly!)
             if (!headlessModeSuppressGenericMotion && isContinuous && motionStreak >= 2 && knownInRoi.isEmpty() && !unknownInRoi && !suspiciousActive) {
                 if (now - lastMotionEventMs > 60_000L) {
                     lastMotionEventMs = now
-                    val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(ctx, jpegBytes, "motion")
-                    LocalMediaStore.pushEvent(
-                        ctx, "motion", "info",
-                        "حركة أمام الباب",
-                        "تم رصد حركة واضحة داخل نطاق المراقبة",
-                        snapshotUrl = snapUrl
-                    )
-                    SmartNotificationCenter.dispatch(
-                        ctx = ctx,
-                        payload = NotificationEventPayload(
-                            kind = "motion",
-                            severity = "info",
-                            details = "تم رصد حركة واضحة داخل نطاق مراقبة الكاميرا",
-                            snapshotUrl = snapUrl,
-                            inlineJpegBytes = jpegBytes
+                    if (personCandidateNow) {
+                        val (pTitle, pDetails) = NightIrVisionPolicy.formatPersonAlertTitleAndDetails(
+                            personCount = personBlobCountNow,
+                            isNight = sceneStats.isNightIr
                         )
-                    )
+                        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(ctx, jpegBytes, "person")
+                        val pushRes = LocalMediaStore.pushEventDetailed(
+                            ctx, "person_detected", "warning",
+                            pTitle,
+                            pDetails,
+                            snapshotUrl = snapUrl
+                        )
+                        if (!pushRes.suppressed) {
+                            SmartNotificationCenter.dispatch(
+                                ctx = ctx,
+                                payload = NotificationEventPayload(
+                                    kind = "person_detected",
+                                    severity = "warning",
+                                    title = pTitle,
+                                    details = pDetails,
+                                    snapshotUrl = snapUrl,
+                                    inlineJpegBytes = jpegBytes
+                                )
+                            )
+                        }
+                    } else {
+                        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(ctx, jpegBytes, "motion")
+                        val pushRes = LocalMediaStore.pushEventDetailed(
+                            ctx, "motion", "info",
+                            "حركة أمام الباب",
+                            "حركة قرب الباب",
+                            snapshotUrl = snapUrl
+                        )
+                        if (!pushRes.suppressed) {
+                            SmartNotificationCenter.dispatch(
+                                ctx = ctx,
+                                payload = NotificationEventPayload(
+                                    kind = "motion",
+                                    severity = "info",
+                                    details = "تم رصد حركة واضحة داخل نطاق مراقبة الكاميرا",
+                                    snapshotUrl = snapUrl,
+                                    inlineJpegBytes = jpegBytes
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1376,7 +1449,7 @@ object OnDeviceVisionEngine {
                             LocalMediaStore.pushEvent(
                                 ctx, "scheduled_photo", "info",
                                 "لقطة مجدولة ($schName)",
-                                "تم التقاط صورة ضمن الجدول المحدد",
+                                "صورة مجدولة محفوظة",
                                 snapshotUrl = snapUrl
                             )
                             SmartNotificationCenter.dispatch(
@@ -1472,11 +1545,14 @@ object OnDeviceVisionEngine {
             primaryKnownScorePct = topKnown?.let { (it.match.score * 100f).toInt().coerceIn(1, 100) } ?: 0,
             primaryKnownSharpness = topKnown?.sharpness ?: 0f,
             unknownFaceDetected = unknownInRoi,
-            unknownConfirmed = unknownConsecutiveStreak >= 2,
+            unknownConfirmed = unknownConfirmedNow,
             suspiciousActive = suspiciousActive,
             suspiciousReason = suspiciousReason,
             motionInRoi = motionInRoi,
-            vehicleCandidate = vehicleCandidateNow && knownInRoi.isEmpty() && !unknownInRoi
+            vehicleCandidate = vehicleCandidateNow && knownInRoi.isEmpty() && !unknownInRoi,
+            personCandidate = personCandidateNow && knownInRoi.isEmpty() && !unknownInRoi,
+            personBlobCount = if (personCandidateNow && knownInRoi.isEmpty() && !unknownInRoi) personBlobCountNow else 0,
+            isNightIr = sceneStats.isNightIr
         )
 
         _overlayState.value = LiveAiOverlayState(
@@ -1513,28 +1589,61 @@ object OnDeviceVisionEngine {
                 .put("ai_online", aiReady))
     }
 
-    /** Fast (<4ms) software luminance lift + contrast stretch for dark night-IR doorway snapshots. */
+    /**
+     * Fast (~4ms, bounded row-strip RAM) clipped-CDF CLAHE + adaptive gamma luminance boost for Night-IR frames.
+     * Lifts dim IR walking silhouettes & faces without blowing out bright IR foreground walls/pillars.
+     */
     private fun createLowLightBoostedBitmap(src: Bitmap): Bitmap? {
         return runCatching {
             val w = src.width
             val h = src.height
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = android.graphics.Canvas(out)
-            val paint = android.graphics.Paint().apply {
-                // Contrast 1.38x + Brightness +28 boosts dim IR faces cleanly without washing out bright walls
-                val c = 1.38f
-                val b = 28f
-                colorFilter = android.graphics.ColorMatrixColorFilter(
-                    floatArrayOf(
-                        c, 0f, 0f, 0f, b,
-                        0f, c, 0f, 0f, b,
-                        0f, 0f, c, 0f, b,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
+            if (w <= 0 || h <= 0) return null
+            // 1) Build luma histogram from fast downsampled thumbnail (<0.4ms)
+            val sw = min(w, 160)
+            val sh = min(h, 90)
+            val sample = if (sw == w && sh == h) src else Bitmap.createScaledBitmap(src, sw, sh, false)
+            val samplePx = IntArray(sw * sh)
+            try {
+                sample.getPixels(samplePx, 0, sw, 0, 0, sw, sh)
+            } finally {
+                if (sample !== src) sample.recycle()
             }
-            canvas.drawBitmap(src, 0f, 0f, paint)
-            out
+            val hist = IntArray(256)
+            for (c in samplePx) {
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val y = ((r * 77 + g * 150 + b * 29) shr 8).coerceIn(0, 255)
+                hist[y]++
+            }
+            val lut = NightIrVisionPolicy.buildNightIrContrastLut(hist, samplePx.size)
+
+            // 2) Apply LUT in bounded 64-row strips (<512 KB temp buffer even on 1080p!)
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                val stripH = min(64, h)
+                val rowBuf = IntArray(w * stripH)
+                var y0 = 0
+                while (y0 < h) {
+                    val rows = min(stripH, h - y0)
+                    val count = w * rows
+                    src.getPixels(rowBuf, 0, w, 0, y0, w, rows)
+                    for (i in 0 until count) {
+                        val p = rowBuf[i]
+                        val a = p and 0xFF000000.toInt()
+                        val r = lut[(p shr 16) and 0xFF]
+                        val g = lut[(p shr 8) and 0xFF]
+                        val b = lut[p and 0xFF]
+                        rowBuf[i] = a or (r shl 16) or (g shl 8) or b
+                    }
+                    out.setPixels(rowBuf, 0, w, 0, y0, w, rows)
+                    y0 += rows
+                }
+                out
+            } catch (t: Throwable) {
+                out.recycle()
+                throw t
+            }
         }.getOrNull()
     }
 

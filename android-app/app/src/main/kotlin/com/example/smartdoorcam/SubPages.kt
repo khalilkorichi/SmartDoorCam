@@ -71,11 +71,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -89,6 +91,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -472,6 +475,18 @@ private fun applyTextureFitMatrix(tv: TextureView, viewW: Int, viewH: Int, video
     tv.setTransform(m)
 }
 
+private class MediaPreviewNativeRefs {
+    var stageSize: IntSize = IntSize.Zero
+    var contentAspect: Float = 16f / 9f
+    var mediaPlayer: MediaPlayer? = null
+    var mediaDataSource: MediaDataSource? = null
+    var videoSurface: Surface? = null
+    var textureView: TextureView? = null
+    var videoPrepJob: Job? = null
+    var vidWidthPx: Int = 0
+    var vidHeightPx: Int = 0
+}
+
 @Composable
 fun MediaPreviewDialog(
     cfg: ServerConfig,
@@ -505,38 +520,30 @@ fun MediaPreviewDialog(
 
     // Interactive Zoom State (identical physics to Live Fullscreen: 2-finger pinch 1x-5x, 1-finger pan, double-tap 2.6x!)
     var expandedFullscreen by remember(req.url) { mutableStateOf(false) }
-    var stageSize by remember { mutableStateOf(IntSize.Zero) }
-    var contentAspect by remember(req.url) { mutableStateOf(16f / 9f) }
     val zoomAnim = remember(req.url) { Animatable(1f).apply { updateBounds(lowerBound = 1f) } }
     val panXAnim = remember(req.url) { Animatable(0f) }
     val panYAnim = remember(req.url) { Animatable(0f) }
 
-    // Native Android MediaPlayer + TextureView state (zero WebView FBO black-screen or cookie issues!)
-    var mediaPlayerRef by remember(req.url) { mutableStateOf<MediaPlayer?>(null) }
-    var mediaDataSourceRef by remember(req.url) { mutableStateOf<MediaDataSource?>(null) }
-    var videoSurfaceRef by remember(req.url) { mutableStateOf<Surface?>(null) }
-    var textureViewRef by remember(req.url) { mutableStateOf<TextureView?>(null) }
+    // Non-Snapshot imperative holder for native video/view handles & stage bounds -> ZERO Frame-1 dialog recompositions!
+    val refs = remember(req.url) { MediaPreviewNativeRefs() }
     val videoDisposedFlag = remember(req.url, mediaRetryTick) { AtomicBoolean(false) }
-    var videoPrepJob by remember(req.url, mediaRetryTick) { mutableStateOf<Job?>(null) }
     var vidReady by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
     var vidFirstFrame by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
     var vidError by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
     var vidPlaying by remember(req.url, mediaRetryTick) { mutableStateOf(false) }
     var vidMuted by remember(req.url) { mutableStateOf(false) }
     var vidDurationSec by remember(req.url, mediaRetryTick) { mutableStateOf(0f) }
-    var vidWidthPx by remember(req.url, mediaRetryTick) { mutableStateOf(0) }
-    var vidHeightPx by remember(req.url, mediaRetryTick) { mutableStateOf(0) }
 
     fun releaseNativeVideo() {
         videoDisposedFlag.set(true)
-        val prepJob = videoPrepJob
-        val mp = mediaPlayerRef
-        val ds = mediaDataSourceRef
-        val surf = videoSurfaceRef
-        videoPrepJob = null
-        mediaPlayerRef = null
-        mediaDataSourceRef = null
-        videoSurfaceRef = null
+        val prepJob = refs.videoPrepJob
+        val mp = refs.mediaPlayer
+        val ds = refs.mediaDataSource
+        val surf = refs.videoSurface
+        refs.videoPrepJob = null
+        refs.mediaPlayer = null
+        refs.mediaDataSource = null
+        refs.videoSurface = null
         // Clear listeners & cancel prepJob synchronously on Main (0ms), then trigger non-blocking IO abort!
         runCatching {
             mp?.setOnPreparedListener(null)
@@ -559,7 +566,7 @@ fun MediaPreviewDialog(
     }
 
     fun toggleNativeVideoPlay() {
-        val mp = mediaPlayerRef ?: return
+        val mp = refs.mediaPlayer ?: return
         if (!vidReady) return
         runCatching {
             if (mp.isPlaying) {
@@ -576,11 +583,11 @@ fun MediaPreviewDialog(
         val next = !vidMuted
         vidMuted = next
         val vol = if (next) 0f else 1f
-        runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+        runCatching { refs.mediaPlayer?.setVolume(vol, vol) }
     }
 
     fun seekNativeVideo(sec: Float) {
-        val mp = mediaPlayerRef ?: return
+        val mp = refs.mediaPlayer ?: return
         if (!vidReady) return
         val ms = (sec * 1000f).toInt().coerceAtLeast(0)
         runCatching {
@@ -592,11 +599,11 @@ fun MediaPreviewDialog(
         }
     }
 
-    // Re-apply aspect-ratio transform cleanly when fullscreen toggles or video dimensions arrive
-    LaunchedEffect(expandedFullscreen, stageSize, vidWidthPx, vidHeightPx, textureViewRef) {
-        val tv = textureViewRef ?: return@LaunchedEffect
-        if (vidWidthPx > 0 && vidHeightPx > 0 && tv.width > 0 && tv.height > 0) {
-            applyTextureFitMatrix(tv, tv.width, tv.height, vidWidthPx, vidHeightPx)
+    // Re-apply aspect-ratio transform cleanly when fullscreen toggles
+    LaunchedEffect(expandedFullscreen) {
+        val tv = refs.textureView ?: return@LaunchedEffect
+        if (refs.vidWidthPx > 0 && refs.vidHeightPx > 0 && tv.width > 0 && tv.height > 0) {
+            applyTextureFitMatrix(tv, tv.width, tv.height, refs.vidWidthPx, refs.vidHeightPx)
         }
     }
 
@@ -720,7 +727,13 @@ fun MediaPreviewDialog(
                 Box(
                     modifier = stageModifier
                         .clipToBounds()
-                        .onSizeChanged { stageSize = it },
+                        .onSizeChanged { sz ->
+                            refs.stageSize = sz
+                            val tv = refs.textureView
+                            if (tv != null && refs.vidWidthPx > 0 && refs.vidHeightPx > 0 && sz.width > 0 && sz.height > 0) {
+                                applyTextureFitMatrix(tv, sz.width, sz.height, refs.vidWidthPx, refs.vidHeightPx)
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     // Zoomable Media Layer (Photo OR Native Hardware TextureView Video)
@@ -758,7 +771,7 @@ fun MediaPreviewDialog(
                                 AndroidView(
                                     factory = { tvCtx ->
                                         TextureView(tvCtx).apply {
-                                            textureViewRef = this
+                                            refs.textureView = this
                                             layoutParams = ViewGroup.LayoutParams(
                                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -770,11 +783,11 @@ fun MediaPreviewDialog(
                                                     releaseNativeVideo()
                                                     videoDisposedFlag.set(false)
                                                     val surface = Surface(st)
-                                                    videoSurfaceRef = surface
-                                                    videoPrepJob = scope.launch {
+                                                    refs.videoSurface = surface
+                                                    refs.videoPrepJob = scope.launch {
                                                         val src = DoorRepository.openVideoPlaybackSource(ctx, cfg, req.url)
                                                         // Race guard: if dialog closed or surface replaced during IO, close source on IO!
-                                                        if (videoDisposedFlag.get() || !isActive || videoSurfaceRef !== surface) {
+                                                        if (videoDisposedFlag.get() || !isActive || refs.videoSurface !== surface) {
                                                             val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
                                                             if (dsToClose != null) {
                                                                 (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
@@ -788,29 +801,29 @@ fun MediaPreviewDialog(
                                                         }
                                                         val mp = MediaPlayer()
                                                         // Register refs BEFORE setDataSource so releaseNativeVideo() exclusively owns cleanup on dismiss!
-                                                        mediaPlayerRef = mp
+                                                        refs.mediaPlayer = mp
                                                         if (src is DoorRepository.VideoPlaybackSource.StreamSource) {
-                                                            mediaDataSourceRef = src.dataSource
+                                                            refs.mediaDataSource = src.dataSource
                                                         }
                                                         try {
                                                             mp.isLooping = true
                                                             mp.setSurface(surface)
-                                                            mp.setOnVideoSizeChangedListener { _, vw, vh ->
-                                                                if (!videoDisposedFlag.get() && vw > 0 && vh > 0) {
-                                                                    vidWidthPx = vw
-                                                                    vidHeightPx = vh
-                                                                    contentAspect = vw.toFloat() / vh.toFloat()
+                                                            mp.setOnVideoSizeChangedListener { sizeMp, vw, vh ->
+                                                                if (!videoDisposedFlag.get() && refs.mediaPlayer === sizeMp && vw > 0 && vh > 0) {
+                                                                    refs.vidWidthPx = vw
+                                                                    refs.vidHeightPx = vh
+                                                                    refs.contentAspect = vw.toFloat() / vh.toFloat()
                                                                     applyTextureFitMatrix(this@apply, width, height, vw, vh)
                                                                 }
                                                             }
-                                                            mp.setOnInfoListener { _, what, _ ->
-                                                                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                                            mp.setOnInfoListener { infoMp, what, _ ->
+                                                                if (!videoDisposedFlag.get() && refs.mediaPlayer === infoMp && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                                                                     vidFirstFrame = true
                                                                 }
                                                                 false
                                                             }
                                                             mp.setOnPreparedListener { readyMp ->
-                                                                if (videoDisposedFlag.get() || mediaPlayerRef !== readyMp) {
+                                                                if (videoDisposedFlag.get() || refs.mediaPlayer !== readyMp) {
                                                                     // releaseNativeVideo() exclusively owns MediaPlayer.release() -> zero double-release!
                                                                     return@setOnPreparedListener
                                                                 }
@@ -819,9 +832,9 @@ fun MediaPreviewDialog(
                                                                 val vw = readyMp.videoWidth
                                                                 val vh = readyMp.videoHeight
                                                                 if (vw > 0 && vh > 0) {
-                                                                    vidWidthPx = vw
-                                                                    vidHeightPx = vh
-                                                                    contentAspect = vw.toFloat() / vh.toFloat()
+                                                                    refs.vidWidthPx = vw
+                                                                    refs.vidHeightPx = vh
+                                                                    refs.contentAspect = vw.toFloat() / vh.toFloat()
                                                                     applyTextureFitMatrix(this@apply, width, height, vw, vh)
                                                                 }
                                                                 val vol = if (vidMuted) 0f else 1f
@@ -831,7 +844,8 @@ fun MediaPreviewDialog(
                                                                 vidPlaying = true
                                                                 vidFirstFrame = true
                                                             }
-                                                            mp.setOnErrorListener { _, _, _ ->
+                                                            mp.setOnErrorListener { errMp, _, _ ->
+                                                                if (videoDisposedFlag.get() || refs.mediaPlayer !== errMp) return@setOnErrorListener true
                                                                 vidError = true
                                                                 vidPlaying = false
                                                                 true
@@ -845,12 +859,12 @@ fun MediaPreviewDialog(
                                                                         mp.setDataSource(src.dataSource)
                                                                 }
                                                             }
-                                                            if (videoDisposedFlag.get() || !isActive || videoSurfaceRef !== surface || mediaPlayerRef !== mp) {
+                                                            if (videoDisposedFlag.get() || !isActive || refs.videoSurface !== surface || refs.mediaPlayer !== mp) {
                                                                 // If releaseNativeVideo() didn't already claim ownership, clean up cleanly on IO
-                                                                if (mediaPlayerRef === mp) {
+                                                                if (refs.mediaPlayer === mp) {
                                                                     val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
-                                                                    mediaPlayerRef = null
-                                                                    if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                    refs.mediaPlayer = null
+                                                                    if (refs.mediaDataSource === dsToClose) refs.mediaDataSource = null
                                                                     (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
                                                                     mediaReleaseScope.launch {
                                                                         runCatching { mp.release() }
@@ -861,10 +875,10 @@ fun MediaPreviewDialog(
                                                             }
                                                             mp.prepareAsync()
                                                         } catch (ce: kotlinx.coroutines.CancellationException) {
-                                                            if (mediaPlayerRef === mp) {
+                                                            if (refs.mediaPlayer === mp) {
                                                                 val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
-                                                                mediaPlayerRef = null
-                                                                if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                refs.mediaPlayer = null
+                                                                if (refs.mediaDataSource === dsToClose) refs.mediaDataSource = null
                                                                 (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
                                                                 mediaReleaseScope.launch {
                                                                     runCatching { mp.release() }
@@ -873,10 +887,10 @@ fun MediaPreviewDialog(
                                                             }
                                                             throw ce
                                                         } catch (_: Exception) {
-                                                            if (mediaPlayerRef === mp) {
+                                                            if (refs.mediaPlayer === mp) {
                                                                 val dsToClose = (src as? DoorRepository.VideoPlaybackSource.StreamSource)?.dataSource
-                                                                mediaPlayerRef = null
-                                                                if (mediaDataSourceRef === dsToClose) mediaDataSourceRef = null
+                                                                refs.mediaPlayer = null
+                                                                if (refs.mediaDataSource === dsToClose) refs.mediaDataSource = null
                                                                 (dsToClose as? AbortableMediaDataSource)?.abortActiveIo()
                                                                 mediaReleaseScope.launch {
                                                                     runCatching { mp.release() }
@@ -889,8 +903,8 @@ fun MediaPreviewDialog(
                                                 }
 
                                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                                    if (vidWidthPx > 0 && vidHeightPx > 0) {
-                                                        applyTextureFitMatrix(this@apply, w, h, vidWidthPx, vidHeightPx)
+                                                    if (refs.vidWidthPx > 0 && refs.vidHeightPx > 0) {
+                                                        applyTextureFitMatrix(this@apply, w, h, refs.vidWidthPx, refs.vidHeightPx)
                                                     }
                                                 }
 
@@ -1000,7 +1014,7 @@ fun MediaPreviewDialog(
                                 isDarkFrame = darkFlag
                                 bmpLoadDone = true
                                 if (loaded != null && loaded.width > 0 && loaded.height > 0) {
-                                    contentAspect = loaded.width.toFloat() / loaded.height.toFloat()
+                                    refs.contentAspect = loaded.width.toFloat() / loaded.height.toFloat()
                                 }
                             }
                             val photoImageBmp = remember(bmp) {
@@ -1064,9 +1078,7 @@ fun MediaPreviewDialog(
                     }
 
                     // Interactive Gesture Overlay: 2-Finger Pinch-to-Zoom (1x-5x) + 1-Finger Pan + Double-Tap Zoom (2.6x)
-                    // Reads stageSize/contentAspect via rememberUpdatedState so resize/fullscreen never restarts pointerInput!
-                    val latestStageSize by rememberUpdatedState(stageSize)
-                    val latestContentAspect by rememberUpdatedState(contentAspect)
+                    // Reads refs.stageSize/contentAspect directly (zero Snapshot state -> zero Frame-1 recompositions!)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1093,9 +1105,9 @@ fun MediaPreviewDialog(
                                                     panChangeY = panChange.y,
                                                     centroidX = centroid.x,
                                                     centroidY = centroid.y,
-                                                    boxW = latestStageSize.width.toFloat(),
-                                                    boxH = latestStageSize.height.toFloat(),
-                                                    contentAspect = latestContentAspect
+                                                    boxW = refs.stageSize.width.toFloat(),
+                                                    boxH = refs.stageSize.height.toFloat(),
+                                                    contentAspect = refs.contentAspect
                                                 )
                                                 scope.launch {
                                                     zoomAnim.snapTo(newScale)
@@ -1115,9 +1127,9 @@ fun MediaPreviewDialog(
                                                     px = panXAnim.value + panChange.x,
                                                     py = panYAnim.value + panChange.y,
                                                     scale = zoomAnim.value,
-                                                    boxW = latestStageSize.width.toFloat(),
-                                                    boxH = latestStageSize.height.toFloat(),
-                                                    contentAspect = latestContentAspect
+                                                    boxW = refs.stageSize.width.toFloat(),
+                                                    boxH = refs.stageSize.height.toFloat(),
+                                                    contentAspect = refs.contentAspect
                                                 )
                                                 scope.launch {
                                                     panXAnim.snapTo(cx)
@@ -1141,9 +1153,9 @@ fun MediaPreviewDialog(
                                             oldScale = zoomAnim.value,
                                             tapX = tapOffset.x,
                                             tapY = tapOffset.y,
-                                            boxW = latestStageSize.width.toFloat(),
-                                            boxH = latestStageSize.height.toFloat(),
-                                            contentAspect = latestContentAspect
+                                            boxW = refs.stageSize.width.toFloat(),
+                                            boxH = refs.stageSize.height.toFloat(),
+                                            contentAspect = refs.contentAspect
                                         )
                                         scope.launch {
                                             val spec = AppMotion.defaultSpatial<Float>(latestMotionScheme)
@@ -1169,7 +1181,7 @@ fun MediaPreviewDialog(
                         VideoControlsBarSkeleton(darkStage = expandedFullscreen)
                     } else {
                         MediaPreviewVideoControlsBar(
-                            mediaPlayerProvider = { mediaPlayerRef },
+                            mediaPlayerProvider = { refs.mediaPlayer },
                             vidReady = vidReady,
                             vidPlaying = vidPlaying,
                             vidMuted = vidMuted,
@@ -1454,7 +1466,7 @@ private fun LibraryCompactToolbar(
     query: String,
     onQueryChange: (String) -> Unit,
     placeholder: String,
-    filtersExpanded: Boolean,
+    filtersExpandedProvider: () -> Boolean,
     advancedFilterCount: Int,
     onToggleFilters: () -> Unit,
     calendarActive: Boolean,
@@ -1471,17 +1483,6 @@ private fun LibraryCompactToolbar(
         targetValue = if (searchFocused || query.isNotBlank()) p.accentEmerald else p.border,
         animationSpec = AppMotion.fastEffects(),
         label = "searchBorderColor"
-    )
-    val filterActive = filtersExpanded || advancedFilterCount > 0
-    val filterBgColor by animateColorAsState(
-        targetValue = if (filterActive) p.accentEmerald.copy(alpha = if (p.isDark) 0.20f else 0.13f) else p.surface,
-        animationSpec = AppMotion.fastEffects(),
-        label = "filterBtnBg"
-    )
-    val filterBorderColor by animateColorAsState(
-        targetValue = if (filterActive) p.accentEmerald.copy(alpha = 0.65f) else p.border,
-        animationSpec = AppMotion.fastEffects(),
-        label = "filterBtnBorder"
     )
     val calendarBgColor by animateColorAsState(
         targetValue = if (calendarActive) p.accentEmerald else p.surface,
@@ -1572,49 +1573,62 @@ private fun LibraryCompactToolbar(
             }
         )
 
-        // 2) Advanced Filters & Sort button (48x48 touch target + numeric active count badge)
-        val filterDesc = if (advancedFilterCount > 0) {
-            "الفلاتر المتقدمة والترتيب ($advancedFilterCount نشط)"
-        } else {
-            "الفلاتر المتقدمة والترتيب"
-        }
-        Box(modifier = Modifier.size(48.dp)) {
-            Surface(
-                onClick = onToggleFilters,
-                shape = RoundedCornerShape(14.dp),
-                color = filterBgColor,
-                border = BorderStroke(1.dp, filterBorderColor),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .semantics { contentDescription = filterDesc }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = AppIcons.Sliders,
-                        contentDescription = null,
-                        tint = if (filterActive) p.accentEmerald else p.textMain,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+        // 2) Advanced Filters & Sort button (isolated in DialogOverlayScope so tapping NEVER recomposes toolbar/page!)
+        DialogOverlayScope {
+            val filterActive = filtersExpandedProvider() || advancedFilterCount > 0
+            val filterBgColor by animateColorAsState(
+                targetValue = if (filterActive) p.accentEmerald.copy(alpha = if (p.isDark) 0.20f else 0.13f) else p.surface,
+                animationSpec = AppMotion.fastEffects(),
+                label = "filterBtnBg"
+            )
+            val filterBorderColor by animateColorAsState(
+                targetValue = if (filterActive) p.accentEmerald.copy(alpha = 0.65f) else p.border,
+                animationSpec = AppMotion.fastEffects(),
+                label = "filterBtnBorder"
+            )
+            val filterDesc = if (advancedFilterCount > 0) {
+                "الفلاتر المتقدمة والترتيب ($advancedFilterCount نشط)"
+            } else {
+                "الفلاتر المتقدمة والترتيب"
             }
-            if (advancedFilterCount > 0) {
-                Box(
+            Box(modifier = Modifier.size(48.dp)) {
+                Surface(
+                    onClick = onToggleFilters,
+                    shape = RoundedCornerShape(14.dp),
+                    color = filterBgColor,
+                    border = BorderStroke(1.dp, filterBorderColor),
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 3.dp, y = (-3).dp)
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .background(p.accentEmerald)
-                        .border(1.5.dp, p.bg, CircleShape),
-                    contentAlignment = Alignment.Center
+                        .fillMaxSize()
+                        .semantics { contentDescription = filterDesc }
                 ) {
-                    Text(
-                        text = "$advancedFilterCount",
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = AppIcons.Sliders,
+                            contentDescription = null,
+                            tint = if (filterActive) p.accentEmerald else p.textMain,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                if (advancedFilterCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-3).dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(p.accentEmerald)
+                            .border(1.5.dp, p.bg, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$advancedFilterCount",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -1728,7 +1742,7 @@ private fun LibraryActiveSecondaryChip(
 
 @Composable
 private fun <S> LibraryAdvancedFilterTray(
-    expanded: Boolean,
+    expandedProvider: () -> Boolean,
     sortOptions: List<Pair<S, String>>,
     selectedSort: S,
     onSelectSort: (S) -> Unit,
@@ -1745,6 +1759,7 @@ private fun <S> LibraryAdvancedFilterTray(
 ) {
     val p = LocalAppPalette.current
     val motionScheme = MaterialTheme.motionScheme
+    val expanded = expandedProvider()
     // Overlay tap-to-dismiss scrim + GPU-only slide/fade tray -> ZERO feed LazyList/LazyGrid height re-measures!
     AnimatedVisibility(
         visible = expanded,
@@ -2058,8 +2073,11 @@ private data class EventsViewSnapshot(
     val lastFilterKey: String = "",
     val filteredEvents: List<DoorEventItem> = emptyList(),
     val pageWindow: EventsPageWindow = EventsPageWindow(emptyList(), 0, 0, 0, false),
-    val daySections: List<DayEventSection> = emptyList()
+    val timelineEntries: List<EventTimelineEntry> = emptyList(),
+    val dayItemIds: Map<String, List<String>> = emptyMap()
 )
+
+private val TABULAR_NUM_STYLE = TextStyle(fontFeatureSettings = "tnum")
 
 private data class EventsSummarySnapshot(
     val dayCounts: Map<String, Int> = emptyMap(),
@@ -2158,20 +2176,20 @@ fun EventsPage(
     var sortMode by remember { mutableStateOf(EventsSort.NEWEST) }
     var groupByDay by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
-    var showCalendarDialog by remember { mutableStateOf(false) }
-    var filtersExpanded by remember { mutableStateOf(false) }
+    val showCalendarDialogState = remember { mutableStateOf(false) }
+    val filtersExpandedState = remember { mutableStateOf(false) }
 
     // True incremental Lazy Loading: loads 12 events at a time and auto-expands with bottom RTL Shimmer!
     var visibleLimit by remember { mutableIntStateOf(EventsEngine.DEFAULT_PAGE_SIZE) }
 
-    // Multi-selection & batch actions state
+    // Multi-selection & batch actions state (dialog holders never read .value in EventsPage -> 0 feed recompositions!)
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busyActionText by remember { mutableStateOf<String?>(null) }
-    var pendingDeleteEvents by remember { mutableStateOf<List<DoorEventItem>>(emptyList()) }
-    var promoteUnknownEvent by remember { mutableStateOf<DoorEventItem?>(null) }
-    var mergeUnknownEvent by remember { mutableStateOf<DoorEventItem?>(null) }
-    var correctPersonEvent by remember { mutableStateOf<DoorEventItem?>(null) }
+    val pendingDeleteEventsState = remember { mutableStateOf<List<DoorEventItem>>(emptyList()) }
+    val promoteUnknownEventState = remember { mutableStateOf<DoorEventItem?>(null) }
+    val mergeUnknownEventState = remember { mutableStateOf<DoorEventItem?>(null) }
+    val correctPersonEventState = remember { mutableStateOf<DoorEventItem?>(null) }
     var pendingSuggestionsMap by remember { mutableStateOf<Map<String, FaceLearningSuggestion>>(emptyMap()) }
     var busySuggestionId by remember { mutableStateOf<String?>(null) }
 
@@ -2279,13 +2297,17 @@ fun EventsPage(
             loadingState.initialLocalLoaded -> {
                 val win = EventsEngine.paginate(events, EventsEngine.DEFAULT_PAGE_SIZE, EventsEngine.DEFAULT_PAGE_SIZE)
                 val secs = EventsEngine.groupByDay(win.visibleItems, nowEpochSec)
+                val fullCounts = summarySnap.dayCounts.ifEmpty { EventsEngine.countByDay(events) }
+                val tl = EventsEngine.buildTimelineEntries(secs.flatMap { it.items }, nowEpochSec, fullCounts)
+                val idsByDay = secs.associate { s -> s.dayKey to s.items.map { it.id } }
                 EventsViewSnapshot(
                     ready = true,
                     isFiltering = false,
                     lastFilterKey = defaultKey,
                     filteredEvents = events,
                     pageWindow = win,
-                    daySections = secs
+                    timelineEntries = tl,
+                    dayItemIds = idsByDay
                 )
             }
             else -> EventsViewSnapshot()
@@ -2353,13 +2375,18 @@ fun EventsPage(
         val computed = withContext(Dispatchers.Default) {
             val win = EventsEngine.paginate(filteredEvents, visibleLimit, EventsEngine.DEFAULT_PAGE_SIZE)
             val sections = if (groupByDay) EventsEngine.groupByDay(win.visibleItems, snapNow) else emptyList()
+            val timelineSource = if (groupByDay) sections.flatMap { it.items } else win.visibleItems
+            val fullCounts = EventsEngine.countByDay(filteredEvents)
+            val tl = EventsEngine.buildTimelineEntries(timelineSource, snapNow, fullCounts)
+            val idsByDay = if (groupByDay) sections.associate { s -> s.dayKey to s.items.map { it.id } } else emptyMap()
             EventsViewSnapshot(
                 ready = true,
                 isFiltering = false,
                 lastFilterKey = eventsLastFilterKey,
                 filteredEvents = filteredEvents,
                 pageWindow = win,
-                daySections = sections
+                timelineEntries = tl,
+                dayItemIds = idsByDay
             )
         }
         if (groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE) {
@@ -2371,7 +2398,8 @@ fun EventsPage(
     }
 
     val pageWindow = eventsViewState.pageWindow
-    val daySections = eventsViewState.daySections
+    val timelineEntries = eventsViewState.timelineEntries
+    val dayItemIds = eventsViewState.dayItemIds
 
     // Automatic incremental infinite-scroll load-more with bottom RTL Shimmer placeholders (+12 per batch, cancellation-safe!)
     val shouldLoadMoreEvents by remember(pageWindow.hasMore, visibleLimit, eventsViewState.ready) {
@@ -2546,12 +2574,12 @@ fun EventsPage(
                 query = searchQuery,
                 onQueryChange = { searchQuery = it },
                 placeholder = "بحث في الأحداث...",
-                filtersExpanded = filtersExpanded,
+                filtersExpandedProvider = remember { { filtersExpandedState.value } },
                 advancedFilterCount = advancedFilterCount,
-                onToggleFilters = { filtersExpanded = !filtersExpanded },
+                onToggleFilters = { filtersExpandedState.value = !filtersExpandedState.value },
                 calendarActive = calendarActive,
                 calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
-                onOpenCalendar = { showCalendarDialog = true },
+                onOpenCalendar = { showCalendarDialogState.value = true },
                 showSelectionToggle = filteredEvents.isNotEmpty() || selectionMode,
                 selectionMode = selectionMode,
                 onToggleSelection = {
@@ -2739,170 +2767,62 @@ fun EventsPage(
                         LazyColumn(
                             state = listState,
                             contentPadding = PaddingValues(top = 2.dp, bottom = effectiveListBottomPad),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
                             modifier = Modifier.fillMaxSize().imePadding()
                         ) {
                             if (events.isNotEmpty()) {
                                 item(key = "ev_today_summary", contentType = "ev_summary_strip") {
-                                    EventsCompactTodaySummaryStrip(
-                                        todaySus = summarySnap.todaySus,
-                                        todayUnk = summarySnap.todayUnk,
-                                        todayKnw = summarySnap.todayKnw,
-                                        todayDoor = summarySnap.todayDoor,
-                                        categoryFilter = categoryFilter,
-                                        dateRange = dateRange,
-                                        onToggleMetric = onToggleTodayMetric
-                                    )
-                                }
-                            }
-                            if (groupByDay) {
-                                daySections.forEach { section ->
-                                    item(key = "ev_day_${section.dayKey}", contentType = "ev_day_header") {
-                                        val allInDaySelected = selectionMode && selectedIds.isNotEmpty() && section.items.isNotEmpty() && section.items.all { it.id in selectedIds }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(top = 4.dp, bottom = 2.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Icon(AppIcons.Calendar, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(14.dp))
-                                                Text(
-                                                    text = section.arabicTitle,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = p.textMain
-                                                )
-                                                Surface(
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = p.surface2,
-                                                    border = BorderStroke(1.dp, p.border)
-                                                ) {
-                                                    Text(
-                                                        text = "${section.items.size}",
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = p.textMuted,
-                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
-                                                    )
-                                                }
-                                            }
-                                            if (selectionMode) {
-                                                Surface(
-                                                    onClick = {
-                                                        val ids = section.items.map { it.id }.toSet()
-                                                        selectedIds = if (allInDaySelected) selectedIds - ids else selectedIds + ids
-                                                    },
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = if (allInDaySelected) p.accentEmerald.copy(alpha = 0.16f) else p.surface,
-                                                    border = BorderStroke(1.dp, if (allInDaySelected) p.accentEmerald else p.border)
-                                                ) {
-                                                    Text(
-                                                        text = if (allInDaySelected) "إلغاء اليوم" else "تحديد اليوم",
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (allInDaySelected) p.accentEmerald else p.textMuted,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    items(
-                                        items = section.items,
-                                        key = { it.id },
-                                        contentType = { if (EventsEngine.hasMedia(it)) "ev_media_card" else "ev_text_card" }
-                                    ) { e ->
-                                        val resolvedFace = remember(e.id, e.faceId, e.personName, e.title, faces) {
-                                            PersonAnalyticsEngine.resolveFaceForEvent(e, faces)
-                                        }
-                                        val eventSug = e.suggestionId?.let { pendingSuggestionsMap[it] }
-                                        EventRowCard(
-                                            cfg = cfg,
-                                            event = e,
-                                            matchedFace = resolvedFace,
-                                            pendingSuggestion = eventSug,
-                                            suggestionBusy = eventSug != null && busySuggestionId == eventSug.id,
-                                            nowEpochSec = nowEpochSec,
-                                            selectionMode = selectionMode,
-                                            selected = e.id in selectedIds,
-                                            onTap = {
-                                                if (selectionMode) toggleSelectId(e.id)
-                                                else if (EventsEngine.hasMedia(e)) openEventPreview(e)
-                                            },
-                                            onLongPress = {
-                                                if (!selectionMode) selectionMode = true
-                                                toggleSelectId(e.id)
-                                            },
-                                            onOpenPersonProfile = resolvedFace?.let { f -> { onOpenPersonProfile(f.id) } },
-                                            onApproveSuggestion = eventSug?.let { sug ->
-                                                {
-                                                    if (busySuggestionId == null) {
-                                                        busySuggestionId = sug.id
-                                                        scope.launch {
-                                                            try {
-                                                                val (_, msg) = DoorRepository.approveLearningSuggestion(ctx, cfg, sug.id)
-                                                                onToast(msg)
-                                                                pendingSuggestionsMap = pendingSuggestionsMap - sug.id
-                                                                onRefresh()
-                                                            } finally {
-                                                                busySuggestionId = null
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            onDismissSuggestion = eventSug?.let { sug ->
-                                                {
-                                                    if (busySuggestionId == null) {
-                                                        busySuggestionId = sug.id
-                                                        scope.launch {
-                                                            try {
-                                                                DoorRepository.dismissLearningSuggestion(ctx, cfg, sug.id)
-                                                                pendingSuggestionsMap = pendingSuggestionsMap - sug.id
-                                                                onRefresh()
-                                                            } finally {
-                                                                busySuggestionId = null
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            onPromoteUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank()) {
-                                                { promoteUnknownEvent = e }
-                                            } else null,
-                                            onMergeUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank() && faces.isNotEmpty() && DoorRepository.usesDirectCloud(cfg)) {
-                                                { mergeUnknownEvent = e }
-                                            } else null,
-                                            onCorrectPerson = if (
-                                                DoorRepository.usesDirectCloud(cfg) &&
-                                                EventsEngine.hasMedia(e) &&
-                                                (e.kind == "face_known" || e.kind == "face_unknown" || resolvedFace != null)
-                                            ) {
-                                                { correctPersonEvent = e }
-                                            } else null,
-                                            onDelete = { pendingDeleteEvents = listOf(e) }
+                                    Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                                        EventsCompactTodaySummaryStrip(
+                                            todaySus = summarySnap.todaySus,
+                                            todayUnk = summarySnap.todayUnk,
+                                            todayKnw = summarySnap.todayKnw,
+                                            todayDoor = summarySnap.todayDoor,
+                                            categoryFilter = categoryFilter,
+                                            dateRange = dateRange,
+                                            onToggleMetric = onToggleTodayMetric
                                         )
                                     }
                                 }
-                            } else {
-                                items(
-                                    items = pageWindow.visibleItems,
-                                    key = { it.id },
-                                    contentType = { if (EventsEngine.hasMedia(it)) "ev_media_card" else "ev_text_card" }
-                                ) { e ->
+                            }
+                            timelineEntries.forEachIndexed { idx, entry ->
+                                if (entry.showDaySeparatorBefore) {
+                                    val idsForDay = dayItemIds[entry.dayKey].orEmpty()
+                                    item(
+                                        key = "ev_day_${idx}_${entry.dayKey}",
+                                        contentType = "ev_day_separator"
+                                    ) {
+                                        val allInDaySelected = selectionMode &&
+                                            groupByDay &&
+                                            selectedIds.isNotEmpty() &&
+                                            idsForDay.isNotEmpty() &&
+                                            idsForDay.all { it in selectedIds }
+                                        EventTimelineDaySeparator(
+                                            arabicTitle = entry.dayHeaderArabic,
+                                            itemCount = entry.dayItemCount,
+                                            isFirstSection = entry.isFirstDaySection,
+                                            showCountBadge = groupByDay,
+                                            showSelectDayAction = selectionMode && groupByDay && idsForDay.isNotEmpty(),
+                                            allInDaySelected = allInDaySelected,
+                                            onToggleSelectDay = {
+                                                val idSet = idsForDay.toSet()
+                                                selectedIds = if (allInDaySelected) selectedIds - idSet else selectedIds + idSet
+                                            }
+                                        )
+                                    }
+                                }
+                                val e = entry.event
+                                item(
+                                    key = e.id,
+                                    contentType = if (EventsEngine.hasMedia(e)) "ev_timeline_media_card" else "ev_timeline_text_card"
+                                ) {
                                     val resolvedFace = remember(e.id, e.faceId, e.personName, e.title, faces) {
                                         PersonAnalyticsEngine.resolveFaceForEvent(e, faces)
                                     }
                                     val eventSug = e.suggestionId?.let { pendingSuggestionsMap[it] }
-                                    EventRowCard(
+                                    EventTimelineRow(
+                                        entry = entry,
                                         cfg = cfg,
-                                        event = e,
                                         matchedFace = resolvedFace,
                                         pendingSuggestion = eventSug,
                                         suggestionBusy = eventSug != null && busySuggestionId == eventSug.id,
@@ -2952,19 +2872,19 @@ fun EventsPage(
                                             }
                                         },
                                         onPromoteUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank()) {
-                                            { promoteUnknownEvent = e }
+                                            { promoteUnknownEventState.value = e }
                                         } else null,
                                         onMergeUnknown = if (e.kind == "face_unknown" && !e.snapshotUrl.isNullOrBlank() && faces.isNotEmpty() && DoorRepository.usesDirectCloud(cfg)) {
-                                            { mergeUnknownEvent = e }
+                                            { mergeUnknownEventState.value = e }
                                         } else null,
                                         onCorrectPerson = if (
                                             DoorRepository.usesDirectCloud(cfg) &&
                                             EventsEngine.hasMedia(e) &&
-                                            (e.kind == "face_known" || e.kind == "face_unknown" || resolvedFace != null)
+                                            (e.kind == "face_known" || e.kind == "face_unknown" || e.kind == "person_detected" || resolvedFace != null)
                                         ) {
-                                            { correctPersonEvent = e }
+                                            { correctPersonEventState.value = e }
                                         } else null,
-                                        onDelete = { pendingDeleteEvents = listOf(e) }
+                                        onDelete = { pendingDeleteEventsState.value = listOf(e) }
                                     )
                                 }
                             }
@@ -2980,7 +2900,7 @@ fun EventsPage(
                 }
             }
             LibraryAdvancedFilterTray(
-                expanded = filtersExpanded,
+                expandedProvider = remember { { filtersExpandedState.value } },
                 sortOptions = EVENTS_SORT_OPTIONS,
                 selectedSort = sortMode,
                 onSelectSort = { sortMode = it },
@@ -2995,13 +2915,13 @@ fun EventsPage(
                 onToggleGroupByDay = { groupByDay = it },
                 hasAnyActiveFilter = hasActiveFilters,
                 onResetAll = ::resetAllEventsFilters,
-                onDismiss = { filtersExpanded = false },
+                onDismiss = { filtersExpandedState.value = false },
                 modifier = Modifier.zIndex(4f)
             )
             }
         }
 
-        // Quick Jump-to-Top Button (automatically clears above FloatingSelectionDock!)
+        // Quick Jump-to-Top Button anchored at BottomEnd (left in RTL) so it NEVER covers the right-side timeline rail!
         if (showJumpTop) {
             val motionScheme = MaterialTheme.motionScheme
             val fabBottom = if (selectionMode) selectionDockBottom + 138.dp else bottomPad + 6.dp
@@ -3011,8 +2931,8 @@ fun EventsPage(
                 color = p.activePill,
                 shadowElevation = 6.dp,
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = fabBottom)
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = fabBottom)
                     .size(40.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -3063,14 +2983,16 @@ fun EventsPage(
                 busy = isBusyAction && busyActionText?.contains("حذف") == true,
                 tint = p.dangerRed,
                 danger = true,
-                onClick = { pendingDeleteEvents = selectedEventsList },
+                onClick = { pendingDeleteEventsState.value = selectedEventsList },
                 modifier = Modifier.weight(1.15f)
             )
         }
     }
 
+    // Isolated DialogOverlayScope: opening/closing Calendar, Promote, Merge, Correct, or Delete NEVER recomposes EventsPage!
+    DialogOverlayScope {
     // Arabic Monthly Calendar Dialog
-    if (showCalendarDialog) {
+    if (showCalendarDialogState.value) {
         ArabicMonthCalendarDialog(
             dayCounts = dayCounts,
             selectedDayKey = selectedDayKey,
@@ -3080,19 +3002,19 @@ fun EventsPage(
             onSelectDay = { key ->
                 selectedDayKey = key
                 dateRange = DateRangeFilter.SPECIFIC_DAY
-                showCalendarDialog = false
+                showCalendarDialogState.value = false
             },
             onClearDay = {
                 selectedDayKey = null
                 dateRange = DateRangeFilter.ALL
-                showCalendarDialog = false
+                showCalendarDialogState.value = false
             },
-            onDismiss = { showCalendarDialog = false }
+            onDismiss = { showCalendarDialogState.value = false }
         )
     }
 
     // 1-Tap Promote Unknown Visitor -> Known Face Dialog
-    promoteUnknownEvent?.let { targetEv ->
+    promoteUnknownEventState.value?.let { targetEv ->
         val snapUrl = targetEv.snapshotUrl
         var enrollName by remember(targetEv.id) { mutableStateOf("") }
         var enrollRole by remember(targetEv.id) { mutableStateOf("عائلة") }
@@ -3106,7 +3028,7 @@ fun EventsPage(
             confirmEnabled = enrollName.isNotBlank() && enrollRole.trim().isNotBlank(),
             confirmBusy = enrollingNow,
             confirmLabel = if (enrollingNow) "جاري الحفظ..." else "حفظ الوجه",
-            onDismiss = { if (!enrollingNow) promoteUnknownEvent = null },
+            onDismiss = { if (!enrollingNow) promoteUnknownEventState.value = null },
             onConfirm = {
                 if (enrollingNow || snapUrl.isNullOrBlank()) return@SmartActionDialog
                 enrollingNow = true
@@ -3121,7 +3043,7 @@ fun EventsPage(
                         )
                         onToast(msg)
                         if (ok) {
-                            promoteUnknownEvent = null
+                            promoteUnknownEventState.value = null
                             onRefresh()
                         }
                     } finally {
@@ -3155,7 +3077,7 @@ fun EventsPage(
     }
 
     // 1-Tap Merge Unknown Visitor Snapshot -> Existing Person Profile Dialog
-    mergeUnknownEvent?.let { targetEv ->
+    mergeUnknownEventState.value?.let { targetEv ->
         val snapUrl = targetEv.snapshotUrl
         var selectedTargetId by remember(targetEv.id) { mutableStateOf<String?>(faces.firstOrNull()?.id) }
         var mergingNow by remember(targetEv.id) { mutableStateOf(false) }
@@ -3168,7 +3090,7 @@ fun EventsPage(
             confirmEnabled = !selectedTargetId.isNullOrBlank(),
             confirmBusy = mergingNow,
             confirmLabel = if (mergingNow) "جاري الدمج..." else "دمج وإضافة",
-            onDismiss = { if (!mergingNow) mergeUnknownEvent = null },
+            onDismiss = { if (!mergingNow) mergeUnknownEventState.value = null },
             onConfirm = {
                 val fid = selectedTargetId
                 if (mergingNow || snapUrl.isNullOrBlank() || fid.isNullOrBlank()) return@SmartActionDialog
@@ -3183,7 +3105,7 @@ fun EventsPage(
                         )
                         onToast(msg)
                         if (ok) {
-                            mergeUnknownEvent = null
+                            mergeUnknownEventState.value = null
                             onRefresh()
                         }
                     } finally {
@@ -3242,7 +3164,7 @@ fun EventsPage(
     }
 
     // Unified Active Correction Learning Dialog from EventsPage
-    correctPersonEvent?.let { targetEv ->
+    correctPersonEventState.value?.let { targetEv ->
         val curFace = remember(targetEv.id, targetEv.faceId, targetEv.personName, targetEv.title, faces) {
             PersonAnalyticsEngine.resolveFaceForEvent(targetEv, faces)
         }
@@ -3259,9 +3181,9 @@ fun EventsPage(
             eventId = targetEv.id,
             snapshotUrl = targetEv.snapshotUrl,
             videoUrl = targetEv.videoUrl,
-            onDismiss = { correctPersonEvent = null },
+            onDismiss = { correctPersonEventState.value = null },
             onCorrected = { res ->
-                correctPersonEvent = null
+                correctPersonEventState.value = null
                 onToast(res.message)
                 onRefresh()
             },
@@ -3270,8 +3192,9 @@ fun EventsPage(
     }
 
     // Safety Confirmation Dialog (Single OR Batch Event Delete — guaranteed 12.dp spaced buttons + busy shimmer!)
-    if (pendingDeleteEvents.isNotEmpty()) {
-        val targets = pendingDeleteEvents
+    val pendingDelEv = pendingDeleteEventsState.value
+    if (pendingDelEv.isNotEmpty()) {
+        val targets = pendingDelEv
         val isBatch = targets.size > 1
         var deletingEvNow by remember(targets) { mutableStateOf(false) }
         SmartActionDialog(
@@ -3281,7 +3204,7 @@ fun EventsPage(
             confirmBusy = deletingEvNow,
             bodyText = if (isBatch) "هل تريد حذف ${targets.size} أحداث محددة من السجل؟\nلا يمكن التراجع عن هذا الإجراء."
             else "هل تريد حذف «${targets.first().title}» من سجل الأحداث؟",
-            onDismiss = { if (!deletingEvNow) pendingDeleteEvents = emptyList() },
+            onDismiss = { if (!deletingEvNow) pendingDeleteEventsState.value = emptyList() },
             confirmLabel = if (deletingEvNow) "جاري الحذف..." else if (isBatch) "نعم، احذف الكل" else "حذف",
             onConfirm = {
                 if (deletingEvNow) return@SmartActionDialog
@@ -3302,7 +3225,7 @@ fun EventsPage(
                                 else -> "تعذر حذف الحدث"
                             }
                         )
-                        pendingDeleteEvents = emptyList()
+                        pendingDeleteEventsState.value = emptyList()
                         onRefresh()
                     } finally {
                         deletingEvNow = false
@@ -3311,6 +3234,7 @@ fun EventsPage(
                 }
             }
         )
+    }
     }
 }
 
@@ -3603,7 +3527,7 @@ internal fun CorrectPersonAttributionDialog(
             )
         }
         Text(
-            text = "سيتم تنظيف الخطأ من الملف السابق وإضافة هذه اللقطة كعينة مؤكدة عالية الأولوية لتحسين دقة التعرف.",
+            text = "سيتم نقل اللقطة للشخص المختار وتحسين دقة التعرف.",
             fontSize = 10.sp,
             color = p.textSubtle,
             lineHeight = 14.sp
@@ -3672,7 +3596,369 @@ internal fun PersonProfileBadgeOverlay(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * Distinct calendar-day separator rendered between consecutive days in EventsPage (both grouped and flat modes).
+ * Adds generous 18.dp breathing space + hairline divider + Arabic date capsule so day boundaries are unmistakable.
+ */
+@Composable
+private fun EventTimelineDaySeparator(
+    arabicTitle: String,
+    itemCount: Int,
+    isFirstSection: Boolean,
+    showCountBadge: Boolean,
+    showSelectDayAction: Boolean,
+    allInDaySelected: Boolean,
+    onToggleSelectDay: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                top = if (isFirstSection) 6.dp else 18.dp,
+                bottom = 9.dp
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = p.surface2,
+            border = BorderStroke(1.dp, p.border),
+            shadowElevation = 0.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = AppIcons.Calendar,
+                    contentDescription = null,
+                    tint = p.accentEmerald,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = arabicTitle,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textMain,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (showCountBadge && itemCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(p.accentEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$itemCount",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.accentEmerald
+                        )
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(p.border.copy(alpha = if (p.isDark) 0.72f else 0.85f))
+        )
+        if (showSelectDayAction) {
+            Surface(
+                onClick = onToggleSelectDay,
+                shape = RoundedCornerShape(999.dp),
+                color = if (allInDaySelected) p.accentEmerald.copy(alpha = 0.16f) else p.surface,
+                border = BorderStroke(1.dp, if (allInDaySelected) p.accentEmerald else p.border),
+                shadowElevation = 0.dp
+            ) {
+                Text(
+                    text = if (allInDaySelected) "إلغاء اليوم" else "تحديد اليوم",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (allInDaySelected) p.accentEmerald else p.textMuted,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Full-height RTL Timeline Row drawing the continuous vertical connector line & semantically colored node
+ * strictly inside `Modifier.drawBehind` (0 recompositions during fast scroll, 0 IntrinsicSize double-measure!).
+ */
+@Composable
+private fun EventTimelineRow(
+    entry: EventTimelineEntry,
+    cfg: ServerConfig,
+    matchedFace: FaceItem? = null,
+    pendingSuggestion: FaceLearningSuggestion? = null,
+    suggestionBusy: Boolean = false,
+    nowEpochSec: Long,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onOpenPersonProfile: (() -> Unit)? = null,
+    onApproveSuggestion: (() -> Unit)? = null,
+    onDismissSuggestion: (() -> Unit)? = null,
+    onPromoteUnknown: (() -> Unit)? = null,
+    onMergeUnknown: (() -> Unit)? = null,
+    onCorrectPerson: (() -> Unit)? = null,
+    onDelete: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val nodeColor = when (entry.nodeTone) {
+        TimelineNodeTone.SUSPICIOUS -> p.dangerRed
+        TimelineNodeTone.UNKNOWN_OR_ALERT -> p.warnAmber
+        TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
+        TimelineNodeTone.INFO_ACCENT -> p.accentBlue
+        TimelineNodeTone.NEUTRAL -> p.textSubtle
+    }
+    val haloColor = nodeColor.copy(alpha = if (p.isDark) 0.24f else 0.16f)
+    val railLineColor = p.border.copy(alpha = if (p.isDark) 0.92f else 0.90f)
+    val isFirstInDay = entry.isFirstInDay
+    val isLastInDay = entry.isLastInDay
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                val railX = if (layoutDirection == LayoutDirection.Rtl) {
+                    size.width - 51.dp.toPx()
+                } else {
+                    51.dp.toPx()
+                }
+                val nodeY = 25.dp.toPx().coerceAtMost(size.height * 0.5f)
+                val haloR = 7.dp.toPx()
+                val dotR = 4.dp.toPx()
+                val strokeW = 1.8.dp.toPx()
+                val lineGap = haloR + 1.5.dp.toPx()
+
+                if (!isFirstInDay) {
+                    val topEnd = (nodeY - lineGap).coerceAtLeast(0f)
+                    if (topEnd > 0f) {
+                        drawLine(
+                            color = railLineColor,
+                            start = Offset(railX, 0f),
+                            end = Offset(railX, topEnd),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                if (!isLastInDay) {
+                    val botStart = (nodeY + lineGap).coerceAtMost(size.height)
+                    if (size.height > botStart) {
+                        drawLine(
+                            color = railLineColor,
+                            start = Offset(railX, botStart),
+                            end = Offset(railX, size.height),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                drawCircle(color = haloColor, radius = haloR, center = Offset(railX, nodeY))
+                drawCircle(color = nodeColor, radius = dotR, center = Offset(railX, nodeY))
+            }
+            .padding(bottom = if (isLastInDay) 2.dp else 10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        // Right-side (Start in RTL) tabular clock column (42.dp wide to prevent clipping at large font scales)
+        Column(
+            modifier = Modifier
+                .width(42.dp)
+                .padding(top = 13.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(0.dp)
+        ) {
+            Text(
+                text = entry.timeClockPart,
+                fontSize = 11.5.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = p.textMain,
+                style = TABULAR_NUM_STYLE,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (entry.timePeriodPart.isNotEmpty()) {
+                Text(
+                    text = entry.timePeriodPart,
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.textSubtle,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        // Reserved 18.dp track for the drawBehind line + node halo (zero overlap with time text or card!)
+        Spacer(modifier = Modifier.width(18.dp))
+
+        EventRowCard(
+            cfg = cfg,
+            event = entry.event,
+            matchedFace = matchedFace,
+            pendingSuggestion = pendingSuggestion,
+            suggestionBusy = suggestionBusy,
+            nowEpochSec = nowEpochSec,
+            selectionMode = selectionMode,
+            selected = selected,
+            onTap = onTap,
+            onLongPress = onLongPress,
+            onOpenPersonProfile = onOpenPersonProfile,
+            onApproveSuggestion = onApproveSuggestion,
+            onDismissSuggestion = onDismissSuggestion,
+            onPromoteUnknown = onPromoteUnknown,
+            onMergeUnknown = onMergeUnknown,
+            onCorrectPerson = onCorrectPerson,
+            onDelete = onDelete,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+/**
+ * Independent clickable Person Identity Chip placed inside EventRowCard body (never covering the event photo!).
+ * Combines circular avatar, full name, relationship role badge, and match confidence in one cohesive pill.
+ */
+@Composable
+private fun EventPersonIdentityChip(
+    cfg: ServerConfig,
+    personName: String,
+    personRole: String?,
+    avatarUrl: String?,
+    matchConfidencePct: Int?,
+    clickable: Boolean,
+    onClick: (() -> Unit)?
+) {
+    val p = LocalAppPalette.current
+    val chipShape = RoundedCornerShape(12.dp)
+    val chipBg = p.accentEmerald.copy(alpha = if (p.isDark) 0.14f else 0.08f)
+    val chipBorder = BorderStroke(1.dp, p.accentEmerald.copy(alpha = if (p.isDark) 0.38f else 0.28f))
+
+    val innerContent: @Composable () -> Unit = {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(29.dp)
+                    .clip(CircleShape)
+                    .border(1.3.dp, p.accentEmerald.copy(alpha = 0.72f), CircleShape)
+                    .background(p.accentEmerald.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!avatarUrl.isNullOrBlank()) {
+                    MediaThumbnail(
+                        cfg = cfg,
+                        url = avatarUrl,
+                        shape = CircleShape,
+                        emptyContent = {
+                            Icon(
+                                imageVector = AppIcons.FaceScan,
+                                contentDescription = null,
+                                tint = p.accentEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = AppIcons.FaceScan,
+                        contentDescription = null,
+                        tint = p.accentEmerald,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = personName,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textMain,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!personRole.isNullOrBlank() || matchConfidencePct != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (!personRole.isNullOrBlank()) {
+                            FaceRoleBadge(role = personRole)
+                        }
+                        if (matchConfidencePct != null) {
+                            Text(
+                                text = "تطابق $matchConfidencePct%",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = p.accentEmerald,
+                                style = TABULAR_NUM_STYLE,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+            if (clickable) {
+                Icon(
+                    imageVector = AppIcons.ChevronLeft,
+                    contentDescription = "فتح الملف الشخصي",
+                    tint = p.accentEmerald,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+
+    if (clickable && onClick != null) {
+        Surface(
+            onClick = onClick,
+            shape = chipShape,
+            color = chipBg,
+            border = chipBorder,
+            shadowElevation = 0.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = "فتح الملف الشخصي لـ $personName" }
+        ) {
+            innerContent()
+        }
+    } else {
+        Surface(
+            shape = chipShape,
+            color = chipBg,
+            border = chipBorder,
+            shadowElevation = 0.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            innerContent()
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun EventRowCard(
     cfg: ServerConfig,
@@ -3691,38 +3977,57 @@ private fun EventRowCard(
     onPromoteUnknown: (() -> Unit)? = null,
     onMergeUnknown: (() -> Unit)? = null,
     onCorrectPerson: (() -> Unit)? = null,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val p = LocalAppPalette.current
     val hasMedia = EventsEngine.hasMedia(event)
     val isVideo = EventsEngine.hasVideo(event)
     val epochSec = remember(event.id, event.timestamp) { TimeFormatters.resolveEpochSec(0L, event.timestamp) }
-    val timeShort = remember(event.id, event.timestamp, epochSec) { TimeFormatters.format12HourShort(event.timestamp, epochSec) }
     val relBucket = nowEpochSec / 60L
     val relAr = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
 
-    val accentColor = when {
-        event.severity == "critical" || event.kind.startsWith("suspicious") -> p.dangerRed
-        event.severity == "warning" || event.kind == "doorbell_ring" -> p.warnAmber
-        event.kind == "night_watch_start" || event.kind == "night_watch_end" -> p.accentBlue
-        event.kind.startsWith("face") -> p.accentBlue
-        event.kind.startsWith("door") -> p.accentEmerald
-        else -> p.textMuted
+    val accentColor = when (EventsEngine.classifyTimelineNodeTone(event)) {
+        TimelineNodeTone.SUSPICIOUS -> p.dangerRed
+        TimelineNodeTone.UNKNOWN_OR_ALERT -> p.warnAmber
+        TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
+        TimelineNodeTone.INFO_ACCENT -> p.accentBlue
+        TimelineNodeTone.NEUTRAL -> p.textMuted
     }
     val semanticIcon = when {
         event.kind.startsWith("suspicious") || event.severity == "critical" -> AppIcons.ShieldAlert
         event.kind == "doorbell_ring" -> AppIcons.Bell
         event.kind == "night_watch_start" || event.kind == "night_watch_end" -> AppIcons.Moon
-        event.kind.startsWith("face") -> AppIcons.FaceScan
+        event.kind.startsWith("face") || event.kind == "person_detected" -> AppIcons.FaceScan
         event.kind == "door_open" -> AppIcons.LockOpen
         event.kind == "door_close" -> AppIcons.Lock
         event.kind == "device_restart" || event.kind == "session_flush" -> AppIcons.Refresh
-        event.kind == "motion" -> AppIcons.Activity
+        event.kind == "motion" || event.kind == "vehicle" -> AppIcons.Activity
         isVideo -> AppIcons.Video
         hasMedia -> AppIcons.Image
         else -> AppIcons.Bell
     }
     val categoryLabel = EventsEngine.categoryArabicLabel(event.kind, event.severity)
+
+    val knownRoleTag = remember(event.id, event.kind, event.title, event.details, event.personRole, matchedFace?.role) {
+        matchedFace?.role?.takeIf { it.isNotBlank() }
+            ?: event.personRole?.takeIf { it.isNotBlank() }
+            ?: FaceRoles.extractRoleFromKnownEvent(event)
+    }
+    val resolvedPersonName = remember(event.id, event.personName, matchedFace?.name) {
+        matchedFace?.name?.takeIf { it.isNotBlank() } ?: event.personName?.takeIf { it.isNotBlank() }
+    }
+    val hasIdentityChip = !resolvedPersonName.isNullOrBlank() &&
+        (matchedFace != null || event.kind == "face_known" || event.kind == "door_open" || event.kind == "door_close")
+    val matchPct = remember(event.id, event.title, event.details, hasIdentityChip) {
+        if (hasIdentityChip) EventsEngine.extractMatchConfidencePct(event) else null
+    }
+    val displayTitle = remember(event.id, event.kind, event.title, hasIdentityChip) {
+        EventsEngine.formatCleanEventTitle(event, hasIdentityChip)
+    }
+    val displayDetails = remember(event.id, event.kind, event.details, hasIdentityChip) {
+        EventsEngine.formatCleanEventDetails(event, hasIdentityChip)
+    }
 
     val borderColor = when {
         selected -> p.accentEmerald
@@ -3732,238 +4037,167 @@ private fun EventRowCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         color = if (selected) (if (p.isDark) Color(0xFF13261F) else Color(0xFFECFDF5)) else p.surface,
         border = BorderStroke(if (selected) 1.6.dp else 1.dp, borderColor),
         shadowElevation = 0.dp,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .combinedClickable(
                 onClick = onTap,
                 onLongClick = onLongPress
             )
     ) {
-        Row(
-            modifier = Modifier.padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Visual Thumbnail OR Clean Semantic Badge (ZERO black empty boxes!)
-            Box(
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .size(width = 84.dp, height = 60.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .fillMaxWidth()
+                    .padding(11.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                if (hasMedia) {
-                    // Always prefer lightweight JPEG snapshotUrl as primary thumbnail (avoids heavy MediaMetadataRetriever
-                    // Range fetches for video events that already carry a crisp snapshot!), while keeping the Video badge & play overlay!
-                    val hasSnap = !event.snapshotUrl.isNullOrBlank()
-                    val primaryUrl = if (hasSnap) event.snapshotUrl else event.videoUrl
-                    val primaryIsVideo = !hasSnap && isVideo
-                    val fallbackUrl = if (hasSnap) event.videoUrl else event.snapshotUrl
-                    val fallbackIsVideo = hasSnap && isVideo
-                    MediaThumbnail(
-                        cfg = cfg,
-                        url = primaryUrl,
-                        isVideo = primaryIsVideo,
-                        fallbackUrl = fallbackUrl,
-                        fallbackIsVideo = fallbackIsVideo,
-                        rejectBlankFrame = true,
-                        showVideoPlayOverlay = isVideo,
-                        emptyContent = {
-                            EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    // Crisp Photo / Video Type Indicator Badge (lightweight Box avoids Material Surface overhead per row!)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(4.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isVideo) p.accentEmerald.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.68f))
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isVideo) AppIcons.Video else AppIcons.Image,
-                            contentDescription = if (isVideo) "فيديو" else "صورة",
-                            tint = Color.White,
-                            modifier = Modifier.size(10.5.dp)
+                // Enlarged 100% clean event snapshot / video thumbnail (ZERO name overlays covering the photo!)
+                Box(
+                    modifier = Modifier
+                        .size(width = 98.dp, height = 80.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                ) {
+                    if (hasMedia) {
+                        val hasSnap = !event.snapshotUrl.isNullOrBlank()
+                        val primaryUrl = if (hasSnap) event.snapshotUrl else event.videoUrl
+                        val primaryIsVideo = !hasSnap && isVideo
+                        val fallbackUrl = if (hasSnap) event.videoUrl else event.snapshotUrl
+                        val fallbackIsVideo = hasSnap && isVideo
+                        MediaThumbnail(
+                            cfg = cfg,
+                            url = primaryUrl,
+                            isVideo = primaryIsVideo,
+                            fallbackUrl = fallbackUrl,
+                            fallbackIsVideo = fallbackIsVideo,
+                            rejectBlankFrame = true,
+                            showVideoPlayOverlay = isVideo,
+                            emptyContent = {
+                                EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
+                        // Subtle translucent Photo / Video media badge only
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isVideo) p.accentEmerald.copy(alpha = 0.86f) else Color.Black.copy(alpha = 0.56f))
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isVideo) AppIcons.Video else AppIcons.Image,
+                                contentDescription = if (isVideo) "فيديو" else "صورة",
+                                tint = Color.White,
+                                modifier = Modifier.size(10.dp)
+                            )
+                        }
+                    } else {
+                        EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
                     }
-                } else {
-                    EventSemanticThumbPlaceholder(icon = semanticIcon, label = categoryLabel, accent = accentColor)
-                }
 
-                // Clickable Person Profile badge inside Event thumbnail box (opens PersonProfileScreen!)
-                if (matchedFace != null && onOpenPersonProfile != null && !selectionMode) {
-                    PersonProfileBadgeOverlay(
-                        cfg = cfg,
-                        personName = matchedFace.name,
-                        avatarUrl = matchedFace.imageUrl,
-                        onClick = onOpenPersonProfile,
-                        compact = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(horizontal = 3.dp, vertical = 3.dp)
-                            .widthIn(max = 78.dp)
-                    )
-                }
-
-                // Multi-select checkbox overlay
-                if (selectionMode) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (selected) p.accentEmerald else Color.Black.copy(alpha = 0.55f),
-                        border = BorderStroke(1.5.dp, Color.White),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(4.dp)
-                            .size(20.dp)
-                    ) {
-                        if (selected) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(AppIcons.Check, contentDescription = "محدد", tint = Color.White, modifier = Modifier.size(12.dp))
+                    // Multi-select checkbox overlay
+                    if (selectionMode) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (selected) p.accentEmerald else Color.Black.copy(alpha = 0.55f),
+                            border = BorderStroke(1.5.dp, Color.White),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(21.dp)
+                        ) {
+                            if (selected) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(AppIcons.Check, contentDescription = "محدد", tint = Color.White, modifier = Modifier.size(12.dp))
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Event Text Content
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Spacious Event Body — full internal width (no dedicated left trash column!)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    // Title slot guarantees >= 32.dp height (y=11..43.dp + 5.dp gap = 48.dp) so the top-end 48.dp
+                    // delete IconButton hitbox NEVER overlaps EventPersonIdentityChip below on 1-line titles!
                     Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(accentColor)
-                    )
-                    Text(
-                        text = event.title,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = p.textMain,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = timeShort,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = p.textSubtle,
-                        maxLines = 1
-                    )
-                }
-                Text(
-                    text = event.details,
-                    fontSize = 11.5.sp,
-                    color = p.textMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    lineHeight = 15.5.sp
-                )
-                val knownRoleTag = remember(event.id, event.kind, event.title, event.details) {
-                    FaceRoles.extractRoleFromKnownEvent(event)
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (!knownRoleTag.isNullOrBlank()) {
-                        FaceRoleBadge(role = knownRoleTag)
-                    }
-                    Text(
-                        text = relAr,
-                        fontSize = 10.sp,
-                        color = p.textSubtle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (hasMedia && !selectionMode) {
-                        Text("•", fontSize = 10.sp, color = p.textSubtle)
-                        Text(
-                            text = if (isVideo) "اضغط لتشغيل الفيديو" else "اضغط لمعاينة الصورة",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isVideo) p.accentEmerald else p.accentBlue,
-                            maxLines = 1
-                        )
-                    }
-                }
-                if (pendingSuggestion != null && onApproveSuggestion != null && onDismissSuggestion != null && !selectionMode) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.08f),
-                        border = BorderStroke(0.9.dp, p.accentBlue.copy(alpha = 0.42f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 4.dp)
+                            .heightIn(min = if (!selectionMode) 32.dp else 0.dp)
+                            .padding(end = if (!selectionMode) 34.dp else 0.dp),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = "تم رصد لقطة جديدة — هل تود إضافتها لتعزيز دقة التعرف؟",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = p.textMain,
-                                lineHeight = 14.sp
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Surface(
-                                    onClick = { if (!suggestionBusy) onApproveSuggestion() },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = p.accentEmerald,
-                                    modifier = Modifier.rtlButtonShimmer(busy = suggestionBusy, shape = RoundedCornerShape(8.dp))
-                                ) {
-                                    Text(
-                                        text = if (suggestionBusy) "جاري الإضافة..." else "إضافة للتعلم",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Surface(
-                                    onClick = { if (!suggestionBusy) onDismissSuggestion() },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = p.surface2,
-                                    border = BorderStroke(1.dp, p.border)
-                                ) {
-                                    Text(
-                                        text = "تجاهل",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = p.textMuted,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
+                        Text(
+                            text = displayTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp,
+                            lineHeight = 18.sp,
+                            color = p.textMain,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
-                }
-                if ((onPromoteUnknown != null || onMergeUnknown != null || onCorrectPerson != null) && !selectionMode) {
-                    Row(
-                        modifier = Modifier
-                            .padding(top = 3.dp)
-                            .horizontalScroll(rememberScrollState()),
+
+                    // Independent Person Identity Chip (outside the event photo, clickable -> PersonProfileScreen)
+                    val identityName = if (hasIdentityChip) resolvedPersonName else null
+                    if (identityName != null) {
+                        EventPersonIdentityChip(
+                            cfg = cfg,
+                            personName = identityName,
+                            personRole = knownRoleTag,
+                            avatarUrl = matchedFace?.imageUrl,
+                            matchConfidencePct = matchPct,
+                            clickable = !selectionMode && onOpenPersonProfile != null,
+                            onClick = onOpenPersonProfile
+                        )
+                    }
+
+                    if (displayDetails.isNotBlank()) {
+                        Text(
+                            text = displayDetails,
+                            fontSize = 11.5.sp,
+                            color = p.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            lineHeight = 16.sp
+                        )
+                    }
+
+                    // Compact bottom row: relative time + compact Person Correction / Unknown pills (no "اضغط لمعاينة الصورة"!)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (onCorrectPerson != null) {
+                        if (!hasIdentityChip && !knownRoleTag.isNullOrBlank()) {
+                            FaceRoleBadge(role = knownRoleTag)
+                        }
+                        Text(
+                            text = relAr,
+                            fontSize = 10.5.sp,
+                            color = p.textSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!selectionMode && onCorrectPerson != null) {
                             Surface(
                                 onClick = onCorrectPerson,
                                 shape = RoundedCornerShape(999.dp),
-                                color = p.warnAmber.copy(alpha = if (p.isDark) 0.18f else 0.11f),
-                                border = BorderStroke(0.85.dp, p.warnAmber.copy(alpha = 0.45f))
+                                color = p.warnAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                border = BorderStroke(0.85.dp, p.warnAmber.copy(alpha = 0.42f)),
+                                shadowElevation = 0.dp,
+                                modifier = Modifier.heightIn(min = 28.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -3975,17 +4209,20 @@ private fun EventRowCard(
                                         text = "تصحيح الشخص",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = p.warnAmber
+                                        color = p.warnAmber,
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
-                        if (onPromoteUnknown != null) {
+                        if (!selectionMode && onPromoteUnknown != null) {
                             Surface(
                                 onClick = onPromoteUnknown,
                                 shape = RoundedCornerShape(999.dp),
-                                color = p.accentEmerald.copy(alpha = if (p.isDark) 0.18f else 0.11f),
-                                border = BorderStroke(0.85.dp, p.accentEmerald.copy(alpha = 0.42f))
+                                color = p.accentEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                border = BorderStroke(0.85.dp, p.accentEmerald.copy(alpha = 0.40f)),
+                                shadowElevation = 0.dp,
+                                modifier = Modifier.heightIn(min = 28.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -3997,17 +4234,20 @@ private fun EventRowCard(
                                         text = "شخص جديد",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = p.accentEmerald
+                                        color = p.accentEmerald,
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
-                        if (onMergeUnknown != null) {
+                        if (!selectionMode && onMergeUnknown != null) {
                             Surface(
                                 onClick = onMergeUnknown,
                                 shape = RoundedCornerShape(999.dp),
-                                color = p.accentBlue.copy(alpha = if (p.isDark) 0.18f else 0.11f),
-                                border = BorderStroke(0.85.dp, p.accentBlue.copy(alpha = 0.42f))
+                                color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                border = BorderStroke(0.85.dp, p.accentBlue.copy(alpha = 0.40f)),
+                                shadowElevation = 0.dp,
+                                modifier = Modifier.heightIn(min = 28.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -4016,11 +4256,67 @@ private fun EventRowCard(
                                 ) {
                                     Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(11.dp))
                                     Text(
-                                        text = "دمج مع شخص",
+                                        text = "دمج",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = p.accentBlue
+                                        color = p.accentBlue,
+                                        maxLines = 1
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    if (pendingSuggestion != null && onApproveSuggestion != null && onDismissSuggestion != null && !selectionMode) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.08f),
+                            border = BorderStroke(0.9.dp, p.accentBlue.copy(alpha = 0.42f)),
+                            shadowElevation = 0.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = "تم رصد لقطة جديدة — هل تود إضافتها لتعزيز دقة التعرف؟",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = p.textMain,
+                                    lineHeight = 14.sp
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Surface(
+                                        onClick = { if (!suggestionBusy) onApproveSuggestion() },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = p.accentEmerald,
+                                        modifier = Modifier.rtlButtonShimmer(busy = suggestionBusy, shape = RoundedCornerShape(8.dp))
+                                    ) {
+                                        Text(
+                                            text = if (suggestionBusy) "جاري الإضافة..." else "إضافة للتعلم",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { if (!suggestionBusy) onDismissSuggestion() },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = p.surface2,
+                                        border = BorderStroke(1.dp, p.border)
+                                    ) {
+                                        Text(
+                                            text = "تجاهل",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = p.textMuted,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4028,12 +4324,20 @@ private fun EventRowCard(
                 }
             }
 
+            // Accessible 48.dp delete target anchored cleanly to top-end (top-left in RTL) corner
             if (!selectionMode) {
                 IconButton(
                     onClick = onDelete,
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(48.dp)
                 ) {
-                    Icon(AppIcons.Trash, contentDescription = "حذف", tint = p.textSubtle, modifier = Modifier.size(15.dp))
+                    Icon(
+                        imageVector = AppIcons.Trash,
+                        contentDescription = "حذف الحدث",
+                        tint = p.textSubtle,
+                        modifier = Modifier.size(16.dp)
+                    )
                 }
             }
         }
@@ -4114,20 +4418,20 @@ fun RecordingsPage(
     var sortMode by remember { mutableStateOf(RecordingsSort.NEWEST) }
     var groupByDay by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
-    var showCalendarDialog by remember { mutableStateOf(false) }
-    var filtersExpanded by remember { mutableStateOf(false) }
+    val showCalendarDialogState = remember { mutableStateOf(false) }
+    val filtersExpandedState = remember { mutableStateOf(false) }
 
     // Progressive lazy window: renders 12 items initially (6 rows) and loads +12 seamlessly with bottom Shimmer
     var visibleLimit by remember { mutableIntStateOf(12) }
 
-    // Multi-selection & single/batch action state
+    // Multi-selection & single/batch action state (dialog holders never read .value in RecordingsPage -> 0 grid recompositions!)
     var selectionMode by remember { mutableStateOf(false) }
     var selectedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
     var busyActionText by remember { mutableStateOf<String?>(null) }
-    var pendingDeleteItems by remember { mutableStateOf<List<RecordingItem>>(emptyList()) }
-    var renamingItem by remember { mutableStateOf<RecordingItem?>(null) }
-    var detailsItem by remember { mutableStateOf<RecordingItem?>(null) }
-    var correctPersonRec by remember { mutableStateOf<RecordingItem?>(null) }
+    val pendingDeleteItemsState = remember { mutableStateOf<List<RecordingItem>>(emptyList()) }
+    val renamingItemState = remember { mutableStateOf<RecordingItem?>(null) }
+    val detailsItemState = remember { mutableStateOf<RecordingItem?>(null) }
+    val correctPersonRecState = remember { mutableStateOf<RecordingItem?>(null) }
 
     LaunchedEffect(initialFilter) {
         if (initialFilter != null) {
@@ -4355,7 +4659,7 @@ fun RecordingsPage(
     }
 
     fun startRename(item: RecordingItem) {
-        renamingItem = item
+        renamingItemState.value = item
     }
 
     fun runExport(items: List<RecordingItem>) {
@@ -4436,12 +4740,12 @@ fun RecordingsPage(
                 query = searchQuery,
                 onQueryChange = { searchQuery = it },
                 placeholder = "بحث في التسجيلات...",
-                filtersExpanded = filtersExpanded,
+                filtersExpandedProvider = remember { { filtersExpandedState.value } },
                 advancedFilterCount = advancedFilterCount,
-                onToggleFilters = { filtersExpanded = !filtersExpanded },
+                onToggleFilters = { filtersExpandedState.value = !filtersExpandedState.value },
                 calendarActive = calendarActive,
                 calendarBadge = if (calendarActive) RecordingsEngine.formatShortDayBadge(selectedDayKey!!, nowEpochSec) else "التقويم",
-                onOpenCalendar = { showCalendarDialog = true },
+                onOpenCalendar = { showCalendarDialogState.value = true },
                 showSelectionToggle = filteredItems.isNotEmpty() || selectionMode,
                 selectionMode = selectionMode,
                 onToggleSelection = {
@@ -4660,13 +4964,13 @@ fun RecordingsPage(
                                                 { onOpenPersonProfile(fid) }
                                             },
                                             onCorrectPerson = if (DoorRepository.usesDirectCloud(cfg)) {
-                                                { correctPersonRec = rec }
+                                                { correctPersonRecState.value = rec }
                                             } else null,
                                             onRename = { startRename(rec) },
                                             onExport = { runExport(listOf(rec)) },
                                             onShare = { runShare(listOf(rec)) },
-                                            onDetails = { detailsItem = rec },
-                                            onDelete = { pendingDeleteItems = listOf(rec) }
+                                            onDetails = { detailsItemState.value = rec },
+                                            onDelete = { pendingDeleteItemsState.value = listOf(rec) }
                                         )
                                     }
                                 }
@@ -4702,13 +5006,13 @@ fun RecordingsPage(
                                             { onOpenPersonProfile(fid) }
                                         },
                                         onCorrectPerson = if (DoorRepository.usesDirectCloud(cfg)) {
-                                            { correctPersonRec = rec }
+                                            { correctPersonRecState.value = rec }
                                         } else null,
                                         onRename = { startRename(rec) },
                                         onExport = { runExport(listOf(rec)) },
                                         onShare = { runShare(listOf(rec)) },
-                                        onDetails = { detailsItem = rec },
-                                        onDelete = { pendingDeleteItems = listOf(rec) }
+                                        onDetails = { detailsItemState.value = rec },
+                                        onDelete = { pendingDeleteItemsState.value = listOf(rec) }
                                     )
                                 }
                             }
@@ -4728,7 +5032,7 @@ fun RecordingsPage(
                 }
             }
             LibraryAdvancedFilterTray(
-                expanded = filtersExpanded,
+                expandedProvider = remember { { filtersExpandedState.value } },
                 sortOptions = RECORDINGS_SORT_OPTIONS,
                 selectedSort = sortMode,
                 onSelectSort = { sortMode = it },
@@ -4743,7 +5047,7 @@ fun RecordingsPage(
                 onToggleGroupByDay = { groupByDay = it },
                 hasAnyActiveFilter = hasActiveFilters,
                 onResetAll = ::resetAllRecordingsFilters,
-                onDismiss = { filtersExpanded = false },
+                onDismiss = { filtersExpandedState.value = false },
                 modifier = Modifier.zIndex(4f)
             )
             }
@@ -4819,14 +5123,16 @@ fun RecordingsPage(
                 busy = isRecBusy && busyActionText?.contains("حذف") == true,
                 tint = p.dangerRed,
                 danger = true,
-                onClick = { pendingDeleteItems = selectedItemsList },
+                onClick = { pendingDeleteItemsState.value = selectedItemsList },
                 modifier = Modifier.weight(1.15f)
             )
         }
     }
 
+    // Isolated DialogOverlayScope: opening/closing Calendar, Rename, Delete, Details, or Correct NEVER recomposes RecordingsPage!
+    DialogOverlayScope {
     // ==================== ARABIC MONTHLY CALENDAR DIALOG ====================
-    if (showCalendarDialog) {
+    if (showCalendarDialogState.value) {
         ArabicMonthCalendarDialog(
             dayCounts = dayCounts,
             selectedDayKey = selectedDayKey,
@@ -4835,33 +5141,34 @@ fun RecordingsPage(
             onSelectDay = { key ->
                 selectedDayKey = key
                 dateRange = DateRangeFilter.SPECIFIC_DAY
-                showCalendarDialog = false
+                showCalendarDialogState.value = false
             },
             onClearDay = {
                 selectedDayKey = null
                 dateRange = DateRangeFilter.ALL
-                showCalendarDialog = false
+                showCalendarDialogState.value = false
             },
-            onDismiss = { showCalendarDialog = false }
+            onDismiss = { showCalendarDialogState.value = false }
         )
     }
 
     // ==================== ISOLATED RENAME DIALOG (0 grid recompositions while typing!) ====================
-    renamingItem?.let { target ->
+    renamingItemState.value?.let { target ->
         RecordingRenameDialog(
             target = target,
-            onDismiss = { renamingItem = null },
+            onDismiss = { renamingItemState.value = null },
             onToast = onToast,
             onRenamed = {
-                renamingItem = null
+                renamingItemState.value = null
                 onRefresh()
             }
         )
     }
 
     // ==================== SAFETY CONFIRMATION DIALOG BEFORE DELETE ====================
-    if (pendingDeleteItems.isNotEmpty()) {
-        val targets = pendingDeleteItems
+    val pendingDelRecs = pendingDeleteItemsState.value
+    if (pendingDelRecs.isNotEmpty()) {
+        val targets = pendingDelRecs
         val isBatch = targets.size > 1
         val vCount = targets.count { it.kind == "video" }
         val pCount = targets.size - vCount
@@ -4878,7 +5185,7 @@ fun RecordingsPage(
             isDanger = true,
             confirmBusy = deletingRecNow,
             bodyText = bodyMsg,
-            onDismiss = { if (!deletingRecNow) pendingDeleteItems = emptyList() },
+            onDismiss = { if (!deletingRecNow) pendingDeleteItemsState.value = emptyList() },
             confirmLabel = if (deletingRecNow) "جاري الحذف..." else if (isBatch) "نعم، احذف الكل" else "نعم، احذف",
             onConfirm = {
                 if (deletingRecNow) return@SmartActionDialog
@@ -4898,7 +5205,7 @@ fun RecordingsPage(
                                 else -> "تم حذف $okCnt وتعذر حذف $failCnt"
                             }
                         )
-                        pendingDeleteItems = emptyList()
+                        pendingDeleteItemsState.value = emptyList()
                         onRefresh()
                     } finally {
                         deletingRecNow = false
@@ -4910,7 +5217,7 @@ fun RecordingsPage(
     }
 
     // ==================== FILE DETAILS DIALOG ====================
-    detailsItem?.let { item ->
+    detailsItemState.value?.let { item ->
         val ep = TimeFormatters.resolveEpochSec(item.modifiedUnix, item.modifiedAt)
         val full12 = TimeFormatters.format12HourFull(item.modifiedAt, ep)
         val relAr = TimeFormatters.formatArabicRelativeTime(ep, nowEpochSec)
@@ -4919,10 +5226,10 @@ fun RecordingsPage(
             title = "تفاصيل اللقطة",
             icon = if (isVid) AppIcons.Video else AppIcons.Image,
             iconTint = if (isVid) p.accentEmerald else p.accentBlue,
-            onDismiss = { detailsItem = null },
+            onDismiss = { detailsItemState.value = null },
             confirmLabel = "إغلاق",
             dismissLabel = null,
-            onConfirm = { detailsItem = null }
+            onConfirm = { detailsItemState.value = null }
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 DetailKvRow("الاسم:", RecordingsEngine.displayTitleFor(item))
@@ -4937,7 +5244,7 @@ fun RecordingsPage(
     }
 
     // Unified Active Correction Learning Dialog from RecordingsPage DropdownMenu
-    correctPersonRec?.let { targetRec ->
+    correctPersonRecState.value?.let { targetRec ->
         val curFace = targetRec.faceId?.let { facesById[it] }
         val isVid = targetRec.kind == "video"
         CorrectPersonAttributionDialog(
@@ -4951,14 +5258,15 @@ fun RecordingsPage(
             eventId = null,
             snapshotUrl = if (!isVid) targetRec.url else null,
             videoUrl = if (isVid) targetRec.url else null,
-            onDismiss = { correctPersonRec = null },
+            onDismiss = { correctPersonRecState.value = null },
             onCorrected = { res ->
-                correctPersonRec = null
+                correctPersonRecState.value = null
                 onToast(res.message)
                 onRefresh()
             },
             onError = { msg -> onToast(msg) }
         )
+    }
     }
 }
 
@@ -5041,7 +5349,6 @@ private fun RecordingGridCard(
     val relBucket = nowEpochSec / 60L
     val relPart = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
     val sizeStr = remember(rec.sizeBytes) { RecordingsEngine.formatSize(rec.sizeBytes) }
-    var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(15.dp),
@@ -5180,69 +5487,16 @@ private fun RecordingGridCard(
                         modifier = Modifier.weight(1f)
                     )
                     if (!selectionMode) {
-                        Box {
-                            IconButton(
-                                onClick = { menuExpanded = true },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(AppIcons.MoreVertical, contentDescription = "خيارات", tint = p.textMuted, modifier = Modifier.size(15.dp))
-                            }
-                            if (menuExpanded) {
-                                DropdownMenu(
-                                    expanded = true,
-                                    onDismissRequest = { menuExpanded = false },
-                                    containerColor = p.surface
-                                ) {
-                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                                        Column {
-                                            if (onOpenPersonProfile != null && !(linkedFace?.name ?: rec.personName).isNullOrBlank()) {
-                                                DropdownMenuItem(
-                                                    text = { Text("الملف الشخصي (${linkedFace?.name ?: rec.personName})", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald) },
-                                                    leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
-                                                    onClick = { menuExpanded = false; onOpenPersonProfile() }
-                                                )
-                                            }
-                                            if (onCorrectPerson != null) {
-                                                DropdownMenuItem(
-                                                    text = { Text("تصحيح الشخص", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.warnAmber) },
-                                                    leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(16.dp)) },
-                                                    onClick = { menuExpanded = false; onCorrectPerson() }
-                                                )
-                                            }
-                                            if ((onOpenPersonProfile != null && !(linkedFace?.name ?: rec.personName).isNullOrBlank()) || onCorrectPerson != null) {
-                                                HorizontalDivider(color = p.border)
-                                            }
-                                            DropdownMenuItem(
-                                                text = { Text("إعادة تسمية", fontSize = 12.5.sp, color = p.textMain) },
-                                                leadingIcon = { Icon(AppIcons.Edit, contentDescription = null, tint = p.textMain, modifier = Modifier.size(16.dp)) },
-                                                onClick = { menuExpanded = false; onRename() }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("حفظ في المعرض", fontSize = 12.5.sp, color = p.textMain) },
-                                                leadingIcon = { Icon(AppIcons.Save, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
-                                                onClick = { menuExpanded = false; onExport() }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("مشاركة", fontSize = 12.5.sp, color = p.textMain) },
-                                                leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(16.dp)) },
-                                                onClick = { menuExpanded = false; onShare() }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("تفاصيل الملف", fontSize = 12.5.sp, color = p.textMain) },
-                                                leadingIcon = { Icon(AppIcons.Info, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp)) },
-                                                onClick = { menuExpanded = false; onDetails() }
-                                            )
-                                            HorizontalDivider(color = p.border)
-                                            DropdownMenuItem(
-                                                text = { Text("حذف", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.dangerRed) },
-                                                leadingIcon = { Icon(AppIcons.Trash, contentDescription = null, tint = p.dangerRed, modifier = Modifier.size(16.dp)) },
-                                                onClick = { menuExpanded = false; onDelete() }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        RecordingCardOverflowMenu(
+                            personName = (linkedFace?.name ?: rec.personName)?.takeIf { it.isNotBlank() },
+                            onOpenPersonProfile = onOpenPersonProfile,
+                            onCorrectPerson = onCorrectPerson,
+                            onRename = onRename,
+                            onExport = onExport,
+                            onShare = onShare,
+                            onDetails = onDetails,
+                            onDelete = onDelete
+                        )
                     }
                 }
                 Row(
@@ -5258,6 +5512,85 @@ private fun RecordingGridCard(
                     )
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Text(sizeStr, fontSize = 10.sp, color = p.textSubtle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Narrow-scope overflow menu isolating `menuExpanded` so opening DropdownMenu NEVER recomposes RecordingGridCard or MediaThumbnail! */
+@Composable
+private fun RecordingCardOverflowMenu(
+    personName: String?,
+    onOpenPersonProfile: (() -> Unit)?,
+    onCorrectPerson: (() -> Unit)?,
+    onRename: () -> Unit,
+    onExport: () -> Unit,
+    onShare: () -> Unit,
+    onDetails: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { menuExpanded = true },
+            modifier = Modifier.size(24.dp)
+        ) {
+            Icon(AppIcons.MoreVertical, contentDescription = "خيارات", tint = p.textMuted, modifier = Modifier.size(15.dp))
+        }
+        if (menuExpanded) {
+            DropdownMenu(
+                expanded = true,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = p.surface
+            ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Column {
+                        if (onOpenPersonProfile != null && personName != null) {
+                            DropdownMenuItem(
+                                text = { Text("الملف الشخصي ($personName)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald) },
+                                leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
+                                onClick = { menuExpanded = false; onOpenPersonProfile() }
+                            )
+                        }
+                        if (onCorrectPerson != null) {
+                            DropdownMenuItem(
+                                text = { Text("تصحيح الشخص", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.warnAmber) },
+                                leadingIcon = { Icon(AppIcons.FaceScan, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(16.dp)) },
+                                onClick = { menuExpanded = false; onCorrectPerson() }
+                            )
+                        }
+                        if ((onOpenPersonProfile != null && personName != null) || onCorrectPerson != null) {
+                            HorizontalDivider(color = p.border)
+                        }
+                        DropdownMenuItem(
+                            text = { Text("إعادة تسمية", fontSize = 12.5.sp, color = p.textMain) },
+                            leadingIcon = { Icon(AppIcons.Edit, contentDescription = null, tint = p.textMain, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onRename() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("حفظ في المعرض", fontSize = 12.5.sp, color = p.textMain) },
+                            leadingIcon = { Icon(AppIcons.Save, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onExport() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("مشاركة", fontSize = 12.5.sp, color = p.textMain) },
+                            leadingIcon = { Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onShare() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("تفاصيل الملف", fontSize = 12.5.sp, color = p.textMain) },
+                            leadingIcon = { Icon(AppIcons.Info, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onDetails() }
+                        )
+                        HorizontalDivider(color = p.border)
+                        DropdownMenuItem(
+                            text = { Text("حذف", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = p.dangerRed) },
+                            leadingIcon = { Icon(AppIcons.Trash, contentDescription = null, tint = p.dangerRed, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onDelete() }
+                        )
                     }
                 }
             }
@@ -6725,7 +7058,7 @@ fun FacesPage(
                     enabled = !addBusy
                 )
                 Text(
-                    text = "يمكنك اختيار صورة واحدة أو عدة صور بوضعيات وإضاءات مختلفة في نقرة واحدة بلا حد أقصى للعينات لرفع دقة التعرف.",
+                    text = "اختر صورة أو عدة صور بزوايا مختلفة لرفع دقة التعرف.",
                     fontSize = 11.sp,
                     color = p.textSubtle,
                     lineHeight = 16.sp
@@ -6934,7 +7267,7 @@ fun FacesPage(
 
                 if (!transferTabIsImport) {
                     Text(
-                        text = "يتم ضغط وتشفير جميع الوجوه (${faces.size}) وزواياها ($totalSamplesCount عينة) محلياً بتشفير AES-256-GCM قبل النقل.",
+                        text = "يتم حفظ الوجوه (${faces.size}) مشفّرة برمز الحماية قبل النقل.",
                         fontSize = 11.sp,
                         color = p.textSubtle,
                         lineHeight = 16.sp
@@ -8021,6 +8354,7 @@ internal fun SettingsPage(
     var bgHeadlessAi by remember(cfg.backgroundHeadlessAiEnabled) { mutableStateOf(cfg.backgroundHeadlessAiEnabled) }
     var bgHeadlessCell by remember(cfg.backgroundHeadlessAllowCellular) { mutableStateOf(cfg.backgroundHeadlessAllowCellular) }
     var bgHeadlessPvOnly by remember(cfg.backgroundHeadlessPeopleVehiclesOnly) { mutableStateOf(cfg.backgroundHeadlessPeopleVehiclesOnly) }
+    var saveSilentShadows by remember(cfg.saveSilentShadowEvents) { mutableStateOf(cfg.saveSilentShadowEvents) }
     var bgHeadlessMinBat by remember(cfg.backgroundHeadlessMinBatteryPct) { mutableStateOf(cfg.backgroundHeadlessMinBatteryPct) }
     var testingBgBurst by remember { mutableStateOf(false) }
     var lastManualTestMsg by remember { mutableStateOf<String?>(null) }
@@ -8154,6 +8488,7 @@ internal fun SettingsPage(
         backgroundHeadlessAiEnabled = bgHeadlessAi,
         backgroundHeadlessAllowCellular = bgHeadlessCell,
         backgroundHeadlessPeopleVehiclesOnly = bgHeadlessPvOnly,
+        saveSilentShadowEvents = saveSilentShadows,
         backgroundHeadlessMinBatteryPct = bgHeadlessMinBat,
         disableAnimations = disableAnimations,
         autoCheckUpdates = autoCheckUpdates,
@@ -8391,11 +8726,11 @@ internal fun SettingsPage(
                         SettingsSectionCard(
                             icon = AppIcons.Bell,
                             title = "التنبيهات والمراقبة",
-                            subtitle = "إشعارات مصوّرة ذكية في شريط الحالة حسب نوع الحدث"
+                            subtitle = "إشعارات مصوّرة حسب نوع الحدث"
                         ) {
                             SettingSwitchRow(
                                 title = "تفعيل الإشعارات الذكية",
-                                subtitle = "استلام تنبيهات فورية في شريط الحالة للأشخاص والأمان والجرس",
+                                subtitle = "تنبيهات فورية للأشخاص والأمان والجرس",
                                 checked = alertsOn,
                                 onCheckedChange = { alertsOn = it; onSaveLocal(buildCurrentCfg().copy(alertsEnabled = it), true) }
                             )
@@ -8403,35 +8738,35 @@ internal fun SettingsPage(
                                 HorizontalDivider(color = p.border.copy(alpha = 0.5f))
                                 SettingSwitchRow(
                                     title = "عرض الصور داخل الإشعار",
-                                    subtitle = "إرفاق لقطة الحدث أو الشخص مباشرة في شريط الحالة",
+                                    subtitle = "إرفاق صورة الحدث داخل الإشعار",
                                     checked = notifyPhotos,
                                     onCheckedChange = { notifyPhotos = it; onSaveLocal(buildCurrentCfg().copy(notifyShowPhotos = it), true) }
                                 )
                                 HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                 SettingSwitchRow(
                                     title = "التعرف على الأشخاص والوجوه",
-                                    subtitle = "إظهار اسم الشخص المعروف أو وسم «مجهول» للزوار الجدد",
+                                    subtitle = "إظهار اسم المعروف أو وسم «مجهول»",
                                     checked = notifyPeople,
                                     onCheckedChange = { notifyPeople = it; onSaveLocal(buildCurrentCfg().copy(notifyPeopleFaces = it), true) }
                                 )
                                 HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                 SettingSwitchRow(
                                     title = "الحركة والتلاعب والوقوف المشبوه",
-                                    subtitle = "رصد الحركة، تغطية العدسة، الوقوف المطوّل، والإنذار الليلي",
+                                    subtitle = "تنبيهات الحركة والتلاعب والإنذار الليلي",
                                     checked = notifySecurity,
                                     onCheckedChange = { notifySecurity = it; onSaveLocal(buildCurrentCfg().copy(notifyMotionAndSecurity = it), true) }
                                 )
                                 HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                 SettingSwitchRow(
                                     title = "بداية ونهاية المراقبة الليلية",
-                                    subtitle = "إشعار هادئ عند بدء وانتهاء فترة الحماية الليلية تلقائياً",
+                                    subtitle = "إشعار هادئ عند بدء وانتهاء الحماية الليلية",
                                     checked = notifyNight,
                                     onCheckedChange = { notifyNight = it; onSaveLocal(buildCurrentCfg().copy(notifyNightWatch = it), true) }
                                 )
                                 HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                 SettingSwitchRow(
                                     title = "الصور والفيديوهات المجدولة",
-                                    subtitle = "إشعار مصوّر عند التقاط صورة مجدولة أو حفظ فيديو مجدول",
+                                    subtitle = "إشعار عند حفظ لقطة أو فيديو مجدول",
                                     checked = notifyScheduled,
                                     onCheckedChange = { notifyScheduled = it; onSaveLocal(buildCurrentCfg().copy(notifyScheduledCaptures = it), true) }
                                 )
@@ -8446,7 +8781,7 @@ internal fun SettingsPage(
                                     ) {
                                         Icon(AppIcons.Sparkles, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(16.dp))
                                         Text(
-                                            text = "التعرف الذكي في الخلفية (بدون كمبيوتر)",
+                                            text = "التعرف الذكي في الخلفية",
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = p.textMain
@@ -8481,11 +8816,11 @@ internal fun SettingsPage(
                                             )
                                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                                 Text(
-                                                    text = if (bgHeadlessAi && cloudPoll > 0) burstStatus.lastOutcomeLabel else "متوقف — الكاميرا في وضع الخمول التام",
+                                                    text = if (bgHeadlessAi && cloudPoll > 0) burstStatus.lastOutcomeLabel else "متوقف — الكاميرا في وضع الخمول",
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = p.textMain,
-                                                    maxLines = 2,
+                                                    maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
@@ -8493,14 +8828,14 @@ internal fun SettingsPage(
                                                         if (burstStatus.lastPollSummary.isNotBlank()) {
                                                             "${burstStatus.lastPollSummary} • فحص اليوم: ${burstStatus.totalBurstsToday}"
                                                         } else {
-                                                            "فحص اليوم: ${burstStatus.totalBurstsToday} • الكاميرا حرة >98% من الوقت"
+                                                            "فحص اليوم: ${burstStatus.totalBurstsToday}"
                                                         }
                                                     } else {
-                                                        "يفتح جلسة صامتة 5–8ث فقط عند الحركة أو الجرس ويغلقها فوراً"
+                                                        "يفحص عند الحركة أو الجرس ويغلق الكاميرا فوراً"
                                                     },
                                                     fontSize = 10.sp,
                                                     color = p.textSubtle,
-                                                    maxLines = 2,
+                                                    maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
@@ -8509,7 +8844,7 @@ internal fun SettingsPage(
 
                                     SettingSwitchRow(
                                         title = "تفعيل التعرف التلقائي بالخلفية",
-                                        subtitle = "0 جلسات خاملة — عند الجرس أو الحركة يفتح بثاً صامتاً 5–8ث (وحتى 20ث للمجهولين) ثم يحرر الكاميرا فوراً",
+                                        subtitle = "فحص سريع عند الجرس أو الحركة ثم إغلاق الكاميرا تلقائياً",
                                         checked = bgHeadlessAi,
                                         onCheckedChange = { enabled ->
                                             bgHeadlessAi = enabled
@@ -8535,17 +8870,29 @@ internal fun SettingsPage(
                                         HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                         SettingSwitchRow(
                                             title = "إشعارات الأشخاص والمركبات فقط",
-                                            subtitle = "ينبّهك عند رصد شخص معروف أو مجهول أو سيارة، ويكتم إشعارات الظلال تلقائياً مع حفظها بصمت في السجل",
+                                            subtitle = "تنبيه للأشخاص والمركبات فقط مع كتم الظلال",
                                             checked = bgHeadlessPvOnly,
                                             onCheckedChange = {
                                                 bgHeadlessPvOnly = it
                                                 onSaveLocal(buildCurrentCfg().copy(backgroundHeadlessPeopleVehiclesOnly = it), true)
                                             }
                                         )
+                                        if (bgHeadlessPvOnly) {
+                                            HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                            SettingSwitchRow(
+                                                title = "حفظ أحداث الحركة الخفيفة في السجل",
+                                                subtitle = "معطّل افتراضياً لتوفير المساحة ومنع التكرار",
+                                                checked = saveSilentShadows,
+                                                onCheckedChange = {
+                                                    saveSilentShadows = it
+                                                    onSaveLocal(buildCurrentCfg().copy(saveSilentShadowEvents = it), true)
+                                                }
+                                            )
+                                        }
                                         HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                         SettingSwitchRow(
-                                            title = "العمل على Wi-Fi وبيانات الجوال (4G/5G)",
-                                            subtitle = "مفعّل افتراضياً للعمل خارج المنزل (~1.5 MB لكل نبضة فحص)",
+                                            title = "العمل على Wi-Fi وبيانات الجوال",
+                                            subtitle = "يعمل خارج المنزل عبر بيانات الهاتف",
                                             checked = bgHeadlessCell,
                                             onCheckedChange = {
                                                 bgHeadlessCell = it
@@ -8595,16 +8942,16 @@ internal fun SettingsPage(
                                                 ) {
                                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                         Text(
-                                                            "المنبه الدقيق للشاشة المغلقة (مستقل 100%)",
+                                                            "المنبه الدقيق للشاشة المغلقة",
                                                             fontSize = 11.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = p.textMain
                                                         )
                                                         Text(
                                                             if (exactAlarmGranted) {
-                                                                "مفعّل — يوقظ الفحص السحابي بدقة كل 15ث حتى مع قفل الشاشة دون الحاجة لأي تطبيق خارجي"
+                                                                "مفعّل — يضمن وصول التنبيهات بدقة عند قفل الشاشة"
                                                             } else {
-                                                                "مطلوب في Android 12–15 لإيقاظ الفحص السحابي كل 15ث بدقة والشاشة مغلقة"
+                                                                "مطلوب لوصول التنبيهات بدقة عند قفل الشاشة"
                                                             },
                                                             fontSize = 10.sp,
                                                             color = p.textMuted,
@@ -9353,12 +9700,12 @@ internal fun SettingsPage(
 
                         SettingsSectionCard(
                             icon = AppIcons.Zap,
-                            title = "توفير الطاقة والشبكة الذكية",
-                            subtitle = "حماية الكاميرا من الحرارة وتحسين استقرار بث الجوال"
+                            title = "توفير الطاقة والشبكة",
+                            subtitle = "حماية الكاميرا من الحرارة وتحسين ثبات البث"
                         ) {
                             SettingSwitchRow(
                                 title = "وضع توفير البطارية والطاقة",
-                                subtitle = "يخفّض معدل فحص الذكاء الاصطناعي أثناء سكون المشهد لتقليل الحرارة والبطارية",
+                                subtitle = "يقلل الفحص أثناء السكون لحماية البطارية والحرارة",
                                 checked = powerSave,
                                 onCheckedChange = {
                                     powerSave = it
@@ -9367,8 +9714,8 @@ internal fun SettingsPage(
                             )
                             HorizontalDivider(color = p.border.copy(alpha = 0.5f))
                             SettingSwitchRow(
-                                title = "وضع الشبكة المحسّن (4G / Relay)",
-                                subtitle = "يستخدم مسار الترحيل المباشر لتجاوز قيود شبكات الجوال البطيئة",
+                                title = "تحسين الاتصال على بيانات الجوال",
+                                subtitle = "مسار بديل لثبات البث عند ضعف شبكة الجوال",
                                 checked = preferRelay,
                                 onCheckedChange = {
                                     preferRelay = it
@@ -9383,7 +9730,7 @@ internal fun SettingsPage(
                                 color = p.textMain
                             )
                             Text(
-                                "يفصل جلسة الكاميرا تلقائياً بعد المدة المختارة لمنع السخونة واستهلاك البطارية",
+                                "يغلق البث تلقائياً لحماية الكاميرا والبطارية",
                                 fontSize = 11.sp,
                                 color = p.textMuted,
                                 lineHeight = 16.sp
@@ -9596,11 +9943,11 @@ internal fun SettingsPage(
                         SettingsSectionCard(
                             icon = AppIcons.Zap,
                             title = "الحركة والأنيميشن",
-                            subtitle = "التحكم في النوابض الفيزيائية وتأثيرات الانتقال"
+                            subtitle = "التحكم في سرعة وتأثيرات الانتقال"
                         ) {
                             SettingSwitchRow(
                                 title = "إيقاف الأنيميشن",
-                                subtitle = "تبديل كامل التطبيق إلى حركة فورية بدون نوابض أو وميض تحميل لتسريع الاستجابة",
+                                subtitle = "حركة فورية بدون تأثيرات لتسريع الاستجابة",
                                 checked = disableAnimations,
                                 onCheckedChange = {
                                     disableAnimations = it

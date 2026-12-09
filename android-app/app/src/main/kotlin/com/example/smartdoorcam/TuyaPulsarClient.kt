@@ -734,9 +734,9 @@ object TuyaPulsarClient {
                             connectedSinceMs = 0L,
                             reconnectAttempt = attempt + 1,
                             lastMessageAr = if (serviceUnavailable) {
-                                "خدمة الرسائل الفورية غير مفعّلة في Tuya IoT — يعمل الفحص التلقائي الاحتياطي"
+                                "الاستقبال الفوري غير مفعّل — يعمل الفحص الاحتياطي"
                             } else {
-                                "تعذر بدء الاتصال الفوري — يعمل الفحص الاحتياطي"
+                                "تعذر الاتصال الفوري — يعمل الفحص الاحتياطي"
                             }
                         )
                     }
@@ -752,7 +752,7 @@ object TuyaPulsarClient {
                         endpointHost = spec.host,
                         connectedSinceMs = nowConnected,
                         reconnectAttempt = 0,
-                        lastMessageAr = "متصل فورياً (${spec.host}) • استجابة خلال 1–2 ثانية"
+                        lastMessageAr = "متصل فورياً • استجابة خلال ثانيتين"
                     )
                 }
 

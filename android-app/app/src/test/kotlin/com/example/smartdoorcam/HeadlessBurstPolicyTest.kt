@@ -277,4 +277,80 @@ class HeadlessBurstPolicyTest {
         // Strictly newer event after persisted timestamp -> MUST fire!
         assertTrue(HeadlessBurstPolicy.shouldFireTriggerOnPoll(persistedLastTs = now - 10_000L, incomingTs = now - 2_000L, nowMs = now))
     }
+
+    @Test
+    fun cellularDataBudgetEnforcesLongerCooldownHourlyMotionCapShortWindowsAndSkipsRedundantFollowUp() {
+        val t0 = 9_000_000L
+
+        // 1) Cellular motion cooldown is 120s (75s blocked on 4G/5G, allowed on Wi-Fi!)
+        assertEquals(
+            BurstSkipReason.COOLDOWN_ACTIVE,
+            HeadlessBurstPolicy.evaluatePreFlight(
+                enabled = true, onDeviceAiEnabled = true, trigger = BurstTriggerKind.MOTION,
+                hasActiveSession = false, foregroundLiveRequested = false, cameraRebooting = false,
+                guardCoolingDown = false, isOnline = true, isCellular = true, allowCellular = true,
+                batteryPct = 80, isCharging = false, minBatteryPct = 15,
+                nowMs = t0 + 75_000L, lastBurstEndMs = t0, recentCellularMotionBurstsLastHour = 1
+            )
+        )
+        assertEquals(
+            BurstSkipReason.NONE,
+            HeadlessBurstPolicy.evaluatePreFlight(
+                enabled = true, onDeviceAiEnabled = true, trigger = BurstTriggerKind.MOTION,
+                hasActiveSession = false, foregroundLiveRequested = false, cameraRebooting = false,
+                guardCoolingDown = false, isOnline = true, isCellular = false, allowCellular = true,
+                batteryPct = 80, isCharging = false, minBatteryPct = 15,
+                nowMs = t0 + 75_000L, lastBurstEndMs = t0, recentCellularMotionBurstsLastHour = 6
+            )
+        )
+
+        // 2) Cellular hourly cap (6/hr) blocks 7th MOTION burst, NEVER blocks DOORBELL!
+        assertEquals(
+            BurstSkipReason.CELLULAR_BUDGET_EXCEEDED,
+            HeadlessBurstPolicy.evaluatePreFlight(
+                enabled = true, onDeviceAiEnabled = true, trigger = BurstTriggerKind.MOTION,
+                hasActiveSession = false, foregroundLiveRequested = false, cameraRebooting = false,
+                guardCoolingDown = false, isOnline = true, isCellular = true, allowCellular = true,
+                batteryPct = 80, isCharging = false, minBatteryPct = 15,
+                nowMs = t0 + 180_000L, lastBurstEndMs = t0,
+                recentCellularMotionBurstsLastHour = HeadlessBurstPolicy.CELLULAR_HOURLY_MOTION_CAP
+            )
+        )
+        assertEquals(
+            BurstSkipReason.NONE,
+            HeadlessBurstPolicy.evaluatePreFlight(
+                enabled = true, onDeviceAiEnabled = true, trigger = BurstTriggerKind.DOORBELL,
+                hasActiveSession = false, foregroundLiveRequested = false, cameraRebooting = false,
+                guardCoolingDown = false, isOnline = true, isCellular = true, allowCellular = true,
+                batteryPct = 80, isCharging = false, minBatteryPct = 15,
+                nowMs = t0 + 180_000L, lastBurstEndMs = t0,
+                recentCellularMotionBurstsLastHour = HeadlessBurstPolicy.CELLULAR_HOURLY_MOTION_CAP + 5
+            )
+        )
+
+        // 3) Cellular windows cap normal at 5s and extended at 10s (halving 4G/5G video transfer!)
+        assertEquals(
+            HeadlessBurstAction.STOP_NORMAL_TIMEOUT,
+            HeadlessBurstPolicy.evaluateWindow(
+                elapsedSinceBurstStartMs = 7_000L, elapsedSinceFirstFrameMs = 5_100L,
+                preemptRequested = false, knownConfirmedFrames = 0, bestKnownSharpness = 0f,
+                unknownConfirmed = false, suspiciousActive = false, nightWatchActive = false,
+                isCellular = true
+            )
+        )
+        assertEquals(
+            HeadlessBurstAction.STOP_EXTENDED_TIMEOUT,
+            HeadlessBurstPolicy.evaluateWindow(
+                elapsedSinceBurstStartMs = 12_000L, elapsedSinceFirstFrameMs = 10_200L,
+                preemptRequested = false, knownConfirmedFrames = 0, bestKnownSharpness = 0f,
+                unknownConfirmed = true, suspiciousActive = false, nightWatchActive = false,
+                isCellular = true
+            )
+        )
+
+        // 4) Follow-up burst after instant alarm snapshot skips daytime 4G/5G while allowing Wi-Fi & Night Watch
+        assertFalse(HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(isCellular = true, allowCellular = true, isNight = false))
+        assertTrue(HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(isCellular = true, allowCellular = true, isNight = true))
+        assertTrue(HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(isCellular = false, allowCellular = false, isNight = false))
+    }
 }

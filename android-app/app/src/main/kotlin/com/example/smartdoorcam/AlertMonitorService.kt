@@ -611,10 +611,10 @@ class AlertMonitorService : Service() {
         )
     }
 
-    private enum class InstantMotionResult {
-        HANDLED_DONE,
-        SAVED_NEEDS_OPTIONAL_BURST,
-        UNUSABLE_FALLBACK
+    private sealed class InstantMotionResult {
+        data object HandledDone : InstantMotionResult()
+        data class SavedNeedsOptionalBurst(val isNightIr: Boolean) : InstantMotionResult()
+        data object UnusableFallback : InstantMotionResult()
     }
 
     private fun dispatchMotionTrigger(
@@ -653,12 +653,18 @@ class AlertMonitorService : Service() {
         }.getOrNull()
 
         if (instantSnap != null) {
-            when (handleInstantMotionSnapshot(cfg, instantSnap)) {
-                InstantMotionResult.HANDLED_DONE -> return
-                InstantMotionResult.SAVED_NEEDS_OPTIONAL_BURST -> {
-                    // Exact-moment photo is already preserved in Events; optionally run a brief headless check
-                    // without saving a duplicate late empty frame if the visitor already left.
-                    if (cfg.backgroundHeadlessAiEnabled && cfg.onDeviceAiEnabled) {
+            val isCell = NetworkStateMonitor.currentKind(applicationContext) == NetworkKind.CELLULAR
+            when (val instantRes = handleInstantMotionSnapshot(cfg, instantSnap, isCellular = isCell)) {
+                InstantMotionResult.HandledDone -> return
+                is InstantMotionResult.SavedNeedsOptionalBurst -> {
+                    // Exact-moment photo is already preserved in Events; on metered 4G/5G daytime motion skip expensive
+                    // WebRTC follow-up burst to preserve mobile data budget, while allowing Wi-Fi & Night-IR follow-up checks!
+                    val allowFollowUp = HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(
+                        isCellular = isCell,
+                        allowCellular = cfg.backgroundHeadlessAllowCellular,
+                        isNight = instantRes.isNightIr
+                    )
+                    if (cfg.backgroundHeadlessAiEnabled && cfg.onDeviceAiEnabled && allowFollowUp) {
                         HeadlessBurstCoordinator.runBurstSync(
                             ctx = applicationContext,
                             cfg = cfg,
@@ -670,7 +676,7 @@ class AlertMonitorService : Service() {
                     }
                     return
                 }
-                InstantMotionResult.UNUSABLE_FALLBACK -> {
+                InstantMotionResult.UnusableFallback -> {
                     // Blank/corrupt instant snapshot -> fall through identically to instantSnap == null
                 }
             }
@@ -702,7 +708,8 @@ class AlertMonitorService : Service() {
      */
     private fun handleInstantMotionSnapshot(
         cfg: ServerConfig,
-        snap: InstantSnapshotResult
+        snap: InstantSnapshotResult,
+        isCellular: Boolean
     ): InstantMotionResult {
         val jpeg = snap.jpegBytes
         val analysis = if (cfg.onDeviceAiEnabled) {
@@ -714,8 +721,9 @@ class AlertMonitorService : Service() {
         } else {
             analysis.blankFrame to analysis.isNightWatchActive
         }
-        if (blankAndNight.first) return InstantMotionResult.UNUSABLE_FALLBACK
+        if (blankAndNight.first) return InstantMotionResult.UnusableFallback
         val isNight = blankAndNight.second
+        val isNightIr = analysis?.isNightIr == true || isNight
 
         // 1. Known face recognized directly on the exact-moment hardware snapshot!
         val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
@@ -751,7 +759,7 @@ class AlertMonitorService : Service() {
                 cfgOverride = cfg
             )
             HeadlessBurstCoordinator.recordInstantAlarmOutcome("تم التعرف على $name", snap.elapsedMs)
-            return InstantMotionResult.HANDLED_DONE
+            return InstantMotionResult.HandledDone
         }
 
         // 2. Unknown face detected on the exact-moment hardware snapshot!
@@ -761,21 +769,23 @@ class AlertMonitorService : Service() {
             val title = if (isNight) "تنبيه ليلي: شخص مجهول أمام الباب" else "شخص مجهول أمام الباب"
             val details = if (isNight) "رُصد وجه غير مسجل خلال المراقبة الليلية (لقطة فورية)" else "تم رصد وجه غير مسجل أمام الباب (لقطة فورية)"
             val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(applicationContext, jpeg, if (isNight) "night" else "unknown")
-            LocalMediaStore.pushEvent(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
-            SmartNotificationCenter.dispatch(
-                ctx = applicationContext,
-                payload = NotificationEventPayload(
-                    kind = kind,
-                    severity = sev,
-                    title = title,
-                    details = details,
-                    snapshotUrl = snapUrl,
-                    inlineJpegBytes = jpeg
-                ),
-                cfgOverride = cfg
-            )
+            val pushRes = LocalMediaStore.pushEventDetailed(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
+            if (!pushRes.suppressed) {
+                SmartNotificationCenter.dispatch(
+                    ctx = applicationContext,
+                    payload = NotificationEventPayload(
+                        kind = kind,
+                        severity = sev,
+                        title = title,
+                        details = details,
+                        snapshotUrl = snapUrl,
+                        inlineJpegBytes = jpeg
+                    ),
+                    cfgOverride = cfg
+                )
+            }
             HeadlessBurstCoordinator.recordInstantAlarmOutcome(if (isNight) "شخص مجهول (ليلي)" else "شخص مجهول", snap.elapsedMs)
-            return InstantMotionResult.HANDLED_DONE
+            return InstantMotionResult.HandledDone
         }
 
         // 3. No clear front face in the instant snapshot (e.g. person opening door quickly / side angle):
@@ -796,58 +806,72 @@ class AlertMonitorService : Service() {
                 else -> "حركة أمام الباب"
             }
             val details = if (isNight) {
-                "تم رصد حركة والتقاط صورة فورية أثناء المراقبة الليلية"
+                "حركة خلال المراقبة الليلية"
             } else {
-                "تم التقاط صورة فورية لحظة رصد الحركة أمام الباب"
+                "حركة قرب الباب"
             }
-            LocalMediaStore.pushEvent(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
-            SmartNotificationCenter.dispatch(
-                ctx = applicationContext,
-                payload = NotificationEventPayload(
-                    kind = kind,
-                    severity = sev,
-                    title = title,
-                    details = details,
-                    snapshotUrl = snapUrl,
-                    inlineJpegBytes = jpeg
-                ),
-                cfgOverride = cfg
-            )
+            val pushRes = LocalMediaStore.pushEventDetailed(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
+            if (!pushRes.suppressed) {
+                SmartNotificationCenter.dispatch(
+                    ctx = applicationContext,
+                    payload = NotificationEventPayload(
+                        kind = kind,
+                        severity = sev,
+                        title = title,
+                        details = details,
+                        snapshotUrl = snapUrl,
+                        inlineJpegBytes = jpeg
+                    ),
+                    cfgOverride = cfg
+                )
+            }
             HeadlessBurstCoordinator.recordInstantAlarmOutcome("لقطة حركة فورية", snap.elapsedMs)
-            return InstantMotionResult.HANDLED_DONE
+            return InstantMotionResult.HandledDone
         }
 
         // People+Vehicles-only filter is ON and instant snapshot had no visible front face:
-        // Log the exact-moment photo silently so it's preserved in timeline, and allow optional follow-up AI check.
-        LocalMediaStore.pushEvent(
+        // Log the exact-moment photo silently with accurate status matching whether a follow-up AI burst will run.
+        val willRunFollowUp = cfg.backgroundHeadlessAiEnabled &&
+            cfg.onDeviceAiEnabled &&
+            HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(
+                isCellular = isCellular,
+                allowCellular = cfg.backgroundHeadlessAllowCellular,
+                isNight = isNightIr
+            )
+        val followUpDetail = when {
+            willRunFollowUp -> "حركة قرب الباب"
+            isCellular -> "لقطة محفوظة عند الحركة"
+            else -> "حركة قرب الباب"
+        }
+        LocalMediaStore.pushEventDetailed(
             applicationContext,
             "motion",
             "info",
-            "حركة أمام الباب — لقطة فورية",
-            "تم حفظ اللقطة الفورية لحظة الحركة (جاري التحقق الإضافي من وجود وجه أو مركبة)",
+            "حركة أمام الباب",
+            followUpDetail,
             snapshotUrl = snapUrl
         )
-        HeadlessBurstCoordinator.recordInstantAlarmOutcome("حفظ لقطة فورية", snap.elapsedMs)
-        return InstantMotionResult.SAVED_NEEDS_OPTIONAL_BURST
+        HeadlessBurstCoordinator.recordInstantAlarmOutcome("حفظ لقطة الحركة", snap.elapsedMs)
+        return InstantMotionResult.SavedNeedsOptionalBurst(isNightIr = isNightIr)
     }
 
     private fun buildIdleBannerText(cfg: ServerConfig): String {
         return if (DoorRepository.usesDirectCloud(cfg)) {
             when {
                 cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
-                    "استقبال فوري للجرس + فحص ذكي احتياطي (كل ${cfg.cloudPollSeconds}ث • 0 جلسات خاملة)"
+                    "استقبال فوري للجرس ومراقبة ذكية نشطة"
                 cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 ->
-                    "استقبال فوري للجرس + مراقبة احتياطية (كل ${cfg.cloudPollSeconds}ث)"
+                    "استقبال فوري للجرس ومراقبة احتياطية"
                 cfg.pulsarInstantEnabled ->
-                    "استقبال فوري لجرس الباب نشط (0 جلسات كاميرا خاملة)"
+                    "استقبال فوري لجرس الباب نشط"
                 cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
-                    "مراقبة ذكية في الخلفية (كل ${cfg.cloudPollSeconds}ث • 0 جلسات خاملة)"
+                    "مراقبة ذكية في الخلفية نشطة"
                 cfg.cloudPollSeconds > 0 ->
-                    "مراقبة الجرس والمراقبة الليلية نشطة (كل ${cfg.cloudPollSeconds}ث)"
-                else -> "مراقبة الفترات الليلية والتنبيهات جاهزة"
+                    "مراقبة الجرس والحماية الليلية نشطة"
+                else -> "المراقبة والتنبيهات جاهزة"
             }
         } else {
-            "استقبال تنبيهات الجرس والوجوه والصور فورياً"
+            "استقبال تنبيهات الجرس والوجوه فورياً"
         }
     }
 
@@ -858,22 +882,24 @@ class AlertMonitorService : Service() {
         val snapUrl = fresh?.let {
             runCatching { LocalMediaStore.saveSnapshotBytes(applicationContext, it, "motion").second }.getOrNull()
         }
-        LocalMediaStore.pushEvent(
+        val pushRes = LocalMediaStore.pushEventDetailed(
             applicationContext, "motion", "info",
             "حركة أمام الباب", "تم رصد حركة قرب الباب",
             snapshotUrl = snapUrl
         )
-        SmartNotificationCenter.dispatch(
-            ctx = applicationContext,
-            payload = NotificationEventPayload(
-                kind = "motion",
-                severity = "info",
-                details = "تم رصد حركة قرب الباب",
-                snapshotUrl = snapUrl,
-                inlineJpegBytes = fresh
-            ),
-            cfgOverride = cfg
-        )
+        if (!pushRes.suppressed) {
+            SmartNotificationCenter.dispatch(
+                ctx = applicationContext,
+                payload = NotificationEventPayload(
+                    kind = "motion",
+                    severity = "info",
+                    details = "تم رصد حركة قرب الباب",
+                    snapshotUrl = snapUrl,
+                    inlineJpegBytes = fresh
+                ),
+                cfgOverride = cfg
+            )
+        }
     }
 
     private fun updateServiceBanner(cfg: ServerConfig, overrideText: String?) {
@@ -942,11 +968,11 @@ class AlertMonitorService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // When user swipes app out of Recents, finalize any active local recording and force-flush
-        // camera sessions (non-silent) to strictly protect camera hardware P2P slots!
-        runCatching { HeadlessBurstCoordinator.preemptForForegroundSync(900L) }
-        runCatching { OnDeviceVisionEngine.onStreamStopped() }
+        // camera sessions (non-silent) off the Main Thread with a tight bounded handoff so we NEVER ANR!
         val appCtx = applicationContext
-        Thread {
+        Thread({
+            runCatching { HeadlessBurstCoordinator.preemptForForegroundSync(600L) }
+            runCatching { OnDeviceVisionEngine.onStreamStopped() }
             runCatching { TuyaWebRtcMqttManager.stopAll(silent = false) }
             runCatching {
                 val cfg = AppPrefs.load(appCtx)
@@ -954,9 +980,9 @@ class AlertMonitorService : Service() {
                     DoorApiClient.stopWebRtcSessionSync(cfg, clientId = "", forceDisconnect = true)
                 }
             }
-        }.apply {
+        }, "SmartDoorCam-TaskRemovedCleanup").apply {
             start()
-            try { join(900) } catch (_: InterruptedException) {}
+            try { join(250) } catch (_: InterruptedException) {}
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -976,8 +1002,12 @@ class AlertMonitorService : Service() {
         releaseShortPollWakeLock()
         releasePulsarEventWakeLock(force = true)
         signalImmediatePoll()
-        runCatching { HeadlessBurstCoordinator.preemptForForegroundSync(800L) }
-        runCatching { activeSseConn.getAndSet(null)?.disconnect() }
+        // Offload blocking headless teardown & socket disconnect off Main Thread to eliminate ANR stalls!
+        val sseToClose = activeSseConn.getAndSet(null)
+        Thread({
+            runCatching { HeadlessBurstCoordinator.preemptForForegroundSync(800L) }
+            runCatching { sseToClose?.disconnect() }
+        }, "SmartDoorCam-StopWorkerCleanup").start()
         workerThread.getAndSet(null)?.interrupt()
         synchronized(executorLock) {
             runCatching { doorbellEventExecutor?.shutdownNow() }

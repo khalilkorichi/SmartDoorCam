@@ -57,3 +57,53 @@
 | :--- | :--- | :--- | :--- | :-: |
 | **P2-D1** | Thumbnails & SSE | `SubPages.kt:3514-3522`, `AlertMonitorService.kt:465-487` | `EventRowCard` prefers heavy `videoUrl` over ready `snapshotUrl` JPEG; `pc_server` SSE retries every 5–15s forever on cellular/offline PC without backoff. | Cycle 2 |
 | **P2-U1** | Dialogs & Draw | `AppDialogs.kt:141`, `SubPages.kt:471, 668, 981, 1040, 3708`, `MainActivity.kt:3033, 3854` | High `SmartActionDialog` `shadowElevation` (`14.dp`); `MediaPreviewDialog` `stageSize` key restarts `pointerInput` twice on Frame 1; per-frame `Path` allocations in `Canvas`. | Cycle 5–6 |
+
+---
+
+## 3. Track 2 Cycle 1 Live Emulator Baseline (`v3.34.0` / `BASE_SHA = 0ff0fef`) — Performance, Background Bursts, Event Duplication & Night-IR Vision Audit
+
+**Test Device:** Android 15 Emulator (`127.0.0.1:16416`, `1080×2400 @ 420dpi`, `x86_64`)
+
+| Scenario | Primary Latency / Frames | `gfxinfo` Percentiles (`p50 / p90 / p95 / p99`) | Slow UI / Missed Vsync / High Input | Network Delta (`/proc/net/dev`) | Memory (`TOTAL PSS` / `Native Heap`) & Threads |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Cold Start (Launch + 6s)** | `TotalTime = 1353 ms`, `57 frames`, Janky `12.28%` (7) | `18 / 105 / 150 / 750 ms` | `7 / 5 / 100` | `58.5 KB` (`rx 44.0 / tx 14.5`) | `119,403 KB` / `9,292 KB`, `46` threads, `WebViews = 0` |
+| **2. 20× Tab Switching (4 cycles)** | `11,687 ms`, `576 frames`, Janky `6.25%` (36) | `7 / 18 / 24 / 77 ms` | `32 / 4 / 140` | `29.5 KB` (`rx 18.2 / tx 11.3`) | `125,293 KB` / `19,436 KB`, `46` threads |
+| **3. Dialogs + Menus + Trays (`filter+cal+del+menu`)** | `631 frames`, Janky `5.86%` (37) | `7 / 18 / 25 / 77 ms` | `35 / 5 / 151` | `109.5 KB` (`rx 30.9 / tx 78.6`) | `127,813 KB` / `22,528 KB`, `47` threads |
+| **4. Video Playback (`MediaPreviewDialog` ×3)** | `164 frames`, Janky `4.88%` (8), `opened = True` | `6 / 10 / 32 / 53 ms` | `8 / 1 / 12` | `7.7 KB` (`rx 3.8 / tx 3.9`) | `133,462 KB` / `22,060 KB`, `48` threads |
+| **5. 60s Idle (Safe Standby)** | `SafeStandby = True`, `EndSession = True` | — | — | `39.7 KB / min` | `122,074 KB` / `19,944 KB`, `48 → 41` threads, `WebViews = 0` |
+
+### Confirmed Track 2 Root Causes (Evidence-Backed, P0 / P1 / P2)
+
+| ID | Priority | Domain | Exact File & Lines | Confirmed Mechanism | Target Cycle |
+| :--- | :-: | :--- | :--- | :--- | :-: |
+| **T2-E1** | **P0** | Event Duplication (`6:47 م`) | `LocalMediaStore.kt:1236-1268`, `AlertMonitorService.kt:783-829`, `OnDeviceVisionEngine.kt:990, 1037, 1324`, `DoorRepository.kt:206-209` | `pushEvent()` unconditionally appends a new row every time: an arrival triggers (1) `motion` + encrypted JPEG, (2) `face_known`/`face_unknown` + 2nd encrypted JPEG seconds later, and (3) `door_open` re-encrypting `latestFrameJpeg` as a 3rd JPEG! Zero visit-window upgrade/coalescing or snapshot reuse. | Cycle 6 |
+| **T2-E2** | **P0** | Silent Shadow Bloat | `HeadlessBurstCoordinator.kt:507-518` | Every shadow/light-motion burst unconditionally encrypts & saves a JPEG (`saveSnapshotBytes`) and appends `"حركة خفيفة / ظل أمام الباب"`, flooding Events & Recordings with repetitive silent shadow cards (4 consecutive shadow cards observed even on emulator). | Cycle 6 |
+| **T2-V1** | **P0** | Night-IR Person Misclassification (`6:52 م`) | `HeadlessBurstPolicy.kt:194-202, 286-376`, `OnDeviceVisionEngine.kt:203-236, 829, 862-908, 1517-1538`, `HeadlessBurstCoordinator.kt:458-523` | (1) `VehicleShadowClassifier` uses a single global bbox + fixed `diff > 24` + horizontal-only `aspect 0.75..3.8` -> **2 walking people** smear into 1 sparse low-density bbox and get dumped into `SILENT_LOG_ONLY` (`حركة خفيفة / ظل أمام الباب`) with ZERO non-face person silhouette detector! (2) Night-IR boost only triggers on `meanLum < 75` (missed on bright-IR-wall monochrome frames where `meanLum = 75..115`!), uses naive linear `1.38x + 28` instead of local Night-IR CLAHE/gamma stretch, aligns faces on dark raw `bmp` instead of `boosted`, and drops distant IR faces (`< 40px` / `sharp < 14` / 2-frame streak). | Cycle 6 |
+| **T2-D1** | **P0** | Background Burst Data Drain | `HeadlessBurstPolicy.kt:78-86, 119-187`, `HeadlessBurstCoordinator.kt:169-185, 410-423`, `AlertMonitorService.kt:658-671` | Fixed 45s motion cooldown & 20s extended window with **zero cellular burst cap or cellular window budget**: busy streets/wind on 4G/5G can trigger up to 80 WebRTC bursts/hr (~40–80 MB/hr); `SAVED_NEEDS_OPTIONAL_BURST` also launches full WebRTC follow-up over metered cellular even after capturing an instant alarm snapshot. | Cycle 2 |
+| **T2-U1** | **P1** | Dialog/Menu/Tray Jank (`p95 = 25ms, p99 = 77ms`) | `SubPages.kt:2098-2113, 3095-3390, 4050-4075, 4863-4960, 5183-5245` | Opening `LibraryAdvancedFilterTray`, `ArabicMonthCalendarDialog`, `SmartActionDialog` (Delete/Promote/Merge/Details), or `DropdownMenu` mutates state directly inside the 1,300-line `EventsPage`/`RecordingsPage` or `RecordingGridCard`, recomposing the full feed/card behind the popup on Frame 0! | Cycle 5 |
+| **T2-U2** | **P1** | Tab-Switch & Video Open Residual Jank (`p95 = 24–32ms`) | `MainActivity.kt:2751-2830`, `SubPages.kt:460-720`, `AppDialogs.kt:141` | `isLivePage` in `SmartDoorCamRoot` still recomposes root when entering/leaving `LIVE` (2/5 tab hops); `MediaPreviewDialog` allocates/evaluates full header + stage + zoom controls on Frame 0 before `TextureView` first frame; `SmartActionDialog` dark/light `shadowElevation` adds RenderThread layer cost on dialog fade-in. | Cycles 3–5 |
+
+
+---
+
+## 4. Track 2 Post-Fix Verification Results (Cycle 8 — Android 15 `127.0.0.1:16416`)
+
+### 4.1 Live Emulator Before vs After Comparison (Identical 5-Scenario Harness + Stress & `InstantMotionScheme`)
+
+| Scenario | Metric | Cycle 1 Baseline (`0ff0fef`) | Cycle 8 Post-Fix (Apples-to-Apples) | Steady-State / Stress Highlight |
+| :--- | :--- | :--- | :--- | :--- |
+| **S1 Cold Start (+6s)** | `TotalTime` | `1353 ms` | **`1254 ms` (`-99 ms`, `-7.3%`)** | Safe Standby `True`, `WebViews = 0` |
+| **S1 Cold Start (+6s)** | `Janky %` / `p90` / `p95` | `12.28%` / `105 ms` / `150 ms` | **`9.09%` / `48 ms` (`-54%`) / `133 ms`** | `Missed Vsync: 5 → 4` |
+| **S2 20× Tab Switch** | Total Duration | `11,687 ms` | **`11,296 ms` (`-391 ms`)** | Lazy first-mount of 4 tabs included |
+| **S2 20× Tab Switch** | `Janky % (frames)` / `Slow UI` | `6.25% (36)` / `32` | **`5.05% (28)` (`-22%`) / `26`** | `0` root recompositions on Safe Standby |
+| **S5C 30× Warm Tab Stress** | `Janky %` / `p50/p90/p95/p99` | — | **`0.62%` (5/803) / `6 / 7 / 8 / 10 ms`** | **`Missed Vsync = 0`, `Threads = 39 → 39`** |
+| **S6 `InstantMotionScheme` 10× Tabs** | `Janky %` / `p50/p90/p95/p99` | — | **`1.13%` (3/266) / `7 / 17 / 18 / 22 ms`** | **`Missed Vsync = 0`, `instant_ok = True`** |
+| **S3 Dialogs + Menus + Trays** | `Missed Vsync` / Steady `Janky %` | `5` / `5.86% (37)`, `p95=25ms` | **`2` (`-60%`) / `4.25% (27)`, `p95=21ms`** | `DialogOverlayScope` + `RecordingCardOverflowMenu` + `SmartActionDialog` `3.dp`/`0.dp` |
+| **S4 Video Preview (×3)** | `Missed Vsync` / `Net` | `N/A` / `7.7 KB` | **`1` / `8.3 KB` (looping local SDCV1)** | `MediaPreviewNativeRefs` + 24-chunk (1.5 MB) LRU + stale-player guards |
+| **S5 60s Idle** | `SafeStandby` / `WebViews` / `Threads` | `True` / `0` / `48 → 41` | **`True` / `0` / `48 → 41`** | `Native Heap 21.5 → 20.2 MB`, `EndSession = True`, **`LOGCAT_FATAL_ANR = 0`** |
+
+> **Network Accounting Note:** `/proc/net/dev` reflects full emulator `eth0` bytes (including ADB `127.0.0.1:16416` `uiautomator dump` + Pulsar WSS keep-alive). App-initiated tab-switch HTTP calls remain `0 KB` in `direct_cloud` mode, and metered 4G/5G background motion bursts are now capped by `HeadlessBurstPolicy` (`120s` cooldown, `6/hr` cap, `5s/10s` windows, and skipping redundant daytime 4G/5G follow-up WebRTC bursts once an instant snapshot succeeds).
+
+### 4.2 Production Bug & Quality Verification (JVM Suite: `111 / 111` Pass, `0` Compiler Warnings)
+- **`6:47 م` 3-Card / 3-JPEG Visit Duplication (`T2-E1`, `T2-E2`):** Eliminated via `VisitEventCoalescer.planPush` (in-place `motion → face_known/face_unknown/person_detected/vehicle/door_open` upgrade + constrained `/media/snapshots/` orphan deletion + trailing motion suppression), atomic `LocalMediaStore.pushDoorActionEventAtomic` (snapshot reuse + person enrichment under single `ioLock`), `PushEventResult.suppressed` notification gating, and default-off `ServerConfig.saveSilentShadowEvents = false`.
+- **`6:52 م` Night-IR Two Walking People Misclassified as Shadow (`T2-V1`):** Resolved via `NightIrVisionPolicy` (monochrome-IR detection `meanLum < 82f || (meanChroma < 3.8f && meanLum < 175f)` + bounded 64-row-strip clipped-CDF CLAHE + adaptive gamma `0.54f` LUT + aligned/scored faces on boosted bitmap + `unknownConsecutiveStreak >= requiredUnknownStreak`) and 4-CCL `VehicleShadowClassifier` (upright pedestrians & close-up touching pairs prioritized before wide vehicles, AGC `|globalMeanShift| > 32` rejection, 2-frame burst confirmation → `NonFaceAlertDecision.ALERT_PERSON` / `person_detected`).

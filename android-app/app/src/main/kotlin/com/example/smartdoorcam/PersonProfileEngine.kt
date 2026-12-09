@@ -154,10 +154,13 @@ object ActiveCorrectionPolicy {
             val matchUrl = (evSnap != null && evSnap in normUrls) || (evVid != null && evVid in normUrls)
             if (matchId || matchUrl) {
                 updatedCount++
-                val isFaceOrUnknown = ev.kind == "face_known" || ev.kind == "face_unknown" || ev.kind == "motion"
+                val isFaceOrUnknown = ev.kind == "face_known" ||
+                    ev.kind == "face_unknown" ||
+                    ev.kind == "person_detected" ||
+                    ev.kind == "motion"
                 ev.copy(
                     kind = if (isFaceOrUnknown) "face_known" else ev.kind,
-                    severity = if (ev.kind == "face_unknown") "info" else ev.severity,
+                    severity = if (ev.kind == "face_unknown" || ev.kind == "person_detected") "info" else ev.severity,
                     title = if (isFaceOrUnknown) "تم التعرف على: $cleanName$roleSuffix" else ev.title,
                     details = if (isFaceOrUnknown) {
                         "تم تصحيح الهوية إلى $cleanName$roleSuffix • تم تعزيز التعلم النشط"

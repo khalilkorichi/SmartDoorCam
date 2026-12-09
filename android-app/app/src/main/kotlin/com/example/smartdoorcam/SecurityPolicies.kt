@@ -106,6 +106,11 @@ object IntentSecurityPolicy {
         return CALL_ID_RE.matches(cleanId)
     }
 
+    data class ValidatedDoorbellAnswer(
+        val callId: String,
+        val startMicMuted: Boolean
+    )
+
     /**
      * Validates an incoming CallStyle "Answer" Intent delivered to `MainActivity`.
      * Rejects mismatched actions, Recents history replays, forbidden URI grant flags, and malformed call IDs.
@@ -115,6 +120,23 @@ object IntentSecurityPolicy {
         if (isLaunchedFromHistory(flags) || hasForbiddenUriGrantFlags(flags)) return null
         val cleanId = callId?.trim() ?: return null
         return cleanId.takeIf { CALL_ID_RE.matches(it) }
+    }
+
+    /**
+     * Validates an incoming doorbell "Answer" Intent and enforces privacy-by-default muted microphone entry
+     * (`startMicMuted == true`) regardless of intent extra tampering.
+     */
+    fun validateDoorbellAnswerWithMicPolicy(
+        action: String?,
+        callId: String?,
+        flags: Int,
+        startMicMutedExtra: Boolean? = null
+    ): ValidatedDoorbellAnswer? {
+        val validId = validateDoorbellAnswerPayload(action, callId, flags) ?: return null
+        return ValidatedDoorbellAnswer(
+            callId = validId,
+            startMicMuted = DoorbellCallEngine.resolvePostAnswerMicMuted(startMicMutedExtra)
+        )
     }
 
     /**

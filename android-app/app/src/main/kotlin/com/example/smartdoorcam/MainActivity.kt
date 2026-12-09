@@ -445,14 +445,23 @@ class MainActivity : ComponentActivity() {
         val rawCallId = runCatching {
             intent.getStringExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID)
         }.getOrNull()
-        val validCallId = IntentSecurityPolicy.validateDoorbellAnswerPayload(
+        val rawStartMicMuted = runCatching {
+            if (intent.hasExtra(NotificationChannelIds.EXTRA_START_MIC_MUTED)) {
+                intent.getBooleanExtra(NotificationChannelIds.EXTRA_START_MIC_MUTED, DoorbellCallEngine.ANSWER_STARTS_MIC_MUTED)
+            } else null
+        }.getOrNull()
+        val validated = IntentSecurityPolicy.validateDoorbellAnswerWithMicPolicy(
             action = intent.action,
             callId = rawCallId,
-            flags = intent.flags
+            flags = intent.flags,
+            startMicMutedExtra = rawStartMicMuted
         )
-        runCatching { intent.removeExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID) }
-        if (validCallId != null) {
-            externalAnswerCallId.value = validCallId
+        runCatching {
+            intent.removeExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID)
+            intent.removeExtra(NotificationChannelIds.EXTRA_START_MIC_MUTED)
+        }
+        if (validated != null) {
+            externalAnswerCallId.value = validated.callId
         }
     }
 
@@ -685,6 +694,7 @@ fun SmartDoorCamRoot(
     var playerState by remember { mutableStateOf(MobilePlayerState()) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var cameraMountRequested by remember { mutableStateOf(false) }
+    var doorbellAnsweredSession by remember { mutableStateOf(false) }
     LaunchedEffect(cameraMountRequested) {
         onCameraMountedChanged(cameraMountRequested)
         HeadlessBurstCoordinator.setForegroundLiveActive(cameraMountRequested)
@@ -692,8 +702,9 @@ fun SmartDoorCamRoot(
     DisposableEffect(Unit) {
         onDispose { HeadlessBurstCoordinator.setForegroundLiveActive(false) }
     }
-    var mediaPreview by remember { mutableStateOf<MediaPreviewRequest?>(null) }
-    var selectedProfileFaceId by remember { mutableStateOf<String?>(null) }
+    // Isolated modal holders (never read .value in SmartDoorCamRoot -> opening MediaPreviewDialog/PersonProfileScreen triggers 0 root recompositions!)
+    val mediaPreviewState = remember { mutableStateOf<MediaPreviewRequest?>(null) }
+    val selectedProfileFaceIdState = remember { mutableStateOf<String?>(null) }
 
     // Single shared relative-time clock across Timeline, EventsPage, and RecordingsPage (eliminates 3 duplicate loops!)
     var sharedNowEpochSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
@@ -828,7 +839,7 @@ fun SmartDoorCamRoot(
     BackHandler(enabled = true) {
         when {
             pendingSessionPrompt != null -> pendingSessionPrompt = null
-            selectedProfileFaceId != null -> selectedProfileFaceId = null
+            selectedProfileFaceIdState.value != null -> selectedProfileFaceIdState.value = null
             isFullscreen && showGradePanel -> showGradePanel = false
             showVolumeBar -> showVolumeBar = false
             isFullscreen -> exitFullscreen()
@@ -1099,7 +1110,7 @@ fun SmartDoorCamRoot(
     // Uses snapshotFlow so activePage changes NEVER recompose SmartDoorCamRoot!
     LaunchedEffect(webViewRef) {
         snapshotFlow {
-            (activePage != AppPage.LIVE) || (mediaPreview != null) || (selectedProfileFaceId != null)
+            (activePage != AppPage.LIVE) || (mediaPreviewState.value != null) || (selectedProfileFaceIdState.value != null)
         }.distinctUntilChanged().collect { shouldPauseAi ->
             webViewRef?.evaluateJavascript(
                 "window.__setAiTapPaused && window.__setAiTapPaused($shouldPauseAi);",
@@ -1394,8 +1405,14 @@ fun SmartDoorCamRoot(
                         programmaticTargetPage = null
                     }
                 }
+                // Privacy-by-default: guarantee two-way microphone is strictly OFF upon answering!
+                if (playerState.talking) {
+                    evalJs("if (typeof talking !== 'undefined' && talking && window.__toggleTalk) window.__toggleTalk();")
+                }
+                playerState = playerState.copy(talking = false)
+                doorbellAnsweredSession = true
                 startCameraNow()
-                toast("تم الرد على جرس الباب — جاري فتح البث المباشر")
+                toast("تم الرد على الجرس — المايك مغلق افتراضياً")
             }
             DoorbellAnswerResolution.SIMULATED_STANDBY_ONLY -> {
                 if (activePage != AppPage.LIVE) {
@@ -1406,7 +1423,9 @@ fun SmartDoorCamRoot(
                         programmaticTargetPage = null
                     }
                 }
-                toast("تم إنهاء المعاينة التجريبية بنجاح — الكاميرا متوقفة بأمان")
+                playerState = playerState.copy(talking = false)
+                doorbellAnsweredSession = false
+                toast("تم الرد (معاينة) — المايك مغلق والكاميرا متوقفة بأمان")
             }
             DoorbellAnswerResolution.IGNORED_UNKNOWN_CALL -> Unit
         }
@@ -1423,6 +1442,12 @@ fun SmartDoorCamRoot(
     LaunchedEffect(playerState.connected, playerState.connecting, playerState.hasVideo) {
         if ((playerState.connected || playerState.connecting || playerState.hasVideo) && !playerState.paused) {
             sessionTerminatedByUser = false
+        }
+    }
+
+    LaunchedEffect(isCameraSessionActive) {
+        if (!isCameraSessionActive && doorbellAnsweredSession) {
+            doorbellAnsweredSession = false
         }
     }
 
@@ -1520,6 +1545,7 @@ fun SmartDoorCamRoot(
         pausedByLifecycle = false
         keepSessionAlive = false
         sessionTerminatedByUser = true
+        doorbellAnsweredSession = false
         pendingSessionPrompt = null
         isFullscreen = false
         evalJs("window.__terminateSessionNow && window.__terminateSessionNow(true);")
@@ -1530,11 +1556,12 @@ fun SmartDoorCamRoot(
                 }
                 DoorRepository.terminateActiveSession(context, latestServerCfg, forceDisconnect = true)
             } finally {
-                // Fully unmount WebView and restore Standby state to guarantee 0 background camera/CPU/RAM usage!
+                // Fully unmount WebView and restore Standby state (including mic muted = false!) to guarantee 0 background usage!
                 cameraMountRequested = false
                 playerState = MobilePlayerState(
                     idle = true,
                     paused = true,
+                    talking = false,
                     statusText = "الكاميرا متوقفة بأمان",
                     qualityLabel = "متوقفة"
                 )
@@ -2596,7 +2623,12 @@ fun SmartDoorCamRoot(
                                         modifier = Modifier.size(48.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
-                                            Icon(AppIcons.Mic, contentDescription = "الميكروفون", tint = Color.White, modifier = Modifier.size(20.dp))
+                                            Icon(
+                                                imageVector = if (playerState.talking) AppIcons.Mic else AppIcons.MicOff,
+                                                contentDescription = if (playerState.talking) "المايك نشط — اضغط للإيقاف" else "المايك مغلق — اضغط للتحدث",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
                                         }
                                     }
                                 } else {
@@ -2779,8 +2811,10 @@ fun SmartDoorCamRoot(
                                 if (it.width > 0 && abs(it.width - contentAreaWidthPx) > 2) contentAreaWidthPx = it.width
                             }
                     ) {
-                        val isLivePage by remember { derivedStateOf { activePage == AppPage.LIVE } }
-                        val blockLiveSwipeForSessionGuard = isLivePage && isCameraSessionActive && !keepSessionAlive
+                        // Short-circuit via derivedStateOf so Safe Standby tab switches NEVER recompose SmartDoorCamRoot (even entering/leaving LIVE!)
+                        val blockLiveSwipeForSessionGuard by remember(isCameraSessionActive, keepSessionAlive) {
+                            derivedStateOf { isCameraSessionActive && !keepSessionAlive && activePage == AppPage.LIVE }
+                        }
                         val pagerUserScrollEnabled = !blockLiveSwipeForSessionGuard &&
                             !roiEditing && !isDraggingDock && !inFullscreenSurface && pendingSessionPrompt == null
                         val pagerFling = PagerDefaults.flingBehavior(
@@ -3499,7 +3533,7 @@ fun SmartDoorCamRoot(
                                                         ) {
                                                             if (!isSharedPcMode) {
                                                                 VideoCircleBtn(
-                                                                    icon = AppIcons.Mic,
+                                                                    icon = if (playerState.talking) AppIcons.Mic else AppIcons.MicOff,
                                                                     active = playerState.talking,
                                                                     activeColor = p.dangerRed,
                                                                     onClick = { triggerTalkSafely() }
@@ -3519,6 +3553,27 @@ fun SmartDoorCamRoot(
                                                             )
                                                         }
                                                     }
+                                                }
+                                            }
+
+                                            // 1.5) PROMINENT LIVE MICROPHONE CONTROL BAR (Always muted by default; 1-tap manual talkback)
+                                            AnimatedVisibility(
+                                                visible = isCameraSessionActive && !isSharedPcMode,
+                                                enter = expandVertically(animationSpec = AppMotion.defaultSpatial()) + AppMotion.fadeEnterFast(),
+                                                exit = shrinkVertically(animationSpec = AppMotion.fastSpatial()) + AppMotion.fadeExitFast()
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(p.surface2)
+                                                        .padding(start = 10.dp, end = 10.dp, top = 8.dp)
+                                                ) {
+                                                    LiveMicControlStrip(
+                                                        talking = playerState.talking,
+                                                        answeredFromDoorbell = doorbellAnsweredSession,
+                                                        onToggleTalk = { triggerTalkSafely() },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
                                                 }
                                             }
 
@@ -3927,7 +3982,7 @@ fun SmartDoorCamRoot(
                                                             modifier = Modifier
                                                                 .width(140.dp)
                                                                 .clickable {
-                                                                    mediaPreview = MediaPreviewRequest("$lbl — $fullTitle12", rec.url, rec.kind)
+                                                                    mediaPreviewState.value = MediaPreviewRequest("$lbl — $fullTitle12", rec.url, rec.kind)
                                                                 },
                                                             horizontalAlignment = Alignment.CenterHorizontally
                                                         ) {
@@ -4215,8 +4270,8 @@ fun SmartDoorCamRoot(
                                 dockPromptClearance = sessionPromptClearance,
                                 navOnTop = navOnTop,
                                 onRefresh = { scope.launch { refreshLocalOnly(force = true) } },
-                                onPreview = { mediaPreview = it },
-                                onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
+                                onPreview = { mediaPreviewState.value = it },
+                                onOpenPersonProfile = { fid -> selectedProfileFaceIdState.value = fid },
                                 onToast = ::toast
                             )
 
@@ -4233,8 +4288,8 @@ fun SmartDoorCamRoot(
                                 initialFilter = requestedRecordingsFilter,
                                 onConsumeInitialFilter = { requestedRecordingsFilter = null },
                                 onRefresh = { scope.launch { refreshLocalOnly(force = true) } },
-                                onPreview = { mediaPreview = it },
-                                onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
+                                onPreview = { mediaPreviewState.value = it },
+                                onOpenPersonProfile = { fid -> selectedProfileFaceIdState.value = fid },
                                 onToast = ::toast
                             )
 
@@ -4250,7 +4305,7 @@ fun SmartDoorCamRoot(
                                 topPad = pageTopClearance,
                                 bottomPad = pageBottomClearance,
                                 onPushLiveFrame = { evalJs("window.__pushLiveFrameNow && window.__pushLiveFrameNow();") },
-                                onOpenPersonProfile = { fid -> selectedProfileFaceId = fid },
+                                onOpenPersonProfile = { fid -> selectedProfileFaceIdState.value = fid },
                                 onToast = ::toast,
                                 onRefresh = { scope.launch { refreshLocalOnly(force = true) } }
                             )
@@ -4664,29 +4719,32 @@ fun SmartDoorCamRoot(
         }
     }
 
-    selectedProfileFaceId?.let { activeFid ->
-        PersonProfileScreen(
-            cfg = serverCfg,
-            faceId = activeFid,
-            cachedFaces = faces,
-            allEvents = events,
-            nowEpochSec = sharedNowEpochSec,
-            onBack = { selectedProfileFaceId = null },
-            onPreview = { mediaPreview = it },
-            onRefreshGlobal = { scope.launch { refreshLocalOnly(force = true) } },
-            onToast = ::toast
-        )
-    }
+    // Isolated modal host: opening PersonProfileScreen or MediaPreviewDialog triggers ZERO SmartDoorCamRoot recompositions!
+    DialogOverlayScope {
+        selectedProfileFaceIdState.value?.let { activeFid ->
+            PersonProfileScreen(
+                cfg = serverCfg,
+                faceId = activeFid,
+                cachedFaces = faces,
+                allEvents = events,
+                nowEpochSec = sharedNowEpochSec,
+                onBack = { selectedProfileFaceIdState.value = null },
+                onPreview = { mediaPreviewState.value = it },
+                onRefreshGlobal = { scope.launch { refreshLocalOnly(force = true) } },
+                onToast = ::toast
+            )
+        }
 
-    mediaPreview?.let { req ->
-        MediaPreviewDialog(
-            cfg = serverCfg,
-            req = req,
-            onDismiss = { mediaPreview = null },
-            onToast = ::toast,
-            onDeleted = { scope.launch { refreshLocalOnly(force = true) } },
-            onRenamed = { scope.launch { refreshLocalOnly(force = true) } }
-        )
+        mediaPreviewState.value?.let { req ->
+            MediaPreviewDialog(
+                cfg = serverCfg,
+                req = req,
+                onDismiss = { mediaPreviewState.value = null },
+                onToast = ::toast,
+                onDeleted = { scope.launch { refreshLocalOnly(force = true) } },
+                onRenamed = { scope.launch { refreshLocalOnly(force = true) } }
+            )
+        }
     }
 
     if (confirmOverlayRebootDialog) {
@@ -6630,6 +6688,84 @@ private fun CameraRebootFloatingBox(
                         .fillMaxWidth()
                         .height(6.dp)
                         .clip(RoundedCornerShape(999.dp))
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Prominent manual microphone status & toggle bar shown directly below the live viewport whenever
+ * a live camera session is active (especially after answering an incoming doorbell call):
+ * - Default state: muted (`المايك مغلق — اضغط للتحدث`) with `AppIcons.MicOff`.
+ * - Active state (ONLY after explicit manual tap): `المايك نشط — جارٍ التحدث` with `AppIcons.Mic` + 1-tap off.
+ */
+@Composable
+private fun LiveMicControlStrip(
+    talking: Boolean,
+    answeredFromDoorbell: Boolean,
+    onToggleTalk: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    val activeBg = p.dangerRed.copy(alpha = if (p.isDark) 0.20f else 0.11f)
+    val idleBg = p.surface
+    val borderColor = when {
+        talking -> p.dangerRed.copy(alpha = 0.50f)
+        answeredFromDoorbell -> p.accentEmerald.copy(alpha = 0.45f)
+        else -> p.border
+    }
+
+    Surface(
+        onClick = onToggleTalk,
+        shape = RoundedCornerShape(12.dp),
+        color = if (talking) activeBg else idleBg,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier.height(48.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(if (talking) p.dangerRed else p.surface2)
+            ) {
+                Icon(
+                    imageVector = if (talking) AppIcons.Mic else AppIcons.MicOff,
+                    contentDescription = null,
+                    tint = if (talking) Color.White else p.textMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            Text(
+                text = if (talking) "المايك نشط — جارٍ التحدث" else "المايك مغلق — اضغط للتحدث",
+                color = if (talking) p.dangerRed else p.textMain,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (talking) p.dangerRed else p.accentEmerald.copy(alpha = 0.14f)
+            ) {
+                Text(
+                    text = if (talking) "إيقاف" else "تحدث",
+                    color = if (talking) Color.White else p.accentEmerald,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
         }

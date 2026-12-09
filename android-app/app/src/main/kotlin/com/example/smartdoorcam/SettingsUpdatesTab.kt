@@ -316,7 +316,7 @@ internal fun SettingsUpdatesTabContent(
                                                 modifier = Modifier.size(12.dp)
                                             )
                                             Text(
-                                                text = if (state.verifiedSha256) "SHA-256 مؤكد" else "تحقق SHA-256",
+                                                text = if (state.verifiedSha256) "ملف موثّق" else "تحقق أمني",
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = p.accentEmerald
@@ -669,11 +669,11 @@ internal fun SettingsUpdatesTabContent(
     SettingsSectionCard(
         icon = AppIcons.Bell,
         title = "الفحص التلقائي والإشعارات",
-        subtitle = "تنبيه فوري مرة واحدة عند صدور نسخة جديدة على GitHub"
+        subtitle = "إشعار واحد عند توفر إصدار جديد"
     ) {
         SettingSwitchRow(
-            title = "الفحص التلقائي وإشعارات التحديثات",
-            subtitle = "يفحص الإصدارات الرسمية تلقائياً كل 24 ساعة عند توفر الإنترنت ويرسل إشعاراً دون استهلاك للبطارية",
+            title = "الفحص التلقائي للتحديثات",
+            subtitle = "فحص يومي تلقائي عند توفر الإنترنت",
             checked = autoCheckUpdates,
             onCheckedChange = onToggleAutoCheck
         )

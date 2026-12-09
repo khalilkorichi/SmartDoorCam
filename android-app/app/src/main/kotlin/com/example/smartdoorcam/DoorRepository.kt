@@ -201,12 +201,15 @@ object DoorRepository {
     fun openDoorSync(ctx: Context, cfg: ServerConfig): Pair<Boolean, String> {
         return if (usesDirectCloud(cfg)) {
             val creds = SecureCredentialsStore.load(ctx)
-            val (ok, ms, msg) = TuyaCloudClient.executeDoorActionSync(ctx, creds, isClose = false)
+            val (ok, _, msg) = TuyaCloudClient.executeDoorActionSync(ctx, creds, isClose = false)
             if (ok) {
-                val snapUrl = LocalMediaStore.latestFrameJpeg?.let {
-                    LocalMediaStore.saveSnapshotBytes(ctx, it, "door_open").second
-                }
-                LocalMediaStore.pushEvent(ctx, "door_open", "info", "تم فتح الباب", msg, snapshotUrl = snapUrl)
+                LocalMediaStore.pushDoorActionEventAtomic(
+                    ctx = ctx,
+                    kind = "door_open",
+                    title = "تم فتح الباب",
+                    details = msg,
+                    fallbackFrameJpeg = LocalMediaStore.latestFrameJpeg
+                )
             }
             ok to msg
         } else {
@@ -227,10 +230,13 @@ object DoorRepository {
             val creds = SecureCredentialsStore.load(ctx)
             val (ok, _, msg) = TuyaCloudClient.executeDoorActionSync(ctx, creds, isClose = true)
             if (ok) {
-                val snapUrl = LocalMediaStore.latestFrameJpeg?.let {
-                    LocalMediaStore.saveSnapshotBytes(ctx, it, "door_close").second
-                }
-                LocalMediaStore.pushEvent(ctx, "door_close", "info", "تم غلق الباب", msg, snapshotUrl = snapUrl)
+                LocalMediaStore.pushDoorActionEventAtomic(
+                    ctx = ctx,
+                    kind = "door_close",
+                    title = "تم غلق الباب",
+                    details = msg,
+                    fallbackFrameJpeg = LocalMediaStore.latestFrameJpeg
+                )
             }
             ok to msg
         } else {
@@ -331,7 +337,7 @@ object DoorRepository {
 
             if (!usesDirectCloud(cfg)) {
                 // PC Server mode: delegate full flush (PC MQTT disconnect + guard reset + Tuya token + basic_private check)
-                onStepUpdate?.invoke("تفريغ جلسات خادم الكمبيوتر وفحص وضع الخصوصية...")
+                onStepUpdate?.invoke("جاري تحديث اتصال خادم الكمبيوتر...")
                 val resp = DoorApiClient.flushWebRtcSessionsSync(cfg, skipCloudPulse = false, timeoutMs = 15_000)
                 val ok = resp.optBoolean("ok", false)
                 val tokRef = resp.optBoolean("token_refreshed", false)
@@ -379,7 +385,7 @@ object DoorRepository {
             // Step 1C: Refresh Tuya OAuth token & actively purge any leaked/persisted zombie MQTT sessions from prior runs
             val creds = SecureCredentialsStore.load(appCtx)
             val tokenRefreshed = if (creds.isConfigured()) {
-                onStepUpdate?.invoke("جاري تطهير الجلسات العالقة...")
+                onStepUpdate?.invoke("جاري تحديث اتصال الكاميرا...")
                 TuyaCloudClient.refreshTokenNowSync(creds)
             } else false
             val zombiesPurged = if (creds.isConfigured()) {
@@ -394,7 +400,7 @@ object DoorRepository {
                 val supported = TuyaCloudClient.checkBasicPrivateSupportSync(creds, forceRefresh = false)
                 basicPrivateSupported = supported
                 if (supported) {
-                    onStepUpdate?.invoke("جاري تفريغ جلسات الأجهزة الأخرى...")
+                    onStepUpdate?.invoke("جاري إنهاء الاتصالات العالقة...")
                     val (sup, pulsed) = TuyaCloudClient.pulseBasicPrivateSync(creds, holdMs = 2500L)
                     basicPrivateSupported = sup
                     privacyPulsed = pulsed
@@ -413,8 +419,8 @@ object DoorRepository {
                 appCtx,
                 "session_flush",
                 "info",
-                "تفريغ فوري لجلسات الكاميرا",
-                summaryMsg
+                "تحديث اتصال الكاميرا",
+                "تم تحديث الاتصال بالكاميرا"
             )
 
             InstantFlushResult(

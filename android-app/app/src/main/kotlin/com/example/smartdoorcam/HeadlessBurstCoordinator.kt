@@ -44,6 +44,24 @@ object HeadlessBurstCoordinator {
 
     private val todayDayOfYear = AtomicInteger(-1)
     private val todayBurstCount = AtomicInteger(0)
+    // Rolling 1-hour cellular motion burst timestamps (protects 4G/5G data plans against windy/busy-street loops!)
+    private val cellularMotionBurstTimestamps = ArrayDeque<Long>()
+
+    private fun countRecentCellularMotionBursts(nowMs: Long): Int = synchronized(burstLock) {
+        val cutoff = nowMs - 3_600_000L
+        while (cellularMotionBurstTimestamps.isNotEmpty() && cellularMotionBurstTimestamps.first() < cutoff) {
+            cellularMotionBurstTimestamps.removeFirst()
+        }
+        cellularMotionBurstTimestamps.size
+    }
+
+    private fun recordCellularMotionBurst(nowMs: Long) = synchronized(burstLock) {
+        val cutoff = nowMs - 3_600_000L
+        while (cellularMotionBurstTimestamps.isNotEmpty() && cellularMotionBurstTimestamps.first() < cutoff) {
+            cellularMotionBurstTimestamps.removeFirst()
+        }
+        cellularMotionBurstTimestamps.addLast(nowMs)
+    }
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "HeadlessBurstSched").apply { isDaemon = true }
@@ -166,6 +184,10 @@ object HeadlessBurstCoordinator {
         val netKind = NetworkStateMonitor.currentKind(appCtx)
         val (batPct, isCharging) = readBatteryState(appCtx)
 
+        val isCellularNow = netKind == NetworkKind.CELLULAR
+        val recentCellMotionBursts = if (!manualTest && !fastDoorbellCallCapture && trigger == BurstTriggerKind.MOTION && isCellularNow) {
+            countRecentCellularMotionBursts(now)
+        } else 0
         val skip = HeadlessBurstPolicy.evaluatePreFlight(
             enabled = if (manualTest || fastDoorbellCallCapture) true else cfg.backgroundHeadlessAiEnabled,
             onDeviceAiEnabled = if (manualTest || fastDoorbellCallCapture) true else cfg.onDeviceAiEnabled,
@@ -175,13 +197,14 @@ object HeadlessBurstCoordinator {
             cameraRebooting = CameraRebootController.isRebootingNow(),
             guardCoolingDown = TuyaWebRtcMqttManager.isGuardCoolingDown(),
             isOnline = netKind != NetworkKind.NONE,
-            isCellular = netKind == NetworkKind.CELLULAR,
+            isCellular = isCellularNow,
             allowCellular = if (manualTest || fastDoorbellCallCapture) true else cfg.backgroundHeadlessAllowCellular,
             batteryPct = batPct,
             isCharging = if (manualTest || fastDoorbellCallCapture) true else isCharging,
             minBatteryPct = cfg.backgroundHeadlessMinBatteryPct,
             nowMs = now,
-            lastBurstEndMs = if (manualTest || fastDoorbellCallCapture) 0L else lastBurstEndMs.get()
+            lastBurstEndMs = if (manualTest || fastDoorbellCallCapture) 0L else lastBurstEndMs.get(),
+            recentCellularMotionBurstsLastHour = recentCellMotionBursts
         )
         if (skip != BurstSkipReason.NONE) {
             val skipAr = HeadlessBurstPolicy.arabicSkipLabel(skip)
@@ -230,6 +253,10 @@ object HeadlessBurstCoordinator {
         val motionDetectedFlag = AtomicBoolean(false)
         val vehicleStreak = AtomicInteger(0)
         val vehicleConfirmedFlag = AtomicBoolean(false)
+        val personStreak = AtomicInteger(0)
+        val personConfirmedFlag = AtomicBoolean(false)
+        val maxPersonCount = AtomicInteger(0)
+        val nightIrObserved = AtomicBoolean(false)
         val bestFrameJpegRef = AtomicReference<ByteArray?>(null)
         val bestFrameTierRef = AtomicReference(HeadlessFrameTier.NONE)
         val bestFrameSharpnessRef = AtomicReference(0f)
@@ -286,13 +313,21 @@ object HeadlessBurstCoordinator {
                 onDecodedFrame = { bmp, jpegBytes ->
                     if (preemptRequested.get() || remoteClosed.get()) return@NativeHeadlessWebRtcClient
                     val nonBlank = !LocalMediaStore.isBlankBlackBitmap(bmp)
+                    // Instant-photo first: push the VERY FIRST non-blank doorbell frame to the incoming call UI
+                    // BEFORE ONNX Face AI (~300–1200ms) so the visitor appears on screen immediately!
+                    if (nonBlank && onLiveVisitorUpdate != null && deliveredInitialVisitorFrame.compareAndSet(false, true)) {
+                        runCatching {
+                            onLiveVisitorUpdate.invoke(jpegBytes, null, null, null, false)
+                        }
+                    }
                     val sum = OnDeviceVisionEngine.analyzeHeadlessFrame(appCtx, bmp, jpegBytes)
                     val incomingTier = HeadlessFrameSelector.classifyFrame(
                         nonBlank = nonBlank,
                         knownFaceCount = if (sum.analyzed) sum.knownFaceCount else 0,
                         unknownFaceDetected = sum.analyzed && sum.unknownFaceDetected,
                         motionInRoi = sum.analyzed && sum.motionInRoi,
-                        vehicleCandidate = sum.analyzed && sum.vehicleCandidate
+                        vehicleCandidate = sum.analyzed && sum.vehicleCandidate,
+                        personCandidate = sum.analyzed && sum.personCandidate
                     )
                     val incomingSharp = if (sum.analyzed) sum.primaryKnownSharpness else 0f
                     synchronized(frameSelectionLock) {
@@ -354,12 +389,27 @@ object HeadlessBurstCoordinator {
                     }
                     if (sum.unknownConfirmed) unknownConfirmedFlag.set(true)
                     if (sum.suspiciousActive) suspiciousActiveFlag.set(true)
+                    if (sum.isNightIr) nightIrObserved.set(true)
                     if (sum.vehicleCandidate) {
                         if (vehicleStreak.incrementAndGet() >= 2) {
                             vehicleConfirmedFlag.set(true)
                         }
                     } else {
                         vehicleStreak.set(0)
+                    }
+                    if (sum.personCandidate) {
+                        val blobs = sum.personBlobCount.coerceAtLeast(1)
+                        while (true) {
+                            val curMax = maxPersonCount.get()
+                            if (blobs <= curMax || maxPersonCount.compareAndSet(curMax, blobs)) break
+                        }
+                        val ps = personStreak.incrementAndGet()
+                        // Require 2 consecutive upright person silhouette frames (~0.5–1.0s) so 1-frame AGC/IR glitches never false-alarm!
+                        if (ps >= 2) {
+                            personConfirmedFlag.set(true)
+                        }
+                    } else {
+                        personStreak.set(0)
                     }
                 },
                 onRemoteDisconnected = { _ ->
@@ -371,6 +421,9 @@ object HeadlessBurstCoordinator {
 
             // Connect Native WebRTC over Tuya MQTT TLS
             client.startSync()
+            if (!manualTest && !fastDoorbellCallCapture && trigger == BurstTriggerKind.MOTION && isCellularNow && !preemptRequested.get()) {
+                recordCellularMotionBurst(startedAtMs)
+            }
 
             // Wait up to 12s for first decoded frame (interruptible on preempt/disconnect)
             val gotFirst = firstFrameLatch.await(HeadlessBurstPolicy.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -415,7 +468,8 @@ object HeadlessBurstCoordinator {
                         bestKnownSharpness = bestKnownSharpnessRef.get(),
                         unknownConfirmed = unknownConfirmedFlag.get(),
                         suspiciousActive = suspiciousActiveFlag.get(),
-                        nightWatchActive = nightWatchActive
+                        nightWatchActive = nightWatchActive,
+                        isCellular = isCellularNow
                     )
                     if (decision != HeadlessBurstAction.CONTINUE) {
                         finalAction = decision
@@ -458,65 +512,103 @@ object HeadlessBurstCoordinator {
                     val nonFaceDecision = HeadlessBurstPolicy.decideNonFaceNotification(
                         peopleVehiclesOnly = cfg.backgroundHeadlessPeopleVehiclesOnly,
                         vehicleConfirmed = vehicleConfirmedFlag.get(),
-                        motionDetected = motionDetectedFlag.get() || bestJpeg != null
+                        motionDetected = motionDetectedFlag.get() || bestJpeg != null,
+                        personConfirmed = personConfirmedFlag.get()
                     )
                     when (nonFaceDecision) {
-                        NonFaceAlertDecision.ALERT_VEHICLE -> {
-                            val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "vehicle").second }
-                            LocalMediaStore.pushEvent(
-                                appCtx, "vehicle", "info",
-                                "مركبة أمام الباب",
-                                "تم رصد حركة سيارة أو مركبة داخل نطاق الكاميرا",
+                        NonFaceAlertDecision.ALERT_PERSON -> {
+                            val (pTitle, pDetails) = NightIrVisionPolicy.formatPersonAlertTitleAndDetails(
+                                personCount = maxPersonCount.get().coerceAtLeast(1),
+                                isNight = nightWatchActive || nightIrObserved.get()
+                            )
+                            val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "person").second }
+                            val severity = if (nightWatchActive) "critical" else "warning"
+                            val pushRes = LocalMediaStore.pushEventDetailed(
+                                appCtx, "person_detected", severity,
+                                pTitle,
+                                pDetails,
                                 snapshotUrl = snapUrl
                             )
-                            SmartNotificationCenter.dispatch(
-                                ctx = appCtx,
-                                payload = NotificationEventPayload(
-                                    kind = "vehicle",
-                                    severity = "info",
-                                    title = "مركبة أمام الباب",
-                                    details = "تم رصد حركة سيارة أو مركبة قرب الباب",
-                                    snapshotUrl = snapUrl,
-                                    inlineJpegBytes = bestJpeg
-                                ),
-                                cfgOverride = cfg
+                            if (!pushRes.suppressed) {
+                                SmartNotificationCenter.dispatch(
+                                    ctx = appCtx,
+                                    payload = NotificationEventPayload(
+                                        kind = "person_detected",
+                                        severity = severity,
+                                        title = pTitle,
+                                        details = pDetails,
+                                        snapshotUrl = snapUrl,
+                                        inlineJpegBytes = bestJpeg
+                                    ),
+                                    cfgOverride = cfg
+                                )
+                            }
+                            outcomeLabel = pTitle
+                        }
+                        NonFaceAlertDecision.ALERT_VEHICLE -> {
+                            val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "vehicle").second }
+                            val pushRes = LocalMediaStore.pushEventDetailed(
+                                appCtx, "vehicle", "info",
+                                "مركبة أمام الباب",
+                                "مركبة قرب الباب",
+                                snapshotUrl = snapUrl
                             )
+                            if (!pushRes.suppressed) {
+                                SmartNotificationCenter.dispatch(
+                                    ctx = appCtx,
+                                    payload = NotificationEventPayload(
+                                        kind = "vehicle",
+                                        severity = "info",
+                                        title = "مركبة أمام الباب",
+                                        details = "تم رصد حركة سيارة أو مركبة قرب الباب",
+                                        snapshotUrl = snapUrl,
+                                        inlineJpegBytes = bestJpeg
+                                    ),
+                                    cfgOverride = cfg
+                                )
+                            }
                             outcomeLabel = "تم رصد مركبة"
                         }
                         NonFaceAlertDecision.ALERT_MOTION -> {
                             val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "motion").second }
-                            LocalMediaStore.pushEvent(
+                            val pushRes = LocalMediaStore.pushEventDetailed(
                                 appCtx, "motion", "info",
                                 "حركة أمام الباب",
-                                "تم رصد حركة واضحة قرب الباب",
+                                "حركة قرب الباب",
                                 snapshotUrl = snapUrl
                             )
-                            SmartNotificationCenter.dispatch(
-                                ctx = appCtx,
-                                payload = NotificationEventPayload(
-                                    kind = "motion",
-                                    severity = "info",
-                                    details = "تم رصد حركة واضحة قرب الباب",
-                                    snapshotUrl = snapUrl,
-                                    inlineJpegBytes = bestJpeg
-                                ),
-                                cfgOverride = cfg
-                            )
+                            if (!pushRes.suppressed) {
+                                SmartNotificationCenter.dispatch(
+                                    ctx = appCtx,
+                                    payload = NotificationEventPayload(
+                                        kind = "motion",
+                                        severity = "info",
+                                        details = "تم رصد حركة واضحة قرب الباب",
+                                        snapshotUrl = snapUrl,
+                                        inlineJpegBytes = bestJpeg
+                                    ),
+                                    cfgOverride = cfg
+                                )
+                            }
                             outcomeLabel = "تم توثيق حركة"
                         }
                         NonFaceAlertDecision.SILENT_LOG_ONLY -> {
-                            if (!manualTest && !suppressSilentMotionLog) {
-                                // Muted shadow / ambient noise -> save silent entry in local events log without buzzing user!
+                            if (!manualTest && !suppressSilentMotionLog && cfg.saveSilentShadowEvents) {
+                                // Optional silent shadow logging (disabled by default to prevent shadow JPEG & card spam!)
                                 val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "motion").second }
                                 LocalMediaStore.pushEvent(
                                     appCtx, "motion", "info",
                                     "حركة خفيفة / ظل أمام الباب",
-                                    "تم حفظ الحدث بصمت بدون إشعار (لم يُرصد شخص أو مركبة)",
+                                    "حركة خفيفة بدون إشعار",
                                     snapshotUrl = snapUrl
                                 )
                                 outcomeLabel = "حركة ظل — حُفظت بصمت"
                             } else {
-                                outcomeLabel = if (suppressSilentMotionLog) "اللقطة الفورية محفوظة" else "تم الفحص"
+                                outcomeLabel = when {
+                                    suppressSilentMotionLog -> "اللقطة الفورية محفوظة"
+                                    !manualTest -> "حركة ظل — تم تجاهلها لتوفير المساحة"
+                                    else -> "تم الفحص"
+                                }
                             }
                         }
                     }

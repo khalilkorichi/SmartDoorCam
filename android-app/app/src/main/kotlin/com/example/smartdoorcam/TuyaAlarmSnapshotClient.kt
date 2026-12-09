@@ -435,6 +435,8 @@ object TuyaAlarmSnapshotClient {
     private const val TAG = "TuyaAlarmSnapshot"
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
+    private const val FAST_DOORBELL_CONNECT_TIMEOUT_MS = 2_800
+    private const val FAST_DOORBELL_READ_TIMEOUT_MS = 4_000
     private const val MAX_REDIRECTS = 2
     private const val UNSUPPORTED_CACHE_TTL_MS = 24L * 60L * 60L * 1_000L
     private const val CAP_PREFS_NAME = "sdc_tuya_cap_cache"
@@ -503,14 +505,17 @@ object TuyaAlarmSnapshotClient {
         expectedEventTsMs: Long = 0L,
         preferDoorbellOnly: Boolean = false,
         allowShadowLookup: Boolean = true,
-        allowCloudCaptureFallback: Boolean = true
+        allowCloudCaptureFallback: Boolean = true,
+        fastDoorbellTimeout: Boolean = false
     ): InstantSnapshotResult? {
         if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(creds.deviceId)) return null
         val t0 = System.currentTimeMillis()
+        val connectTimeout = if (fastDoorbellTimeout) FAST_DOORBELL_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+        val readTimeout = if (fastDoorbellTimeout) FAST_DOORBELL_READ_TIMEOUT_MS else READ_TIMEOUT_MS
 
         // Tier 1 + 2: Resolve directly from Pulsar-delivered payload (exact hardware trigger moment!)
         if (alarmPayload != null) {
-            resolveFromPayloadSync(creds, alarmPayload, t0, fromShadow = false)?.let { return it }
+            resolveFromPayloadSync(creds, alarmPayload, t0, fromShadow = false, connectTimeout, readTimeout)?.let { return it }
         }
 
         // Tier 3: If payload was absent (e.g. triggered via shadow poll), fetch latest FRESH DP value from shadow properties
@@ -523,14 +528,14 @@ object TuyaAlarmSnapshotClient {
                 nowMs = t0
             )
             if (shadowPayload != null) {
-                resolveFromPayloadSync(creds, shadowPayload, t0, fromShadow = true)?.let { return it }
+                resolveFromPayloadSync(creds, shadowPayload, t0, fromShadow = true, connectTimeout, readTimeout)?.let { return it }
             }
         }
 
         // Tier 4: Fast Tuya Camera Service cloud capture (~1–2s, zero WebRTC slot burn!)
         // Skip immediately (0ms!) if previously denied (1106) on this Smart Home device.
         if (allowCloudCaptureFallback && !isFeatureCachedUnsupported(creds, "camera_capture", t0)) {
-            captureViaCameraServiceSync(creds, t0)?.let { return it }
+            captureViaCameraServiceSync(creds, t0, connectTimeout, readTimeout)?.let { return it }
         }
 
         return null
@@ -540,11 +545,13 @@ object TuyaAlarmSnapshotClient {
         creds: TuyaCredentials,
         payload: TuyaAlarmPayload,
         startedAtMs: Long,
-        fromShadow: Boolean
+        fromShadow: Boolean,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): InstantSnapshotResult? {
         // 1) Direct HTTPS URL
         payload.directHttpsUrl?.let { directUrl ->
-            val raw = downloadHttpsBytesSync(directUrl)
+            val raw = downloadHttpsBytesSync(directUrl, connectTimeoutMs, readTimeoutMs)
             if (raw != null && TuyaAlarmSnapshotProtocol.isValidImageMagic(raw)) {
                 val elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
                 if (BuildConfig.DEBUG) {
@@ -576,7 +583,7 @@ object TuyaAlarmSnapshotClient {
 
             val downloadUrl = TuyaAlarmSnapshotProtocol.extractHttpsUrlFromApiResponse(signedResp.toString())
             if (downloadUrl != null) {
-                val raw = downloadHttpsBytesSync(downloadUrl)
+                val raw = downloadHttpsBytesSync(downloadUrl, connectTimeoutMs, readTimeoutMs)
                 if (raw != null) {
                     val plain = TuyaAlarmSnapshotProtocol.decryptTuyaEncryptedImage(
                         rawBytes = raw,
@@ -662,7 +669,9 @@ object TuyaAlarmSnapshotClient {
 
     private fun captureViaCameraServiceSync(
         creds: TuyaCredentials,
-        startedAtMs: Long
+        startedAtMs: Long,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): InstantSnapshotResult? {
         val devId = creds.deviceId.trim()
         if (!TuyaAlarmSnapshotProtocol.isValidDeviceId(devId)) return null
@@ -688,7 +697,7 @@ object TuyaAlarmSnapshotClient {
             return null
         }
 
-        val raw = downloadHttpsBytesSync(url) ?: return null
+        val raw = downloadHttpsBytesSync(url, connectTimeoutMs, readTimeoutMs) ?: return null
         if (!TuyaAlarmSnapshotProtocol.isValidImageMagic(raw)) return null
         val elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
         if (BuildConfig.DEBUG) {
@@ -729,22 +738,27 @@ object TuyaAlarmSnapshotClient {
         return true
     }
 
-    /** SSRF-safe HTTPS image download with DNS public-IP check, strict redirect verification, and 8 MB hard limit. */
-    private fun downloadHttpsBytesSync(initialUrl: String): ByteArray? {
+    /** SSRF-safe HTTPS image download with DNS public-IP check, strict redirect verification, keep-alive reuse, and 8 MB hard limit. */
+    private fun downloadHttpsBytesSync(
+        initialUrl: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
+    ): ByteArray? {
         var currentUrl = DoorbellCallEngine.sanitizeSnapshotUrl(initialUrl) ?: return null
         for (hop in 0..MAX_REDIRECTS) {
             var conn: HttpsURLConnection? = null
+            var keepPooledSocket = false
             try {
                 val parsedUri = runCatching { java.net.URI(currentUrl) }.getOrNull() ?: return null
                 val host = parsedUri.host?.takeIf { it.isNotBlank() } ?: return null
                 if (!resolvesStrictlyToPublicIps(host)) return null
                 conn = (URL(currentUrl).openConnection() as? HttpsURLConnection) ?: return null
                 conn.requestMethod = "GET"
-                conn.connectTimeout = CONNECT_TIMEOUT_MS
-                conn.readTimeout = READ_TIMEOUT_MS
+                conn.connectTimeout = connectTimeoutMs
+                conn.readTimeout = readTimeoutMs
                 conn.useCaches = false
                 conn.instanceFollowRedirects = false
-                conn.setRequestProperty("Connection", "close")
+                // Allow HTTP/1.1 keep-alive & TLS session reuse across consecutive alarm snapshots (~150-400ms faster!)
                 val code = conn.responseCode
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     val loc = conn.getHeaderField("Location")?.trim().orEmpty()
@@ -769,6 +783,7 @@ object TuyaAlarmSnapshotClient {
                         out.write(buf, 0, n)
                     }
                 }
+                keepPooledSocket = true
                 return out.toByteArray().takeIf { it.isNotEmpty() }
             } catch (e: Exception) {
                 if (BuildConfig.DEBUG) {
@@ -776,7 +791,9 @@ object TuyaAlarmSnapshotClient {
                 }
                 return null
             } finally {
-                runCatching { conn?.disconnect() }
+                if (!keepPooledSocket) {
+                    runCatching { conn?.disconnect() }
+                }
             }
         }
         return null

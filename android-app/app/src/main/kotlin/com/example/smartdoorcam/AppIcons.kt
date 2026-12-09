@@ -199,6 +199,74 @@ object AppIcons {
         }
     }
 
+    val MicOff: ImageVector by lazy {
+        svgIcon("MicOff") {
+            strokePath {
+                moveTo(2f, 2f); lineTo(22f, 22f)
+                moveTo(15f, 9.34f); verticalLineTo(5f)
+                arcTo(3f, 3f, 0f, false, false, 9.68f, 3.12f)
+                moveTo(9f, 9f); verticalLineTo(11f)
+                arcTo(3f, 3f, 0f, false, false, 14.12f, 13.12f)
+                moveTo(17f, 16.95f)
+                arcTo(7f, 7f, 0f, false, true, 5f, 11f); verticalLineTo(10f)
+                moveTo(19f, 10f); verticalLineTo(11f)
+                arcTo(7f, 7f, 0f, false, true, 18.88f, 12.25f)
+                moveTo(12f, 18f); verticalLineTo(22f)
+                moveTo(8f, 22f); horizontalLineTo(16f)
+            }
+        }
+    }
+
+    val Phone: ImageVector by lazy {
+        svgIcon("Phone") {
+            strokePath(strokeWidth = 2.0f) {
+                moveTo(22f, 16.92f)
+                verticalLineTo(19.92f)
+                arcTo(2f, 2f, 0f, false, true, 19.82f, 21.92f)
+                arcTo(19.79f, 19.79f, 0f, false, true, 11.19f, 18.85f)
+                arcTo(19.5f, 19.5f, 0f, false, true, 5.19f, 12.85f)
+                arcTo(19.79f, 19.79f, 0f, false, true, 2.12f, 4.18f)
+                arcTo(2f, 2f, 0f, false, true, 4.11f, 2f)
+                horizontalLineTo(7.11f)
+                arcTo(2f, 2f, 0f, false, true, 9.11f, 3.72f)
+                curveTo(9.24f, 4.68f, 9.47f, 5.62f, 9.81f, 6.53f)
+                arcTo(2f, 2f, 0f, false, true, 9.36f, 8.64f)
+                lineTo(8.09f, 9.91f)
+                arcTo(16f, 16f, 0f, false, false, 14.09f, 15.91f)
+                lineTo(15.36f, 14.64f)
+                arcTo(2f, 2f, 0f, false, true, 17.47f, 14.19f)
+                curveTo(18.38f, 14.53f, 19.32f, 14.76f, 20.28f, 14.89f)
+                arcTo(2f, 2f, 0f, false, true, 22f, 16.92f)
+                close()
+            }
+        }
+    }
+
+    val PhoneOff: ImageVector by lazy {
+        svgIcon("PhoneOff") {
+            strokePath(strokeWidth = 2.0f) {
+                moveTo(22.5f, 11.8f)
+                curveTo(19.6f, 9.3f, 15.95f, 7.9f, 12f, 7.9f)
+                curveTo(8.05f, 7.9f, 4.4f, 9.3f, 1.5f, 11.8f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 1.3f, 14.2f)
+                lineTo(2.9f, 15.8f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 5.2f, 16.0f)
+                lineTo(7.4f, 14.4f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 8.1f, 12.9f)
+                verticalLineTo(11.4f)
+                curveTo(9.35f, 11.05f, 10.65f, 10.85f, 12f, 10.85f)
+                curveTo(13.35f, 10.85f, 14.65f, 11.05f, 15.9f, 11.4f)
+                verticalLineTo(12.9f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 16.6f, 14.4f)
+                lineTo(18.8f, 16.0f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 21.1f, 15.8f)
+                lineTo(22.7f, 14.2f)
+                arcTo(1.8f, 1.8f, 0f, false, false, 22.5f, 11.8f)
+                close()
+            }
+        }
+    }
+
     val Video: ImageVector by lazy {
         svgIcon("Video") {
             strokePath {

@@ -138,7 +138,7 @@ fun SmartActionDialog(
                 shape = RoundedCornerShape(24.dp),
                 color = p.surface,
                 border = BorderStroke(1.dp, p.borderStrong),
-                shadowElevation = if (p.isDark) 4.dp else 6.dp,
+                shadowElevation = if (p.isDark) 0.dp else 3.dp,
                 modifier = modifier.fillMaxWidth().imePadding()
             ) {
                 Column(
@@ -254,3 +254,13 @@ fun SmartActionDialog(
         }
     }
 }
+
+/**
+ * Non-inline RecomposeScope boundary isolating dialog, modal, dropdown, and filter-tray state reads
+ * so toggling popups NEVER recomposes the enclosing page or feed behind them.
+ */
+@Composable
+internal fun DialogOverlayScope(content: @Composable () -> Unit) {
+    content()
+}
+

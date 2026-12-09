@@ -146,7 +146,7 @@ internal fun SettingsDoorbellCallCard(
     ) {
         SettingSwitchRow(
             title = "شاشة المكالمة الكاملة فوق القفل",
-            subtitle = "تفتح تلقائياً عند قفل الهاتف وتظهر كإشعار مكالمة عائم أثناء استخدام التطبيقات",
+            subtitle = "تظهر تلقائياً عند قفل الهاتف أو كإشعار عائم",
             checked = doorbellFullScreenEnabled,
             onCheckedChange = onToggleFullScreen
         )
@@ -229,7 +229,7 @@ internal fun SettingsDoorbellCallCard(
             HorizontalDivider(color = p.border.copy(alpha = 0.5f))
             SettingSwitchRow(
                 title = "الاستقبال الفوري للجرس (1–2 ثانية)",
-                subtitle = "يتصل بخدمة الرسائل الفورية السحابية ويعود تلقائياً للفحص الدوري الاحتياطي عند عدم تفعيلها",
+                subtitle = "استقبال فوري للرنين مع فحص احتياطي تلقائي",
                 checked = pulsarInstantEnabled,
                 onCheckedChange = onTogglePulsarInstant
             )
@@ -265,9 +265,9 @@ internal fun SettingsDoorbellCallCard(
                     }
                     Text(
                         text = if (cfg.alertsEnabled && pulsarStatus.state == PulsarConnectionState.CONNECTED) {
-                            "خدمة الرسائل الفورية مفعّلة وتستقبل رنين الجرس وتنبيهات الحركة مباشرة فور حدوثها."
+                            "الاستقبال الفوري نشط لتنبيهات الجرس والحركة."
                         } else {
-                            "لتفعيل الاستجابة خلال 1–2 ثانية: فعّل خدمة Message Service المجانية داخل مشروعك في لوحة Tuya IoT Platform (وفي حال عدم تفعيلها يستمر الفحص الاحتياطي تلقائياً)."
+                            "فعّل خدمة الرسائل في حساب الكاميرا للاستجابة الفورية."
                         },
                         fontSize = 10.5.sp,
                         color = p.textSubtle,
@@ -366,7 +366,7 @@ internal fun SettingsDoorbellCallCard(
             )
         }
         Text(
-            text = "محاكاة محلية 100% لاختبار شاشة الرنين والإشعار العائم بدون تشغيل الكاميرا الحقيقية",
+            text = "اختبار شاشة الرنين محلياً بدون تشغيل الكاميرا",
             fontSize = 10.5.sp,
             color = p.textSubtle,
             lineHeight = 15.sp

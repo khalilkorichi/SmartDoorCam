@@ -55,6 +55,7 @@ object NotificationChannelIds {
     const val EXTRA_NAV_SECURITY_TAB = "com.example.smartdoorcam.EXTRA_NAV_SECURITY_TAB"
     const val EXTRA_NAV_SETTINGS_TAB = "com.example.smartdoorcam.EXTRA_NAV_SETTINGS_TAB"
     const val EXTRA_DOORBELL_CALL_ID = "com.example.smartdoorcam.EXTRA_DOORBELL_CALL_ID"
+    const val EXTRA_START_MIC_MUTED = "com.example.smartdoorcam.EXTRA_START_MIC_MUTED"
 }
 
 enum class NotificationNavTarget(
@@ -138,6 +139,7 @@ object NotificationCatalog {
         return when {
             k == "test_preview" || k == "doorbell_ring" -> true
             k == "face_known" || k == "face_unknown" -> cfg.notifyPeopleFaces
+            k == "person_detected" -> cfg.notifyPeopleFaces || cfg.notifyMotionAndSecurity
             k == "motion" || k == "vehicle" || k.startsWith("suspicious") -> cfg.notifyMotionAndSecurity
             k == "night_watch_start" || k == "night_watch_end" -> cfg.notifyNightWatch
             k == "scheduled_photo" || k == "scheduled_video" -> cfg.notifyScheduledCaptures
@@ -269,6 +271,26 @@ object NotificationCatalog {
                 secondaryActionTarget = NotificationNavTarget.LIVE,
                 primaryNavTarget = NotificationNavTarget.EVENTS,
                 cooldownMs = 25_000L
+            )
+
+            "person_detected" -> NotificationVisualSpec(
+                normalizedKind = "person_detected",
+                channelId = NotificationChannelIds.CH_PEOPLE,
+                iconKey = "person",
+                accentColorArgb = COLOR_AMBER,
+                priority = NotificationCompat.PRIORITY_HIGH,
+                category = NotificationCompat.CATEGORY_EVENT,
+                title = cleanTitle.ifEmpty { "شخص أمام الباب" },
+                shortBody = cleanDetails.ifEmpty { "تم رصد حركة شخص قرب الباب$timeSuffix" },
+                expandedBody = "${cleanDetails.ifEmpty { "تم رصد شخص يتحرك أمام الباب وتوثيق اللقطة محلياً." }}$timeSuffix",
+                subText = "رصد شخص",
+                lockscreenSummary = "تم رصد شخص أمام الباب — افتح القفل للعرض",
+                allowDoorOpenAction = false,
+                secondaryActionLabel = "فتح الكاميرا",
+                secondaryActionTarget = NotificationNavTarget.LIVE,
+                primaryNavTarget = NotificationNavTarget.EVENTS,
+                cooldownMs = 25_000L,
+                allowDarkEvidencePhoto = true
             )
 
             "vehicle" -> NotificationVisualSpec(
@@ -685,9 +707,9 @@ object NightWatchTransitionTracker {
         val kind = if (transition == NightWatchTransition.START) "night_watch_start" else "night_watch_end"
         val title = if (transition == NightWatchTransition.START) "بدأت فترة المراقبة الليلية" else "انتهت فترة المراقبة الليلية"
         val details = if (transition == NightWatchTransition.START) {
-            "تم تفعيل الحماية الليلية المشددة ($nightStart إلى $nightEnd)"
+            "الحماية الليلية ($nightStart – $nightEnd)"
         } else {
-            "انتهت الحماية الليلية ($nightStart إلى $nightEnd) وعاد الوضع النهاري المعتاد"
+            "العودة للوضع النهاري"
         }
         LocalMediaStore.pushEvent(
             ctx = appCtx,
@@ -1297,10 +1319,11 @@ object SmartNotificationCenter {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Direct Activity PendingIntent for Answer (trampoline-free on Android 12–15!)
+        // Direct Activity PendingIntent for Answer (trampoline-free on Android 12–15, mic ALWAYS starts muted!)
         val answerIntent = Intent(appCtx, MainActivity::class.java).apply {
             action = IntentSecurityPolicy.ACTION_ANSWER_DOORBELL_CALL
             putExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID, ringing.callId)
+            putExtra(NotificationChannelIds.EXTRA_START_MIC_MUTED, DoorbellCallEngine.ANSWER_STARTS_MIC_MUTED)
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -1396,7 +1419,7 @@ object SmartNotificationCenter {
                 if (safeAvatar != null && !safeAvatar.isRecycled) {
                     builder.setLargeIcon(safeAvatar)
                 }
-                builder.addAction(R.drawable.ic_notif_camera, "الرد والتحدث", answerPi)
+                builder.addAction(R.drawable.ic_notif_camera, "الرد", answerPi)
                 builder.addAction(R.drawable.ic_notif_bell, "رفض", declinePi)
                 builder.addAction(
                     R.drawable.ic_notif_bell,

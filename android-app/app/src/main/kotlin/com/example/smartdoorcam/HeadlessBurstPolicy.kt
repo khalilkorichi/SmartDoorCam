@@ -26,7 +26,8 @@ enum class BurstSkipReason {
     CELLULAR_DISALLOWED,
     LOW_BATTERY,
     COOLDOWN_ACTIVE,
-    GUARD_COOLING_DOWN
+    GUARD_COOLING_DOWN,
+    CELLULAR_BUDGET_EXCEEDED
 }
 
 enum class HeadlessBurstAction {
@@ -39,6 +40,7 @@ enum class HeadlessBurstAction {
 }
 
 enum class NonFaceAlertDecision {
+    ALERT_PERSON,
     ALERT_VEHICLE,
     ALERT_MOTION,
     SILENT_LOG_ONLY
@@ -71,18 +73,25 @@ data class HeadlessFrameSummary(
     val suspiciousReason: String = "",
     val motionInRoi: Boolean = false,
     val vehicleCandidate: Boolean = false,
+    val personCandidate: Boolean = false,
+    val personBlobCount: Int = 0,
+    val isNightIr: Boolean = false,
     val latestSnapshotUrl: String? = null
 )
 
 object HeadlessBurstPolicy {
     const val MOTION_COOLDOWN_MS = 45_000L
+    const val CELLULAR_MOTION_COOLDOWN_MS = 120_000L
+    const val CELLULAR_HOURLY_MOTION_CAP = 6
     const val DOORBELL_COOLDOWN_MS = 15_000L
     const val CONNECT_TIMEOUT_MS = 12_000L
     const val FRESH_INITIAL_TRIGGER_WINDOW_MS = 35_000L
     const val KNOWN_EARLY_EXIT_MIN_MS = 3_000L
     const val KNOWN_SHARP_THRESHOLD = 28f
     const val NORMAL_WINDOW_MS = 7_000L
+    const val CELLULAR_NORMAL_WINDOW_MS = 5_000L
     const val EXTENDED_WINDOW_MS = 20_000L
+    const val CELLULAR_EXTENDED_WINDOW_MS = 10_000L
     const val HARD_WATCHDOG_MS = 25_000L
     const val WAKELOCK_TIMEOUT_MS = 30_000L
     const val POST_BURST_AI_IDLE_RELEASE_MS = 60_000L
@@ -114,6 +123,7 @@ object HeadlessBurstPolicy {
         BurstSkipReason.LOW_BATTERY -> "البطارية أقل من الحد الآمن"
         BurstSkipReason.COOLDOWN_ACTIVE -> "تهدئة قصيرة بعد آخر فحص"
         BurstSkipReason.GUARD_COOLING_DOWN -> "تهدئة حماية الكاميرا مؤقتاً"
+        BurstSkipReason.CELLULAR_BUDGET_EXCEEDED -> "تم بلوغ الحد الساعي لتوفير بيانات الجوال"
     }
 
     fun evaluatePreFlight(
@@ -131,7 +141,8 @@ object HeadlessBurstPolicy {
         isCharging: Boolean,
         minBatteryPct: Int,
         nowMs: Long,
-        lastBurstEndMs: Long
+        lastBurstEndMs: Long,
+        recentCellularMotionBurstsLastHour: Int = 0
     ): BurstSkipReason {
         if (!enabled || !onDeviceAiEnabled) return BurstSkipReason.DISABLED
         if (hasActiveSession || foregroundLiveRequested) return BurstSkipReason.FOREGROUND_ACTIVE
@@ -141,7 +152,16 @@ object HeadlessBurstPolicy {
         if (isCellular && !allowCellular) return BurstSkipReason.CELLULAR_DISALLOWED
         if (!isCharging && batteryPct in 1 until minBatteryPct) return BurstSkipReason.LOW_BATTERY
 
-        val cooldown = if (trigger == BurstTriggerKind.DOORBELL) DOORBELL_COOLDOWN_MS else MOTION_COOLDOWN_MS
+        // Protect 4G/5G data plans against windy/busy-street motion burst storms (DOORBELL is never capped!)
+        if (trigger == BurstTriggerKind.MOTION && isCellular && recentCellularMotionBurstsLastHour >= CELLULAR_HOURLY_MOTION_CAP) {
+            return BurstSkipReason.CELLULAR_BUDGET_EXCEEDED
+        }
+
+        val cooldown = when {
+            trigger == BurstTriggerKind.DOORBELL -> DOORBELL_COOLDOWN_MS
+            isCellular -> CELLULAR_MOTION_COOLDOWN_MS
+            else -> MOTION_COOLDOWN_MS
+        }
         if (lastBurstEndMs > 0L && (nowMs - lastBurstEndMs) < cooldown) {
             return BurstSkipReason.COOLDOWN_ACTIVE
         }
@@ -149,7 +169,20 @@ object HeadlessBurstPolicy {
     }
 
     /**
-     * Evaluates whether an active Headless burst should continue analyzing, extend up to 20s, or close immediately.
+     * When Tuya's exact-moment alarm snapshot already succeeded (`SAVED_NEEDS_OPTIONAL_BURST`),
+     * skip expensive WebRTC follow-up bursts on metered 4G/5G daytime motion to prevent data drain.
+     */
+    fun shouldRunFollowUpBurstAfterInstantSnapshot(
+        isCellular: Boolean,
+        allowCellular: Boolean,
+        isNight: Boolean
+    ): Boolean {
+        if (!isCellular) return true
+        return allowCellular && isNight
+    }
+
+    /**
+     * Evaluates whether an active Headless burst should continue analyzing, extend up to 20s (10s on 4G/5G), or close immediately.
      */
     fun evaluateWindow(
         elapsedSinceBurstStartMs: Long,
@@ -159,14 +192,18 @@ object HeadlessBurstPolicy {
         bestKnownSharpness: Float,
         unknownConfirmed: Boolean,
         suspiciousActive: Boolean,
-        nightWatchActive: Boolean
+        nightWatchActive: Boolean,
+        isCellular: Boolean = false
     ): HeadlessBurstAction {
         if (preemptRequested) return HeadlessBurstAction.STOP_PREEMPTED
         if (elapsedSinceBurstStartMs >= HARD_WATCHDOG_MS) return HeadlessBurstAction.STOP_HARD_WATCHDOG
 
+        val normalWindowMs = if (isCellular) CELLULAR_NORMAL_WINDOW_MS else NORMAL_WINDOW_MS
+        val extendedWindowMs = if (isCellular) CELLULAR_EXTENDED_WINDOW_MS else EXTENDED_WINDOW_MS
+
         val shouldExtend = unknownConfirmed || suspiciousActive || (nightWatchActive && unknownConfirmed)
         if (shouldExtend) {
-            return if (elapsedSinceFirstFrameMs >= EXTENDED_WINDOW_MS) {
+            return if (elapsedSinceFirstFrameMs >= extendedWindowMs) {
                 HeadlessBurstAction.STOP_EXTENDED_TIMEOUT
             } else {
                 HeadlessBurstAction.CONTINUE
@@ -180,22 +217,25 @@ object HeadlessBurstPolicy {
             return HeadlessBurstAction.STOP_KNOWN_CONFIRMED
         }
 
-        if (elapsedSinceFirstFrameMs >= NORMAL_WINDOW_MS) {
+        if (elapsedSinceFirstFrameMs >= normalWindowMs) {
             return HeadlessBurstAction.STOP_NORMAL_TIMEOUT
         }
         return HeadlessBurstAction.CONTINUE
     }
 
     /**
-     * Decides final notification behavior when a motion burst ends WITHOUT detecting any human face.
-     * - `peopleVehiclesOnly = true`: alerts ONLY if coherent vehicle motion was confirmed; shadows/wind are logged silently!
+     * Decides final notification behavior when a motion burst ends WITHOUT detecting a clear frontal face.
+     * - `personConfirmed = true`: ALWAYS alerts (`ALERT_PERSON`) so walking night-IR pedestrians are NEVER misclassified as shadows!
+     * - `peopleVehiclesOnly = true`: alerts on confirmed person or vehicle; diffuse shadows/wind fall to `SILENT_LOG_ONLY`.
      * - `peopleVehiclesOnly = false`: alerts on standard motion too.
      */
     fun decideNonFaceNotification(
         peopleVehiclesOnly: Boolean,
         vehicleConfirmed: Boolean,
-        motionDetected: Boolean
+        motionDetected: Boolean,
+        personConfirmed: Boolean = false
     ): NonFaceAlertDecision {
+        if (personConfirmed) return NonFaceAlertDecision.ALERT_PERSON
         if (vehicleConfirmed) return NonFaceAlertDecision.ALERT_VEHICLE
         if (!motionDetected) return NonFaceAlertDecision.SILENT_LOG_ONLY
         return if (peopleVehiclesOnly) NonFaceAlertDecision.SILENT_LOG_ONLY else NonFaceAlertDecision.ALERT_MOTION
@@ -248,13 +288,14 @@ object HeadlessFrameSelector {
         knownFaceCount: Int,
         unknownFaceDetected: Boolean,
         motionInRoi: Boolean,
-        vehicleCandidate: Boolean
+        vehicleCandidate: Boolean,
+        personCandidate: Boolean = false
     ): HeadlessFrameTier {
         if (!nonBlank) return HeadlessFrameTier.NONE
         return when {
             knownFaceCount > 0 -> HeadlessFrameTier.KNOWN_FACE
             unknownFaceDetected -> HeadlessFrameTier.UNKNOWN_FACE
-            motionInRoi || vehicleCandidate -> HeadlessFrameTier.ACTIVE_MOTION_OR_VEHICLE
+            motionInRoi || vehicleCandidate || personCandidate -> HeadlessFrameTier.ACTIVE_MOTION_OR_VEHICLE
             else -> HeadlessFrameTier.FIRST_CLEAR
         }
     }
@@ -292,7 +333,10 @@ object VehicleShadowClassifier {
         val aspectRatio: Float,
         val fillDensity: Float,
         val meanEdgeEnergy: Float,
-        val isVehicleCandidate: Boolean
+        val isVehicleCandidate: Boolean,
+        val isPersonCandidate: Boolean = false,
+        val personBlobCount: Int = 0,
+        val isLowLightScene: Boolean = false
     )
 
     fun analyze(
@@ -306,6 +350,34 @@ object VehicleShadowClassifier {
         if (width < 16 || height < 16 || prevLuma.size < total || currLuma.size < total) {
             return MotionMetrics(0, 0f, 0f, 0f, 0f, 0f, 0f, false)
         }
+
+        // Pass 1: Estimate frame mean luma & global illumination shift (adapts cleanly to Night-IR vs daylight!)
+        var lumSum = 0L
+        var signedDiffSum = 0L
+        var roiCount = 0
+        for (i in 0 until total) {
+            if (roiMask != null && i < roiMask.size && !roiMask[i]) continue
+            val cur = currLuma[i].toInt() and 0xFF
+            val prv = prevLuma[i].toInt() and 0xFF
+            lumSum += cur
+            signedDiffSum += (cur - prv)
+            roiCount++
+        }
+        val meanLum = if (roiCount > 0) lumSum.toFloat() / roiCount.toFloat() else 128f
+        val globalMeanShift = if (roiCount > 0) (signedDiffSum.toFloat() / roiCount.toFloat()) else 0f
+        val isLowLight = meanLum < 92f
+
+        // Adaptive Night-IR thresholds: dim IR walkers often differ by 14..22 luma levels rather than >24!
+        val diffThresh = when {
+            meanLum < 60f -> 14
+            meanLum < 95f -> 17
+            else -> 22
+        }
+        val edgeScale = (meanLum / 120f).coerceIn(0.42f, 1.0f)
+
+        // Pass 2: Build foreground binary mask + global bounding stats + per-pixel structural edge delta
+        val fgMask = BooleanArray(total)
+        val edgeMap = IntArray(total)
         var minX = width
         var maxX = -1
         var minY = height
@@ -314,6 +386,23 @@ object VehicleShadowClassifier {
         var edgeSum = 0L
         var edgeCount = 0
 
+        // Reject sudden whole-frame AGC / IR-LED / porch-light jumps (|globalMeanShift| > 32)
+        if (abs(globalMeanShift) > 32f) {
+            return MotionMetrics(0, 0f, 0f, 0f, 0f, 0f, 0f, false, false, 0, isLowLight)
+        }
+
+        // Only subtract small uniform global auto-exposure shift if nearly half the scene shifted uniformly
+        val rawShiftedApprox = if (abs(globalMeanShift) in 4f..32f) {
+            var uniformHits = 0
+            val shiftInt = globalMeanShift.toInt()
+            for (i in 0 until total step 4) {
+                if (roiMask != null && i < roiMask.size && !roiMask[i]) continue
+                val d = (currLuma[i].toInt() and 0xFF) - (prevLuma[i].toInt() and 0xFF)
+                if (abs(d - shiftInt) <= 6) uniformHits++
+            }
+            if (roiCount > 0 && (uniformHits * 4).toFloat() / roiCount.toFloat() > 0.55f) shiftInt else 0
+        } else 0
+
         for (y in 1 until height - 1) {
             val rowOff = y * width
             for (x in 1 until width - 1) {
@@ -321,28 +410,32 @@ object VehicleShadowClassifier {
                 if (roiMask != null && idx < roiMask.size && !roiMask[idx]) continue
                 val cur = currLuma[idx].toInt() and 0xFF
                 val prv = prevLuma[idx].toInt() and 0xFF
-                val diff = abs(cur - prv)
-                if (diff > 24) {
+                val diff = abs((cur - prv) - rawShiftedApprox)
+                if (diff > diffThresh) {
+                    fgMask[idx] = true
                     changed++
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
                     if (y > maxY) maxY = y
 
-                    // Structural edge energy delta (high on vehicle panels/grille/wheels, near-zero on diffuse shadows!)
+                    // Structural edge energy delta (high on human silhouettes & vehicle bodies, near-zero on diffuse shadows!)
                     val curGx = abs((currLuma[idx + 1].toInt() and 0xFF) - (currLuma[idx - 1].toInt() and 0xFF))
                     val curGy = abs((currLuma[idx + width].toInt() and 0xFF) - (currLuma[idx - width].toInt() and 0xFF))
                     val prvGx = abs((prevLuma[idx + 1].toInt() and 0xFF) - (prevLuma[idx - 1].toInt() and 0xFF))
                     val prvGy = abs((prevLuma[idx + width].toInt() and 0xFF) - (prevLuma[idx - width].toInt() and 0xFF))
                     val edgeDelta = abs((curGx + curGy) - (prvGx + prvGy))
+                    edgeMap[idx] = edgeDelta
                     edgeSum += edgeDelta
                     edgeCount++
                 }
             }
         }
 
-        if (changed < 40 || maxX <= minX || maxY <= minY) {
-            return MotionMetrics(changed, 0f, 0f, 0f, 0f, 0f, 0f, false)
+        if (changed < 32 || maxX <= minX || maxY <= minY ||
+            (roiCount > 0 && changed.toFloat() / roiCount.toFloat() > 0.65f)
+        ) {
+            return MotionMetrics(changed, 0f, 0f, 0f, 0f, 0f, 0f, false, false, 0, isLowLight)
         }
 
         val bw = (maxX - minX + 1).toFloat()
@@ -355,13 +448,108 @@ object VehicleShadowClassifier {
         val fillDensity = (changed.toFloat() / bboxArea).coerceIn(0f, 1f)
         val meanEdgeEnergy = if (edgeCount > 0) edgeSum.toFloat() / edgeCount.toFloat() else 0f
 
-        // Coherent vehicle signature: substantial horizontal/solid body + strong structural edge change (rejects soft shadows & wind leaves!)
-        val isVehicle = wFrac >= 0.24f &&
+        // Pass 3: Fast 4-connected component labeling (CCL) so 2+ walking people are measured individually
+        // instead of smeared into one sparse low-density global box!
+        val visited = BooleanArray(total)
+        val queue = IntArray(total)
+        var personBlobs = 0
+        var componentVehicle = false
+        val minPersonEdge = (11.0f * edgeScale).coerceAtLeast(5.5f)
+        val minVehicleEdge = (18.0f * edgeScale).coerceAtLeast(9.0f)
+
+        for (y in minY..maxY) {
+            val rowOff = y * width
+            for (x in minX..maxX) {
+                val startIdx = rowOff + x
+                if (!fgMask[startIdx] || visited[startIdx]) continue
+                var head = 0
+                var tail = 0
+                queue[tail++] = startIdx
+                visited[startIdx] = true
+                var cMinX = x; var cMaxX = x
+                var cMinY = y; var cMaxY = y
+                var cPix = 0
+                var cEdge = 0L
+
+                while (head < tail) {
+                    val u = queue[head++]
+                    val ux = u % width
+                    val uy = u / width
+                    cPix++
+                    cEdge += edgeMap[u]
+                    if (ux < cMinX) cMinX = ux
+                    if (ux > cMaxX) cMaxX = ux
+                    if (uy < cMinY) cMinY = uy
+                    if (uy > cMaxY) cMaxY = uy
+
+                    // 4-connected neighbors
+                    val n1 = u - 1
+                    if (ux > 1 && fgMask[n1] && !visited[n1]) { visited[n1] = true; queue[tail++] = n1 }
+                    val n2 = u + 1
+                    if (ux < width - 2 && fgMask[n2] && !visited[n2]) { visited[n2] = true; queue[tail++] = n2 }
+                    val n3 = u - width
+                    if (uy > 1 && fgMask[n3] && !visited[n3]) { visited[n3] = true; queue[tail++] = n3 }
+                    val n4 = u + width
+                    if (uy < height - 2 && fgMask[n4] && !visited[n4]) { visited[n4] = true; queue[tail++] = n4 }
+                }
+
+                if (cPix < 36) continue // Ignore tiny noise / moths / wind leaves
+                val cw = (cMaxX - cMinX + 1).toFloat()
+                val ch = (cMaxY - cMinY + 1).toFloat()
+                val cwFrac = cw / width.toFloat()
+                val chFrac = ch / height.toFloat()
+                val cAreaFrac = (cw * ch) / total.toFloat()
+                val cAspect = cw / ch
+                val cFill = (cPix.toFloat() / (cw * ch)).coerceIn(0f, 1f)
+                val cMeanEdge = cEdge.toFloat() / cPix.toFloat()
+
+                // Coherent upright human silhouette check FIRST so close-up touching pedestrian pairs (aspect 0.95..1.35)
+                // are NEVER misclassified as a vehicle! Rejects diffuse shadows (low cMeanEdge) & tiny foliage.
+                val isUprightPerson = chFrac >= 0.14f &&
+                    cwFrac in 0.03f..0.40f &&
+                    cAreaFrac in 0.004f..0.38f &&
+                    cAspect in 0.16f..0.95f &&
+                    cFill >= 0.25f &&
+                    cMeanEdge >= minPersonEdge
+                // Pair walking closely side-by-side touching in silhouette (wider upright pair, still tall & high-edge)
+                val isTouchingPair = !isUprightPerson &&
+                    chFrac >= 0.20f &&
+                    cwFrac in 0.12f..0.46f &&
+                    cAspect in 0.95f..1.35f &&
+                    cFill >= 0.28f &&
+                    cMeanEdge >= minPersonEdge * 1.1f
+                if (isUprightPerson) {
+                    personBlobs++
+                    continue
+                } else if (isTouchingPair) {
+                    personBlobs += 2
+                    continue
+                }
+
+                // Component vehicle check: large wide horizontal body with strong structural edges
+                val isCompVehicle = cwFrac >= 0.24f &&
+                    chFrac >= 0.16f &&
+                    cAreaFrac in 0.08f..0.82f &&
+                    cAspect in 1.36f..3.8f &&
+                    cFill >= 0.26f &&
+                    cMeanEdge >= minVehicleEdge
+                if (isCompVehicle) {
+                    componentVehicle = true
+                }
+            }
+        }
+
+        // Global vehicle signature (preserved for multi-part car motion such as headlights + bumper moving together)
+        val globalVehicle = wFrac >= 0.24f &&
             hFrac >= 0.16f &&
             bboxAreaFrac in 0.08f..0.82f &&
             aspect in 0.75f..3.8f &&
             fillDensity >= 0.26f &&
-            meanEdgeEnergy >= 18f
+            meanEdgeEnergy >= minVehicleEdge &&
+            personBlobs == 0
+
+        val isVehicle = componentVehicle || globalVehicle
+        val isPerson = !isVehicle && personBlobs >= 1
 
         return MotionMetrics(
             changedPixels = changed,
@@ -371,7 +559,10 @@ object VehicleShadowClassifier {
             aspectRatio = aspect,
             fillDensity = fillDensity,
             meanEdgeEnergy = meanEdgeEnergy,
-            isVehicleCandidate = isVehicle
+            isVehicleCandidate = isVehicle,
+            isPersonCandidate = isPerson,
+            personBlobCount = if (isPerson) personBlobs else 0,
+            isLowLightScene = isLowLight
         )
     }
 }

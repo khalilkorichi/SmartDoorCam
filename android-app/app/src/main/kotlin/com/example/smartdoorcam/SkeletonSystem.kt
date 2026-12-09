@@ -21,11 +21,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -46,6 +48,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 /**
@@ -565,41 +568,132 @@ fun TimelineRowSkeleton(modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun EventRowCardSkeleton(modifier: Modifier = Modifier) {
+fun EventRowCardSkeleton(
+    modifier: Modifier = Modifier,
+    isFirstInDay: Boolean = false,
+    isLastInDay: Boolean = false
+) {
     val p = LocalAppPalette.current
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = p.surface,
-        border = BorderStroke(1.dp, p.border),
-        shadowElevation = 0.dp,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SkeletonBox(
-                modifier = Modifier.size(width = 84.dp, height = 60.dp),
-                shape = RoundedCornerShape(12.dp)
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SkeletonTextLine(widthFraction = 0.62f, height = 12.dp)
-                    SkeletonTextLine(width = 44.dp, height = 10.dp)
+    val railLineColor = p.border.copy(alpha = if (p.isDark) 0.78f else 0.82f)
+    val nodeDotColor = p.border
+    val nodeHaloColor = p.border.copy(alpha = if (p.isDark) 0.28f else 0.35f)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .drawBehind {
+                val railX = if (layoutDirection == LayoutDirection.Rtl) {
+                    size.width - 51.dp.toPx()
+                } else {
+                    51.dp.toPx()
                 }
-                SkeletonTextLine(widthFraction = 0.90f, height = 10.5.dp)
-                SkeletonTextLine(widthFraction = 0.46f, height = 9.5.dp)
+                val nodeY = 25.dp.toPx().coerceAtMost(size.height * 0.5f)
+                val haloR = 7.dp.toPx()
+                val dotR = 4.dp.toPx()
+                val strokeW = 1.8.dp.toPx()
+                val lineGap = haloR + 1.5.dp.toPx()
+                if (!isFirstInDay) {
+                    val topEnd = (nodeY - lineGap).coerceAtLeast(0f)
+                    if (topEnd > 0f) {
+                        drawLine(
+                            color = railLineColor,
+                            start = Offset(railX, 0f),
+                            end = Offset(railX, topEnd),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                if (!isLastInDay) {
+                    val botStart = (nodeY + lineGap).coerceAtMost(size.height)
+                    if (size.height > botStart) {
+                        drawLine(
+                            color = railLineColor,
+                            start = Offset(railX, botStart),
+                            end = Offset(railX, size.height),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                drawCircle(color = nodeHaloColor, radius = haloR, center = Offset(railX, nodeY))
+                drawCircle(color = nodeDotColor, radius = dotR, center = Offset(railX, nodeY))
             }
-            SkeletonCircle(size = 28.dp)
+            .padding(bottom = if (isLastInDay) 2.dp else 10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        // 1:1 mirror of RTL timeline clock column (42.dp + 18.dp track = 60.dp)
+        Column(
+            modifier = Modifier
+                .width(42.dp)
+                .padding(top = 13.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            SkeletonTextLine(width = 30.dp, height = 10.dp)
+            SkeletonTextLine(width = 14.dp, height = 8.dp)
         }
+        Spacer(modifier = Modifier.width(18.dp))
+
+        // 1:1 mirror of enlarged EventRowCard (18.dp radius, 11.dp pad, 98×80 photo, full-width body)
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = p.surface,
+            border = BorderStroke(1.dp, p.border),
+            shadowElevation = 0.dp,
+            modifier = Modifier.weight(1f)
+        ) {
+            Row(
+                modifier = Modifier.padding(11.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                SkeletonBox(
+                    modifier = Modifier.size(width = 98.dp, height = 80.dp),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SkeletonTextLine(widthFraction = 0.72f, height = 12.5.dp)
+                        SkeletonCircle(size = 18.dp)
+                    }
+                    SkeletonTextLine(widthFraction = 0.92f, height = 10.5.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SkeletonTextLine(width = 58.dp, height = 9.5.dp)
+                        SkeletonPill(width = 76.dp, height = 22.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventDaySeparatorSkeleton(isFirstSection: Boolean) {
+    val p = LocalAppPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = if (isFirstSection) 6.dp else 18.dp, bottom = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        SkeletonPill(width = 148.dp, height = 26.dp)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(p.border.copy(alpha = 0.75f))
+        )
     }
 }
 
@@ -607,14 +701,16 @@ fun EventRowCardSkeleton(modifier: Modifier = Modifier) {
 fun EventsListSkeleton(modifier: Modifier = Modifier) {
     val p = LocalAppPalette.current
     SkeletonContainer(announcementAr = "جاري تحميل سجل الأحداث", modifier = modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
             // 1:1 mirror of scrollable EventsCompactTodaySummaryStrip (first item inside LazyColumn)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = p.surface,
                 border = BorderStroke(1.dp, p.border),
                 shadowElevation = 0.dp,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -632,17 +728,15 @@ fun EventsListSkeleton(modifier: Modifier = Modifier) {
                     }
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SkeletonTextLine(width = 126.dp, height = 12.dp)
-                SkeletonPill(width = 28.dp, height = 18.dp)
-            }
-            repeat(6) {
-                EventRowCardSkeleton()
-            }
+            // Day 1 timeline group (3 connected cards)
+            EventDaySeparatorSkeleton(isFirstSection = true)
+            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = false)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true)
+            // Day 2 distinct gap + separator + 2 connected cards
+            EventDaySeparatorSkeleton(isFirstSection = false)
+            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true)
         }
     }
 }
@@ -980,9 +1074,9 @@ fun LoadMoreSkeletonFooter(
                 }
             }
             LoadMoreSkeletonMode.EVENTS_LIST -> {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EventCardSkeleton()
-                    EventCardSkeleton()
+                Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                    EventRowCardSkeleton(isFirstInDay = false, isLastInDay = false)
+                    EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true)
                 }
             }
             LoadMoreSkeletonMode.FACES_LIST -> {

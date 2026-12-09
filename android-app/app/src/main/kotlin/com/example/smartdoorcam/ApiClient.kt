@@ -42,7 +42,8 @@ data class ServerConfig(
     val preferTurnRelay: Boolean = false,        // Prefer TURN Relay immediately for restrictive 4G/5G CGNAT networks
     val backgroundHeadlessAiEnabled: Boolean = false,      // On-Demand Headless Native WebRTC burst on doorbell/motion
     val backgroundHeadlessAllowCellular: Boolean = true,   // Allow headless bursts on Wi-Fi + 4G/5G (default ON)
-    val backgroundHeadlessPeopleVehiclesOnly: Boolean = true, // Alert only on people & vehicles (mute shadows, log silently)
+    val backgroundHeadlessPeopleVehiclesOnly: Boolean = true, // Alert only on people & vehicles (mute shadows)
+    val saveSilentShadowEvents: Boolean = false,           // Default FALSE: avoid storing spammy shadow JPEGs & silent cards
     val backgroundHeadlessMinBatteryPct: Int = 15,         // Auto-pause background bursts below 15% battery (when unplugged)
     val disableAnimations: Boolean = false,                // Swaps root MotionScheme -> InstantMotionScheme & disables shimmer
     val autoCheckUpdates: Boolean = true,                  // 24h WorkManager + optional silent launch GitHub Releases check
@@ -167,6 +168,7 @@ object AppPrefs {
     private const val KEY_BG_HEADLESS_AI = "bg_headless_ai_enabled"
     private const val KEY_BG_HEADLESS_CELL = "bg_headless_allow_cellular"
     private const val KEY_BG_HEADLESS_PV_ONLY = "bg_headless_people_vehicles_only"
+    private const val KEY_SAVE_SILENT_SHADOWS = "save_silent_shadow_events"
     private const val KEY_BG_HEADLESS_MIN_BAT = "bg_headless_min_battery_pct"
     private const val KEY_DISABLE_ANIMATIONS = "disable_animations"
     private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
@@ -217,6 +219,7 @@ object AppPrefs {
             backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, false),
             backgroundHeadlessAllowCellular = sp.getBoolean(KEY_BG_HEADLESS_CELL, true),
             backgroundHeadlessPeopleVehiclesOnly = sp.getBoolean(KEY_BG_HEADLESS_PV_ONLY, true),
+            saveSilentShadowEvents = sp.getBoolean(KEY_SAVE_SILENT_SHADOWS, false),
             backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 15).coerceIn(5, 50),
             disableAnimations = sp.getBoolean(KEY_DISABLE_ANIMATIONS, false),
             autoCheckUpdates = sp.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
@@ -280,6 +283,7 @@ object AppPrefs {
                 backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, false),
                 backgroundHeadlessAllowCellular = sp.getBoolean(KEY_BG_HEADLESS_CELL, true),
                 backgroundHeadlessPeopleVehiclesOnly = sp.getBoolean(KEY_BG_HEADLESS_PV_ONLY, true),
+                saveSilentShadowEvents = sp.getBoolean(KEY_SAVE_SILENT_SHADOWS, false),
                 backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 15).coerceIn(5, 50),
                 disableAnimations = sp.getBoolean(KEY_DISABLE_ANIMATIONS, false),
                 autoCheckUpdates = sp.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
@@ -327,6 +331,7 @@ object AppPrefs {
                 .putBoolean(KEY_BG_HEADLESS_AI, cleanCfg.backgroundHeadlessAiEnabled)
                 .putBoolean(KEY_BG_HEADLESS_CELL, cleanCfg.backgroundHeadlessAllowCellular)
                 .putBoolean(KEY_BG_HEADLESS_PV_ONLY, cleanCfg.backgroundHeadlessPeopleVehiclesOnly)
+                .putBoolean(KEY_SAVE_SILENT_SHADOWS, cleanCfg.saveSilentShadowEvents)
                 .putInt(KEY_BG_HEADLESS_MIN_BAT, cleanCfg.backgroundHeadlessMinBatteryPct.coerceIn(5, 50))
                 .putBoolean(KEY_DISABLE_ANIMATIONS, cleanCfg.disableAnimations)
                 .putBoolean(KEY_AUTO_CHECK_UPDATES, cleanCfg.autoCheckUpdates)

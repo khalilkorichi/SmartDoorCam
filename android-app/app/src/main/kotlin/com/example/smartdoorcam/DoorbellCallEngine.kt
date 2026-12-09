@@ -52,7 +52,8 @@ sealed class DoorbellCallState {
         val matchConfidencePct: Int? = null,
         val isKnown: Boolean = false,
         val isSimulated: Boolean = false,
-        val muted: Boolean = false
+        val muted: Boolean = false,
+        val mutedByVolumeKey: Boolean = false
     ) : DoorbellCallState()
 
     data class Answered(
@@ -112,10 +113,19 @@ data class DoorbellDedupSnapshot(
     val recentEventIds: List<String> = emptyList()
 )
 
+data class CircularDragEvaluation(
+    val clampedDx: Float,
+    val clampedDy: Float,
+    val progress: Float,
+    val thresholdReached: Boolean
+)
+
 /**
  * Pure-Kotlin, zero-Android-dependency Doorbell Incoming Call engine:
  * - State transitions (`Idle` <-> `Ringing` -> `Answered` / `Declined` / `TimedOut` / `Ended`)
  * - Configurable ring timeout clamped strictly to 35..45s (default 40s)
+ * - Samsung One UI 360-degree circular drag threshold math & hardware volume-key mute policy
+ * - Privacy-by-default post-answer microphone mute invariant (`ANSWER_STARTS_MIC_MUTED = true`)
  * - Cross-source deduplication between 1–2s Tuya Pulsar push and 15s Tuya Cloud shadow fallback
  * - Strict depth-bounded JSON parser & allowlisted classifier for decrypted Tuya Pulsar payloads
  * - Zero-emoji Arabic display helpers for incoming call screen & CallStyle notifications
@@ -124,6 +134,10 @@ object DoorbellCallEngine {
     const val MIN_TIMEOUT_SECONDS = 35
     const val DEFAULT_TIMEOUT_SECONDS = 40
     const val MAX_TIMEOUT_SECONDS = 45
+
+    const val SAMSUNG_DRAG_TRIGGER_THRESHOLD = 0.82f
+    const val DOOR_OPEN_HOLD_MS = 650L
+    const val ANSWER_STARTS_MIC_MUTED = true
 
     const val RING_COOLDOWN_MS = 20_000L
     const val EVENT_TS_DEDUP_WINDOW_MS = 25_000L
@@ -207,10 +221,57 @@ object DoorbellCallEngine {
         return when {
             ringing.isKnown && cleanRole.isNotEmpty() -> cleanRole
             ringing.isKnown -> "شخص معروف"
-            ringing.photoLoading -> "جاري التقاط صورة الباب"
-            else -> "غير مسجل في قاعدة الوجوه"
+            ringing.photoLoading -> "جاري التقاط الصورة"
+            else -> "زائر غير مسجل"
         }
     }
+
+    /**
+     * Pure 360-degree circular drag physics math matching Samsung One UI incoming call rings:
+     * - Clamps raw drag displacement `(dx, dy)` smoothly onto the outer ring radius `maxRadiusPx`.
+     * - Computes normalized radial progress in `0f..1f`.
+     * - Triggers action ONLY when `progress >= triggerThreshold` (default `0.82f`), guarding against accidental taps.
+     */
+    fun evaluateCircularDrag(
+        dx: Float,
+        dy: Float,
+        maxRadiusPx: Float,
+        triggerThreshold: Float = SAMSUNG_DRAG_TRIGGER_THRESHOLD
+    ): CircularDragEvaluation {
+        if (!dx.isFinite() || !dy.isFinite() || !maxRadiusPx.isFinite() || maxRadiusPx <= 0f) {
+            return CircularDragEvaluation(0f, 0f, 0f, false)
+        }
+        val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (!dist.isFinite() || dist <= 0f) {
+            return CircularDragEvaluation(0f, 0f, 0f, false)
+        }
+        val scale = if (dist > maxRadiusPx) maxRadiusPx / dist else 1f
+        val clampedDx = dx * scale
+        val clampedDy = dy * scale
+        val progress = (dist / maxRadiusPx).coerceIn(0f, 1f)
+        val safeThreshold = if (triggerThreshold.isFinite()) triggerThreshold.coerceIn(0.5f, 1.0f) else SAMSUNG_DRAG_TRIGGER_THRESHOLD
+        return CircularDragEvaluation(
+            clampedDx = clampedDx,
+            clampedDy = clampedDy,
+            progress = progress,
+            thresholdReached = progress >= safeThreshold
+        )
+    }
+
+    /**
+     * Hardware Volume Up / Volume Down keys MUST intercept and silence ringing without altering OS media volume
+     * or dismissing the call screen whenever the doorbell call is actively ringing.
+     */
+    fun shouldInterceptVolumeKey(state: DoorbellCallState): Boolean =
+        state is DoorbellCallState.Ringing
+
+    /**
+     * Privacy-by-default invariant: answering a doorbell call NEVER opens the home microphone automatically.
+     * Even if a caller/intent omits or overrides an extra, the live session starts strictly muted until manual tap.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun resolvePostAnswerMicMuted(requestedStartMutedExtra: Boolean? = null): Boolean =
+        ANSWER_STARTS_MIC_MUTED
 
     /**
      * Evaluates whether a new incoming doorbell trigger should initiate a call or be deduplicated.
@@ -361,12 +422,19 @@ object DoorbellCallEngine {
 
     fun setMuted(current: DoorbellCallState, callId: String, muted: Boolean): DoorbellCallState {
         if (current !is DoorbellCallState.Ringing || current.callId != callId) return current
-        return current.copy(muted = muted)
+        return current.copy(muted = muted, mutedByVolumeKey = if (muted) current.mutedByVolumeKey else false)
+    }
+
+    fun muteByVolumeKey(current: DoorbellCallState, callId: String): DoorbellCallState {
+        if (current !is DoorbellCallState.Ringing) return current
+        if (callId.isNotBlank() && current.callId != callId) return current
+        return current.copy(muted = true, mutedByVolumeKey = true)
     }
 
     fun toggleMute(current: DoorbellCallState, callId: String): DoorbellCallState {
         if (current !is DoorbellCallState.Ringing || current.callId != callId) return current
-        return current.copy(muted = !current.muted)
+        val nextMuted = !current.muted
+        return current.copy(muted = nextMuted, mutedByVolumeKey = if (nextMuted) current.mutedByVolumeKey else false)
     }
 
     fun answer(current: DoorbellCallState, callId: String, nowMs: Long): DoorbellCallState {

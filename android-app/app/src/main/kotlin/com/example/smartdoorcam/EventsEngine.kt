@@ -22,6 +22,29 @@ data class EventsPageWindow(
     val hasMore: Boolean
 )
 
+enum class TimelineNodeTone {
+    SUSPICIOUS,
+    UNKNOWN_OR_ALERT,
+    KNOWN_OR_DOOR,
+    INFO_ACCENT,
+    NEUTRAL
+}
+
+data class EventTimelineEntry(
+    val event: DoorEventItem,
+    val dayKey: String,
+    val dayHeaderArabic: String,
+    val dayItemCount: Int,
+    val timeShortArabic: String,
+    val timeClockPart: String,
+    val timePeriodPart: String,
+    val isFirstInDay: Boolean,
+    val isLastInDay: Boolean,
+    val showDaySeparatorBefore: Boolean,
+    val isFirstDaySection: Boolean,
+    val nodeTone: TimelineNodeTone
+)
+
 /**
  * Pure JVM-testable engine for Events filtering, instant Arabic/date/time search,
  * day/night filtering, sorting, Arabic calendar day counts, day grouping, and lazy pagination.
@@ -29,11 +52,179 @@ data class EventsPageWindow(
 object EventsEngine {
 
     const val DEFAULT_PAGE_SIZE: Int = 12
+    private val MATCH_PCT_REGEX = Regex("(?:تطابق\\s*)?(\\d{1,3})\\s*%")
+    private val TIME_RANGE_REGEX = Regex("(\\d{2}:\\d{2})\\s*إلى\\s*(\\d{2}:\\d{2})")
+    private val SECONDS_REGEX = Regex("(\\d+)\\s*ث")
+    private val COUNT_REGEX = Regex("(\\d+)\\s*(?:مرات|مرة)")
+
+    fun classifyTimelineNodeTone(e: DoorEventItem): TimelineNodeTone = when {
+        e.severity == "critical" || e.kind.startsWith("suspicious") -> TimelineNodeTone.SUSPICIOUS
+        e.kind == "face_unknown" || e.kind == "person_detected" || e.kind == "doorbell_ring" || e.severity == "warning" -> TimelineNodeTone.UNKNOWN_OR_ALERT
+        e.kind == "face_known" || e.kind == "door_open" || e.kind == "door_close" -> TimelineNodeTone.KNOWN_OR_DOOR
+        e.kind == "night_watch_start" || e.kind == "night_watch_end" ||
+            e.kind == "scheduled_video" || e.kind == "scheduled_photo" ||
+            e.kind == "vehicle" || e.kind == "device_restart" || e.kind == "session_flush" -> TimelineNodeTone.INFO_ACCENT
+        else -> TimelineNodeTone.NEUTRAL
+    }
+
+    fun splitTimeClockAndPeriod(time12Short: String): Pair<String, String> {
+        val trimmed = time12Short.trim()
+        if (trimmed.isEmpty()) return "" to ""
+        val spaceIdx = trimmed.lastIndexOf(' ')
+        return if (spaceIdx > 0 && spaceIdx < trimmed.lastIndex) {
+            trimmed.substring(0, spaceIdx).trim() to trimmed.substring(spaceIdx + 1).trim()
+        } else {
+            trimmed to ""
+        }
+    }
+
+    /**
+     * Builds O(N) timeline metadata for visible events so the RTL vertical rail renders continuous lines
+     * inside each day and breaks cleanly with a distinct day separator whenever the calendar day changes
+     * (works both when grouped by day and in flat/priority lists).
+     */
+    fun buildTimelineEntries(
+        visibleItems: List<DoorEventItem>,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        fullDayCounts: Map<String, Int> = emptyMap()
+    ): List<EventTimelineEntry> {
+        if (visibleItems.isEmpty()) return emptyList()
+        val n = visibleItems.size
+        val dayKeys = Array(n) { i -> RecordingsEngine.dayKeyFor(0L, visibleItems[i].timestamp) }
+        val runLengths = IntArray(n)
+        var runStart = 0
+        while (runStart < n) {
+            var runEnd = runStart + 1
+            while (runEnd < n && dayKeys[runEnd] == dayKeys[runStart]) runEnd++
+            val len = runEnd - runStart
+            for (k in runStart until runEnd) runLengths[k] = len
+            runStart = runEnd
+        }
+
+        val headerCache = HashMap<String, String>()
+        return List(n) { i ->
+            val ev = visibleItems[i]
+            val dKey = dayKeys[i]
+            val isFirst = i == 0 || dKey != dayKeys[i - 1]
+            val isLast = i == n - 1 || dKey != dayKeys[i + 1]
+            val ep = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
+            val shortAr = TimeFormatters.format12HourShort(ev.timestamp, ep)
+            val (clockPart, periodPart) = splitTimeClockAndPeriod(shortAr)
+            val headerAr = headerCache.getOrPut(dKey) {
+                RecordingsEngine.formatArabicDayHeader(dKey, nowEpochSec)
+            }
+            EventTimelineEntry(
+                event = ev,
+                dayKey = dKey,
+                dayHeaderArabic = headerAr,
+                dayItemCount = fullDayCounts[dKey] ?: runLengths[i],
+                timeShortArabic = shortAr,
+                timeClockPart = clockPart,
+                timePeriodPart = periodPart,
+                isFirstInDay = isFirst,
+                isLastInDay = isLast,
+                showDaySeparatorBefore = isFirst,
+                isFirstDaySection = i == 0,
+                nodeTone = classifyTimelineNodeTone(ev)
+            )
+        }
+    }
+
+    /** Extracts a 1..100 match confidence percentage (e.g. "تطابق 59%") strictly from a `face_known` event. */
+    fun extractMatchConfidencePct(event: DoorEventItem): Int? {
+        if (event.kind != "face_known") return null
+        val m = MATCH_PCT_REGEX.find(event.details) ?: MATCH_PCT_REGEX.find(event.title) ?: return null
+        return m.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1..100 }
+    }
+
+    /**
+     * Returns a clean, concise, single-line Arabic card title free of technical jargon
+     * and eliminating repetition when a dedicated Person Identity Chip is displayed below.
+     */
+    fun formatCleanEventTitle(event: DoorEventItem, hasIdentityChip: Boolean): String {
+        if (hasIdentityChip) {
+            return when (event.kind) {
+                "face_known" -> "تم التعرف على شخص معروف"
+                "door_open" -> "تم فتح الباب"
+                "door_close" -> "تم غلق الباب"
+                else -> event.title
+            }
+        }
+        return when {
+            event.kind == "session_flush" -> "تحديث اتصال الكاميرا"
+            event.kind == "motion" && event.title.contains("لقطة فورية") -> "حركة أمام الباب"
+            event.kind == "scheduled_video" && event.title.contains("يدوي") -> "تسجيل فيديو يدوي"
+            event.kind == "scheduled_photo" && event.title.contains("يدوية") -> "لقطة يدوية"
+            else -> event.title
+        }
+    }
+
+    /**
+     * Condenses BOTH newly created and legacy persisted event descriptions into a crisp,
+     * single-line, jargon-free Arabic summary (zero KB/API/session jargon, zero filler).
+     */
+    fun formatCleanEventDetails(event: DoorEventItem, hasIdentityChip: Boolean): String {
+        val raw = event.details.trim()
+        return when (event.kind) {
+            "session_flush" -> "تم تحديث الاتصال بالكاميرا"
+            "device_restart" -> "تمت إعادة تشغيل الكاميرا"
+            "scheduled_photo" -> when {
+                event.title.contains("يدوية") || raw.contains("البث المباشر") -> "صورة من البث المباشر"
+                else -> "صورة مجدولة محفوظة"
+            }
+            "scheduled_video" -> when {
+                event.title.contains("يدوي") || raw.contains("KB", ignoreCase = true) -> "مقطع فيديو محفوظ"
+                else -> "فيديو مجدول محفوظ"
+            }
+            "motion" -> when {
+                VisitEventCoalescer.isSilentShadowMotion(event.kind, event.title) ||
+                    raw.contains("بصمت") || raw.contains("ظل") -> "حركة خفيفة بدون إشعار"
+                else -> "حركة قرب الباب"
+            }
+            "night_watch_start" -> {
+                val range = TIME_RANGE_REGEX.find(raw)
+                if (range != null) "الحماية الليلية (${range.groupValues[1]} – ${range.groupValues[2]})"
+                else "بدء الحماية الليلية"
+            }
+            "night_watch_end" -> "العودة للوضع النهاري"
+            "face_known" -> when {
+                raw.contains("تصحيح") || raw.contains("مصحح") -> "تم تحديث هوية الشخص"
+                hasIdentityChip -> "رصد أمام الباب"
+                else -> "زائر معروف أمام الباب"
+            }
+            "face_unknown" -> "وجه غير مسجل أمام الباب"
+            "person_detected" -> when {
+                raw.contains("شخصين") && raw.contains("الليل") -> "شخصان في الرؤية الليلية"
+                raw.contains("شخصين") -> "شخصان أمام الباب"
+                raw.contains("الليل") -> "شخص في الرؤية الليلية"
+                else -> "شخص يتحرك أمام الباب"
+            }
+            "vehicle" -> "مركبة قرب الباب"
+            "door_open" -> "فتح الباب عن بُعد"
+            "door_close" -> "غلق الباب عن بُعد"
+            "doorbell_ring" -> when {
+                event.title.contains("رفض") -> "حُفظت لقطة الزائر"
+                event.title.contains("فائتة") -> "لم يتم الرد على الجرس"
+                else -> "ضغط على جرس الباب"
+            }
+            "suspicious_loitering" -> {
+                val sec = SECONDS_REGEX.find(raw)?.groupValues?.getOrNull(1)
+                if (sec != null) "وقوف طويل قرب الباب (${sec}ث)" else "وقوف طويل قرب الباب"
+            }
+            "suspicious_night" -> "حركة خلال المراقبة الليلية"
+            "suspicious_repeated" -> {
+                val cnt = COUNT_REGEX.find(raw)?.groupValues?.getOrNull(1)
+                if (cnt != null) "تردد مجهول ($cnt مرات)" else "تردد مجهول أمام الباب"
+            }
+            "suspicious_tamper" -> "تغطية أو إظلام مفاجئ للعدسة"
+            else -> raw
+        }
+    }
 
     fun matchesCategory(e: DoorEventItem, category: String): Boolean = when (category) {
         "suspicious" -> e.kind.startsWith("suspicious") || e.severity == "critical"
-        "face" -> e.kind.startsWith("face")
-        "face_unknown" -> e.kind == "face_unknown"
+        "face" -> e.kind.startsWith("face") || e.kind == "person_detected"
+        "face_unknown" -> e.kind == "face_unknown" || e.kind == "person_detected"
         "face_known" -> e.kind == "face_known"
         "door" -> e.kind.startsWith("door") || e.kind == "doorbell_ring"
         "media" -> hasMedia(e)
@@ -71,6 +262,8 @@ object EventsEngine {
         kind == "scheduled_video" -> "فيديو مجدول"
         kind == "scheduled_photo" -> "صورة مجدولة"
         kind == "night_watch_start" || kind == "night_watch_end" -> "مراقبة ليلية"
+        kind == "person_detected" -> "شخص أمام الباب"
+        kind == "vehicle" -> "مركبة"
         kind == "motion" -> "حركة"
         kind == "device_restart" || kind == "session_flush" -> "الكاميرا"
         else -> "حدث"

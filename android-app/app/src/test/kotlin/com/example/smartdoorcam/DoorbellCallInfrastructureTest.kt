@@ -180,6 +180,24 @@ class DoorbellCallInfrastructureTest {
         assertNull(IntentSecurityPolicy.validateDoorbellAnswerPayload(IntentSecurityPolicy.ACTION_ANSWER_DOORBELL_CALL, "", 0))
         assertNull(IntentSecurityPolicy.validateDoorbellAnswerPayload(IntentSecurityPolicy.ACTION_ANSWER_DOORBELL_CALL, "../evil", 0))
         assertNull(IntentSecurityPolicy.validateDoorbellAnswerPayload(IntentSecurityPolicy.ACTION_ANSWER_DOORBELL_CALL, "a".repeat(65), 0))
+
+        // Privacy-by-default mic mute policy on validated Answer Intent (even if extra passes false!)
+        val validatedMuted = IntentSecurityPolicy.validateDoorbellAnswerWithMicPolicy(
+            action = IntentSecurityPolicy.ACTION_ANSWER_DOORBELL_CALL,
+            callId = "call_1765200000_9",
+            flags = 0,
+            startMicMutedExtra = false
+        )
+        assertEquals("call_1765200000_9", validatedMuted?.callId)
+        assertTrue(validatedMuted?.startMicMuted == true)
+        assertNull(
+            IntentSecurityPolicy.validateDoorbellAnswerWithMicPolicy(
+                action = "android.intent.action.VIEW",
+                callId = "call_1765200000_9",
+                flags = 0,
+                startMicMutedExtra = true
+            )
+        )
     }
 
     @Test

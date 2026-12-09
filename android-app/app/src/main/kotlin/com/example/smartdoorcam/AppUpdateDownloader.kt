@@ -296,7 +296,7 @@ object ResumableUpdateTransfer {
             }
 
             if (code != 200 && code != 206) {
-                return TransferOutcome.Failed("تعذر بدء التحميل من الخادم (HTTP $code)")
+                return TransferOutcome.Failed("تعذر بدء التحميل من الخادم")
             }
 
             // Validate Content-Range offset matches existingBytes on 206 Partial Content
@@ -317,7 +317,7 @@ object ResumableUpdateTransfer {
                     activeConnectionRef = activeConnectionRef
                 )
                 code = conn.responseCode
-                if (code != 200) return TransferOutcome.Failed("تعذر استئناف التحميل بشكل آمن (HTTP $code)")
+                if (code != 200) return TransferOutcome.Failed("تعذر استئناف التحميل بشكل آمن")
             } else if (!appendMode && existingBytes > 0L) {
                 existingBytes = 0L
             }
@@ -417,7 +417,7 @@ object ResumableUpdateTransfer {
             val actualSha = computeFileSha256Hex(partFile)
             if (!AppUpdateEngine.verifySha256Hex(actualSha, expectedSha256)) {
                 runCatching { partFile.delete() }
-                return TransferOutcome.Failed("فشل التحقق الأمني (SHA-256) للملف المحمّل — تم حذفه لحمايتك")
+                return TransferOutcome.Failed("فشل التحقق من سلامة الملف — تم حذفه لحمايتك")
             }
 
             if (finalFile.exists()) runCatching { finalFile.delete() }
@@ -677,7 +677,7 @@ object AppUpdateDownloader {
                         if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.VERIFYING) cur
                         else cur.copy(
                             phase = if (isNewerRelease(cur.release)) UpdatePhase.AVAILABLE else UpdatePhase.ERROR,
-                            errorMessage = "تعذر الاتصال بخادم التحديثات (HTTP $code)",
+                            errorMessage = "تعذر الاتصال بخادم التحديثات",
                             lastCheckedAtMs = nowMs
                         )
                     }
@@ -962,7 +962,7 @@ object AppUpdateDownloader {
                                         progressFraction = 1f,
                                         speedBytesPerSec = 0.0,
                                         etaText = "جاري التحقق...",
-                                        statusMessage = "جاري التحقق من سلامة الملف (SHA-256)..."
+                                        statusMessage = "جاري التحقق من سلامة الملف..."
                                     )
                                 }
                             }
@@ -985,7 +985,7 @@ object AppUpdateDownloader {
                                         verifiedSha256 = outcome.verifiedWithExpected,
                                         errorMessage = null,
                                         statusMessage = if (outcome.verifiedWithExpected) {
-                                            "تم التحقق من البصمة الأمنية SHA-256 — التحديث جاهز للتثبيت"
+                                            "تم التحقق من سلامة التحديث — جاهز للتثبيت"
                                         } else {
                                             "اكتمل التحميل — التحديث جاهز للتثبيت"
                                         }

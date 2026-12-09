@@ -3536,67 +3536,6 @@ internal fun CorrectPersonAttributionDialog(
 }
 
 /**
- * Unified clickable Person Profile badge (avatar + person name) rendered inside both EventsPage and RecordingsPage
- * thumbnail boxes so tapping opens PersonProfileScreen directly with consistent design across the entire app.
- */
-@Composable
-internal fun PersonProfileBadgeOverlay(
-    cfg: ServerConfig,
-    personName: String,
-    avatarUrl: String?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false
-) {
-    val p = LocalAppPalette.current
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = Color.Black.copy(alpha = 0.76f),
-        border = BorderStroke(0.9.dp, p.accentEmerald.copy(alpha = 0.72f)),
-        modifier = modifier
-    ) {
-        Row(
-            modifier = Modifier.padding(
-                start = if (compact) 3.dp else 4.dp,
-                end = if (compact) 6.dp else 7.dp,
-                top = 2.dp,
-                bottom = 2.dp
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            if (!avatarUrl.isNullOrBlank()) {
-                MediaThumbnail(
-                    cfg = cfg,
-                    url = avatarUrl,
-                    shape = CircleShape,
-                    modifier = Modifier.size(if (compact) 16.dp else 18.dp)
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(if (compact) 16.dp else 18.dp)
-                        .clip(CircleShape)
-                        .background(p.accentEmerald.copy(alpha = 0.85f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(AppIcons.FaceScan, contentDescription = null, tint = Color.White, modifier = Modifier.size(10.dp))
-                }
-            }
-            Text(
-                text = personName,
-                fontSize = if (compact) 8.5.sp else 9.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-/**
  * Distinct calendar-day separator rendered between consecutive days in EventsPage (both grouped and flat modes).
  * Adds generous 18.dp breathing space + hairline divider + Arabic date capsule so day boundaries are unmistakable.
  */
@@ -3694,6 +3633,20 @@ private fun EventTimelineDaySeparator(
  * Full-height RTL Timeline Row drawing the continuous vertical connector line & semantically colored node
  * strictly inside `Modifier.drawBehind` (0 recompositions during fast scroll, 0 IntrinsicSize double-measure!).
  */
+private fun resolveEventToneColor(tone: TimelineNodeTone, p: AppPalette): Color = when (tone) {
+    TimelineNodeTone.SUSPICIOUS -> p.dangerRed
+    TimelineNodeTone.DOORBELL -> p.warnAmber
+    TimelineNodeTone.UNKNOWN_OR_ALERT -> if (p.isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
+    TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
+    TimelineNodeTone.DOOR_ACTION -> if (p.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
+    TimelineNodeTone.MEDIA_CAPTURE -> if (p.isDark) Color(0xFFA78BFA) else Color(0xFF7C3AED)
+    TimelineNodeTone.NIGHT_WATCH_START -> if (p.isDark) Color(0xFF818CF8) else Color(0xFF4F46E5)
+    TimelineNodeTone.NIGHT_WATCH_END -> if (p.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+    TimelineNodeTone.CAMERA_SYSTEM -> p.accentBlue
+    TimelineNodeTone.INFO_ACCENT -> if (p.isDark) Color(0xFF22D3EE) else Color(0xFF0891B2)
+    TimelineNodeTone.NEUTRAL -> p.textMuted
+}
+
 @Composable
 private fun EventTimelineRow(
     entry: EventTimelineEntry,
@@ -3715,13 +3668,7 @@ private fun EventTimelineRow(
     onDelete: () -> Unit
 ) {
     val p = LocalAppPalette.current
-    val nodeColor = when (entry.nodeTone) {
-        TimelineNodeTone.SUSPICIOUS -> p.dangerRed
-        TimelineNodeTone.UNKNOWN_OR_ALERT -> p.warnAmber
-        TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
-        TimelineNodeTone.INFO_ACCENT -> p.accentBlue
-        TimelineNodeTone.NEUTRAL -> p.textSubtle
-    }
+    val nodeColor = resolveEventToneColor(entry.nodeTone, p)
     val haloColor = nodeColor.copy(alpha = if (p.isDark) 0.24f else 0.16f)
     val railLineColor = p.border.copy(alpha = if (p.isDark) 0.92f else 0.90f)
     val isFirstInDay = entry.isFirstInDay
@@ -3830,95 +3777,69 @@ private fun EventTimelineRow(
 }
 
 /**
- * Independent clickable Person Identity Chip placed inside EventRowCard body (never covering the event photo!).
- * Combines circular avatar, full name, relationship role badge, and match confidence in one cohesive pill.
+ * Compact text-only Person Identity Chip (NO avatar photo) rendered beside the icon-only correction button
+ * on a single row inside `EventRowCard`:
+ * - Displays Person Name + Role + Match `%` cleanly with zero truncation or vertical bloat.
+ * - Tapping navigates directly to `PersonProfileScreen`.
  */
 @Composable
 private fun EventPersonIdentityChip(
-    cfg: ServerConfig,
     personName: String,
     personRole: String?,
-    avatarUrl: String?,
     matchConfidencePct: Int?,
     clickable: Boolean,
-    onClick: (() -> Unit)?
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
     val p = LocalAppPalette.current
-    val chipShape = RoundedCornerShape(12.dp)
+    val chipShape = RoundedCornerShape(10.dp)
     val chipBg = p.accentEmerald.copy(alpha = if (p.isDark) 0.14f else 0.08f)
-    val chipBorder = BorderStroke(1.dp, p.accentEmerald.copy(alpha = if (p.isDark) 0.38f else 0.28f))
+    val chipBorder = BorderStroke(1.dp, p.accentEmerald.copy(alpha = if (p.isDark) 0.36f else 0.26f))
+    val metaLine = remember(personRole, matchConfidencePct) {
+        buildString {
+            val roleLabel = personRole?.trim()?.takeIf { it.isNotEmpty() }
+            if (!roleLabel.isNullOrEmpty()) append(roleLabel)
+            if (matchConfidencePct != null) {
+                if (isNotEmpty()) append(" • ")
+                append("تطابق ")
+                append(matchConfidencePct)
+                append('%')
+            }
+        }
+    }
 
     val innerContent: @Composable () -> Unit = {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(29.dp)
-                    .clip(CircleShape)
-                    .border(1.3.dp, p.accentEmerald.copy(alpha = 0.72f), CircleShape)
-                    .background(p.accentEmerald.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                if (!avatarUrl.isNullOrBlank()) {
-                    MediaThumbnail(
-                        cfg = cfg,
-                        url = avatarUrl,
-                        shape = CircleShape,
-                        emptyContent = {
-                            Icon(
-                                imageVector = AppIcons.FaceScan,
-                                contentDescription = null,
-                                tint = p.accentEmerald,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = AppIcons.FaceScan,
-                        contentDescription = null,
-                        tint = p.accentEmerald,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(1.dp)
             ) {
                 Text(
                     text = personName,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = p.textMain,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!personRole.isNullOrBlank() || matchConfidencePct != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        if (!personRole.isNullOrBlank()) {
-                            FaceRoleBadge(role = personRole)
-                        }
-                        if (matchConfidencePct != null) {
-                            Text(
-                                text = "تطابق $matchConfidencePct%",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = p.accentEmerald,
-                                style = TABULAR_NUM_STYLE,
-                                maxLines = 1
-                            )
-                        }
-                    }
+                if (metaLine.isNotEmpty()) {
+                    Text(
+                        text = metaLine,
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.accentEmerald,
+                        style = TABULAR_NUM_STYLE,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
             if (clickable) {
@@ -3926,7 +3847,7 @@ private fun EventPersonIdentityChip(
                     imageVector = AppIcons.ChevronLeft,
                     contentDescription = "فتح الملف الشخصي",
                     tint = p.accentEmerald,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
             }
         }
@@ -3939,8 +3860,8 @@ private fun EventPersonIdentityChip(
             color = chipBg,
             border = chipBorder,
             shadowElevation = 0.dp,
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = modifier
+                .heightIn(min = 34.dp)
                 .semantics { contentDescription = "فتح الملف الشخصي لـ $personName" }
         ) {
             innerContent()
@@ -3951,9 +3872,37 @@ private fun EventPersonIdentityChip(
             color = chipBg,
             border = chipBorder,
             shadowElevation = 0.dp,
-            modifier = Modifier.fillMaxWidth()
+            modifier = modifier.heightIn(min = 34.dp)
         ) {
             innerContent()
+        }
+    }
+}
+
+@Composable
+private fun CompactCorrectPersonIconButton(
+    onClick: () -> Unit,
+    buttonSize: androidx.compose.ui.unit.Dp = 34.dp,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalAppPalette.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = p.warnAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+        border = BorderStroke(0.9.dp, p.warnAmber.copy(alpha = 0.42f)),
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .size(buttonSize)
+            .semantics { contentDescription = "تصحيح الشخص" }
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = AppIcons.Edit,
+                contentDescription = null,
+                tint = p.warnAmber,
+                modifier = Modifier.size(if (buttonSize >= 32.dp) 15.dp else 13.dp)
+            )
         }
     }
 }
@@ -3987,21 +3936,19 @@ private fun EventRowCard(
     val relBucket = nowEpochSec / 60L
     val relAr = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
 
-    val accentColor = when (EventsEngine.classifyTimelineNodeTone(event)) {
-        TimelineNodeTone.SUSPICIOUS -> p.dangerRed
-        TimelineNodeTone.UNKNOWN_OR_ALERT -> p.warnAmber
-        TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
-        TimelineNodeTone.INFO_ACCENT -> p.accentBlue
-        TimelineNodeTone.NEUTRAL -> p.textMuted
-    }
+    val accentColor = resolveEventToneColor(EventsEngine.classifyTimelineNodeTone(event), p)
     val semanticIcon = when {
-        event.kind.startsWith("suspicious") || event.severity == "critical" -> AppIcons.ShieldAlert
         event.kind == "doorbell_ring" -> AppIcons.Bell
-        event.kind == "night_watch_start" || event.kind == "night_watch_end" -> AppIcons.Moon
+        EventsEngine.isSuspiciousEvent(event) -> AppIcons.ShieldAlert
+        event.kind == "night_watch_start" -> AppIcons.Moon
+        event.kind == "night_watch_end" -> AppIcons.Sun
         event.kind.startsWith("face") || event.kind == "person_detected" -> AppIcons.FaceScan
         event.kind == "door_open" -> AppIcons.LockOpen
         event.kind == "door_close" -> AppIcons.Lock
-        event.kind == "device_restart" || event.kind == "session_flush" -> AppIcons.Refresh
+        event.kind == "device_restart" -> AppIcons.Power
+        event.kind == "session_flush" -> AppIcons.Refresh
+        event.kind == "scheduled_video" -> AppIcons.Video
+        event.kind == "scheduled_photo" -> AppIcons.Camera
         event.kind == "motion" || event.kind == "vehicle" -> AppIcons.Activity
         isVideo -> AppIcons.Video
         hasMedia -> AppIcons.Image
@@ -4029,11 +3976,136 @@ private fun EventRowCard(
         EventsEngine.formatCleanEventDetails(event, hasIdentityChip)
     }
 
+    val isCompactAlert = EventsEngine.isCompactAlertCard(event, hasIdentityChip)
+
     val borderColor = when {
         selected -> p.accentEmerald
-        event.severity == "critical" -> p.dangerRed.copy(alpha = 0.48f)
-        event.severity == "warning" -> p.warnAmber.copy(alpha = 0.45f)
+        EventsEngine.isSuspiciousEvent(event) -> p.dangerRed.copy(alpha = 0.48f)
+        isCompactAlert -> accentColor.copy(alpha = if (p.isDark) 0.34f else 0.28f)
+        event.kind == "doorbell_ring" || event.severity == "warning" -> accentColor.copy(alpha = 0.42f)
         else -> p.border
+    }
+
+    if (isCompactAlert) {
+        // Sleek, shorter Compact Alert Strip Card (same full width, ~56.dp height):
+        // Expressive colored icon badge (zero label below!) + title + relative time ONLY (zero description).
+        val compactBg = if (selected) {
+            if (p.isDark) Color(0xFF13261F) else Color(0xFFECFDF5)
+        } else {
+            p.surface
+        }
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = compactBg,
+            border = BorderStroke(if (selected) 1.6.dp else 1.dp, borderColor),
+            shadowElevation = 0.dp,
+            modifier = modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onTap,
+                    onLongClick = onLongPress
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(accentColor.copy(alpha = if (selected) 0f else if (p.isDark) 0.08f else 0.045f))
+                    .padding(start = 10.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Colored semantic icon badge — icon ONLY, zero text underneath!
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(accentColor.copy(alpha = if (p.isDark) 0.20f else 0.13f))
+                        .border(1.dp, accentColor.copy(alpha = if (p.isDark) 0.38f else 0.26f), RoundedCornerShape(11.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (selectionMode && selected) {
+                        Icon(
+                            imageVector = AppIcons.Check,
+                            contentDescription = "محدد",
+                            tint = p.accentEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = semanticIcon,
+                            contentDescription = categoryLabel,
+                            tint = accentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Title + relative time ONLY (zero subtitle description!)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = displayTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        lineHeight = 16.5.sp,
+                        color = p.textMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = relAr,
+                            fontSize = 10.5.sp,
+                            color = p.textSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!selectionMode && onCorrectPerson != null) {
+                            CompactCorrectPersonIconButton(
+                                onClick = onCorrectPerson,
+                                buttonSize = 24.dp
+                            )
+                        }
+                    }
+                }
+
+                // Inline Delete button or Multi-select indicator
+                if (!selectionMode) {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Trash,
+                            contentDescription = "حذف الحدث",
+                            tint = p.textSubtle,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (selected) p.accentEmerald else Color.Transparent,
+                        border = BorderStroke(1.5.dp, if (selected) p.accentEmerald else p.borderStrong),
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(20.dp)
+                    ) {
+                        if (selected) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.Check, contentDescription = "محدد", tint = Color.White, modifier = Modifier.size(12.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 
     Surface(
@@ -4052,14 +4124,14 @@ private fun EventRowCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(11.dp),
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    .padding(start = 10.dp, end = 10.dp, top = 11.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.Top
             ) {
-                // Enlarged 100% clean event snapshot / video thumbnail (ZERO name overlays covering the photo!)
+                // Enlarged 100% clean event snapshot / video thumbnail (uniform ~84.dp height matches all card bodies!)
                 Box(
                     modifier = Modifier
-                        .size(width = 98.dp, height = 80.dp)
+                        .size(width = 98.dp, height = 84.dp)
                         .clip(RoundedCornerShape(12.dp))
                 ) {
                     if (hasMedia) {
@@ -4122,13 +4194,13 @@ private fun EventRowCard(
                     }
                 }
 
-                // Spacious Event Body — full internal width (no dedicated left trash column!)
+                // Spacious Event Body — uniform compact height across recognized-person and standard cards
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    // Title slot guarantees >= 32.dp height (y=11..43.dp + 5.dp gap = 48.dp) so the top-end 48.dp
-                    // delete IconButton hitbox NEVER overlaps EventPersonIdentityChip below on 1-line titles!
+                    // Title slot guarantees >= 32.dp height (y=10..42.dp + 4.dp gap = 46.dp) so top-end delete
+                    // hitbox stays cleanly separated from the merged person chip + edit icon row below.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4140,7 +4212,7 @@ private fun EventRowCard(
                             text = displayTitle,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.5.sp,
-                            lineHeight = 18.sp,
+                            lineHeight = 17.5.sp,
                             color = p.textMain,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -4148,21 +4220,36 @@ private fun EventRowCard(
                         )
                     }
 
-                    // Independent Person Identity Chip (outside the event photo, clickable -> PersonProfileScreen)
+                    // Merged single row: slim text-only Person Identity Chip (no avatar) + icon-only Correct Person button!
                     val identityName = if (hasIdentityChip) resolvedPersonName else null
+                    val correctMergedIntoIdentityRow = identityName != null && !selectionMode && onCorrectPerson != null
                     if (identityName != null) {
-                        EventPersonIdentityChip(
-                            cfg = cfg,
-                            personName = identityName,
-                            personRole = knownRoleTag,
-                            avatarUrl = matchedFace?.imageUrl,
-                            matchConfidencePct = matchPct,
-                            clickable = !selectionMode && onOpenPersonProfile != null,
-                            onClick = onOpenPersonProfile
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            EventPersonIdentityChip(
+                                personName = identityName,
+                                personRole = knownRoleTag,
+                                matchConfidencePct = matchPct,
+                                clickable = !selectionMode && onOpenPersonProfile != null,
+                                onClick = onOpenPersonProfile,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!selectionMode && onCorrectPerson != null) {
+                                CompactCorrectPersonIconButton(onClick = onCorrectPerson)
+                            }
+                        }
                     }
 
-                    if (displayDetails.isNotBlank()) {
+                    // Suppress redundant generic "رصد أمام الباب" subtitle when Person Identity Chip is shown
+                    // so recognized-person cards match the exact compact height of non-person event cards!
+                    val showDetailsLine = displayDetails.isNotBlank() && !(
+                        identityName != null &&
+                            (event.kind == "face_known" || displayDetails == "رصد أمام الباب")
+                        )
+                    if (showDetailsLine) {
                         Text(
                             text = displayDetails,
                             fontSize = 11.5.sp,
@@ -4173,11 +4260,11 @@ private fun EventRowCard(
                         )
                     }
 
-                    // Compact bottom row: relative time + compact Person Correction / Unknown pills (no "اضغط لمعاينة الصورة"!)
+                    // Compact bottom row: relative time (+ icon-only edit / unknown actions only when no identity row above)
                     FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         if (!hasIdentityChip && !knownRoleTag.isNullOrBlank()) {
@@ -4190,30 +4277,11 @@ private fun EventRowCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (!selectionMode && onCorrectPerson != null) {
-                            Surface(
+                        if (!selectionMode && onCorrectPerson != null && !correctMergedIntoIdentityRow) {
+                            CompactCorrectPersonIconButton(
                                 onClick = onCorrectPerson,
-                                shape = RoundedCornerShape(999.dp),
-                                color = p.warnAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
-                                border = BorderStroke(0.85.dp, p.warnAmber.copy(alpha = 0.42f)),
-                                shadowElevation = 0.dp,
-                                modifier = Modifier.heightIn(min = 28.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(AppIcons.Edit, contentDescription = null, tint = p.warnAmber, modifier = Modifier.size(11.dp))
-                                    Text(
-                                        text = "تصحيح الشخص",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = p.warnAmber,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
+                                buttonSize = 28.dp
+                            )
                         }
                         if (!selectionMode && onPromoteUnknown != null) {
                             Surface(
@@ -4358,21 +4426,7 @@ private fun EventSemanticThumbPlaceholder(
             .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(12.dp)),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-            modifier = Modifier.padding(horizontal = 4.dp)
-        ) {
-            Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(20.dp))
-            Text(
-                text = label,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                color = accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Icon(icon, contentDescription = label, tint = accent, modifier = Modifier.size(24.dp))
     }
 }
 
@@ -4754,6 +4808,8 @@ fun RecordingsPage(
             )
 
             // 2) SINGLE PRIMARY QUICK FILTER ROW (+ inline dismissible badges surfaced first when active — zero 2nd row!)
+            // Clamp Material3 minimum interactive size on this compact filter strip to eliminate ~14dp dead vertical whitespace above the grid.
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 34.dp) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -4794,7 +4850,7 @@ fun RecordingsPage(
                         shape = RoundedCornerShape(999.dp),
                         color = if (active) p.activePill else p.surface,
                         border = BorderStroke(1.dp, if (active) Color.Transparent else p.border),
-                        modifier = Modifier.heightIn(min = 32.dp)
+                        modifier = Modifier.heightIn(min = 34.dp)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.5.dp),
@@ -4820,6 +4876,7 @@ fun RecordingsPage(
                     }
                 }
             }
+            }
 
             // 3+4) FIXED-HEIGHT RECORDINGS GRID + GPU-OVERLAY CONCENTRIC FILTER TRAY (0 grid re-measures on tray open/close!)
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -4830,7 +4887,7 @@ fun RecordingsPage(
                     RecordingsGridSkeleton(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 2.dp, bottom = effectiveGridBottomPad)
+                            .padding(top = 0.dp, bottom = effectiveGridBottomPad)
                     )
                 }
             ) {
@@ -4866,13 +4923,13 @@ fun RecordingsPage(
                         LazyVerticalGrid(
                             state = gridState,
                             columns = GridCells.Fixed(2),
-                            contentPadding = PaddingValues(top = 2.dp, bottom = effectiveGridBottomPad),
+                            contentPadding = PaddingValues(top = 0.dp, bottom = effectiveGridBottomPad),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
                             modifier = Modifier.fillMaxSize().imePadding()
                         ) {
                             if (groupByDay) {
-                                daySections.forEach { section ->
+                                daySections.forEachIndexed { secIdx, section ->
                                     item(
                                         key = "day_hdr_${section.dayKey}",
                                         span = { GridItemSpan(maxLineSpan) },
@@ -4882,7 +4939,7 @@ fun RecordingsPage(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(top = 4.dp, bottom = 2.dp),
+                                                .padding(top = if (secIdx == 0) 0.dp else 6.dp, bottom = 0.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
@@ -4950,7 +5007,7 @@ fun RecordingsPage(
                                                 if (selectionMode) {
                                                     toggleSelectUrl(rec.url)
                                                 } else {
-                                                    val lbl = RecordingsEngine.displayTitleFor(rec)
+                                                    val lbl = RecordingsEngine.displayTitleFor(rec, linkedFace?.name)
                                                     val ep = TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
                                                     val full12 = TimeFormatters.format12HourFull(rec.modifiedAt, ep)
                                                     onPreview(MediaPreviewRequest("$lbl — $full12", rec.url, rec.kind))
@@ -4992,7 +5049,7 @@ fun RecordingsPage(
                                             if (selectionMode) {
                                                 toggleSelectUrl(rec.url)
                                             } else {
-                                                val lbl = RecordingsEngine.displayTitleFor(rec)
+                                                val lbl = RecordingsEngine.displayTitleFor(rec, linkedFace?.name)
                                                 val ep = TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
                                                 val full12 = TimeFormatters.format12HourFull(rec.modifiedAt, ep)
                                                 onPreview(MediaPreviewRequest("$lbl — $full12", rec.url, rec.kind))
@@ -5156,6 +5213,7 @@ fun RecordingsPage(
     renamingItemState.value?.let { target ->
         RecordingRenameDialog(
             target = target,
+            linkedPersonName = target.faceId?.let { facesById[it]?.name },
             onDismiss = { renamingItemState.value = null },
             onToast = onToast,
             onRenamed = {
@@ -5175,7 +5233,8 @@ fun RecordingsPage(
         val bodyMsg = if (isBatch) {
             "هل أنت متأكد من حذف ${targets.size} عناصر نهائياً ($vCount فيديو و $pCount صورة)؟\nلا يمكن التراجع عن هذا الإجراء بعد التنفيذ."
         } else {
-            val lbl = RecordingsEngine.displayTitleFor(targets.first())
+            val firstTarget = targets.first()
+            val lbl = RecordingsEngine.displayTitleFor(firstTarget, firstTarget.faceId?.let { facesById[it]?.name })
             "هل أنت متأكد من حذف «$lbl» نهائياً؟\nلا يمكن التراجع عن هذا الإجراء بعد التنفيذ."
         }
         var deletingRecNow by remember(targets) { mutableStateOf(false) }
@@ -5232,7 +5291,7 @@ fun RecordingsPage(
             onConfirm = { detailsItemState.value = null }
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                DetailKvRow("الاسم:", RecordingsEngine.displayTitleFor(item))
+                DetailKvRow("الاسم:", RecordingsEngine.displayTitleFor(item, item.faceId?.let { facesById[it]?.name }))
                 DetailKvRow("النوع:", if (isVid) "مقطع فيديو" else "لقطة صورة")
                 DetailKvRow("التوقيت:", full12)
                 DetailKvRow("منذ:", relAr)
@@ -5343,12 +5402,20 @@ private fun RecordingGridCard(
 ) {
     val p = LocalAppPalette.current
     val isVid = rec.kind == "video"
-    val lbl = remember(rec.url, rec.customTitle, rec.filename, rec.kind) { RecordingsEngine.displayTitleFor(rec) }
+    val linkedName = linkedFace?.name
+    val titleSpec = remember(rec.url, rec.customTitle, rec.filename, rec.kind, rec.personName, linkedName) {
+        RecordingsEngine.resolveCardTitle(rec, linkedName)
+    }
     val epochSec = remember(rec.modifiedUnix, rec.modifiedAt) { TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt) }
     val timePart = remember(rec.modifiedAt, epochSec) { TimeFormatters.format12HourShort(rec.modifiedAt, epochSec) }
     val relBucket = nowEpochSec / 60L
-    val relPart = remember(epochSec, relBucket) { TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec) }
-    val sizeStr = remember(rec.sizeBytes) { RecordingsEngine.formatSize(rec.sizeBytes) }
+    val metaParts = remember(epochSec, relBucket, rec.sizeBytes) {
+        RecordingsEngine.resolveCardMetaParts(
+            relativeTimeAr = TimeFormatters.formatArabicRelativeTime(epochSec, nowEpochSec),
+            sizeBytes = rec.sizeBytes
+        )
+    }
+    val profileLinkAction = if (titleSpec.isPersonLink && !selectionMode) onOpenPersonProfile else null
 
     Surface(
         shape = RoundedCornerShape(15.dp),
@@ -5373,7 +5440,7 @@ private fun RecordingGridCard(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Top-Start: Selection Checkbox (in select mode) OR Video/Photo Icon Badge (in normal mode)
+                // Top-Start: Selection Checkbox (in select mode) OR Video badge ONLY for videos (photos stay 100% clean!)
                 if (selectionMode) {
                     Surface(
                         shape = CircleShape,
@@ -5387,25 +5454,25 @@ private fun RecordingGridCard(
                             }
                         }
                     }
-                } else {
+                } else if (isVid) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(6.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (isVid) p.accentEmerald.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.72f))
-                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                            .background(p.accentEmerald.copy(alpha = 0.90f))
+                            .padding(horizontal = 5.5.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(
-                            imageVector = if (isVid) AppIcons.Video else AppIcons.Image,
-                            contentDescription = if (isVid) "فيديو" else "صورة",
+                            imageVector = AppIcons.Video,
+                            contentDescription = "فيديو",
                             tint = Color.White,
                             modifier = Modifier.size(11.dp)
                         )
                         Text(
-                            text = if (isVid) "فيديو" else "صورة",
+                            text = "فيديو",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
@@ -5413,82 +5480,110 @@ private fun RecordingGridCard(
                     }
                 }
 
-                // Top-End: 12-hour capture timestamp (lightweight Box — zero Material Surface overhead per card!)
+                // Top-End: Single lightweight 12-hour clock badge (bottom of thumbnail stays 100% unobstructed!)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.74f))
+                        .background(Color.Black.copy(alpha = 0.64f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = timePart,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-
-                // Bottom-Start: Arabic relative time badge
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.66f))
-                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                ) {
-                    Text(
-                        text = relPart,
                         fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White.copy(alpha = 0.94f)
-                    )
-                }
-
-                // Bottom-End: Clickable Person Profile badge (identical to EventsPage — opens PersonProfileScreen!)
-                val badgePersonName = linkedFace?.name ?: rec.personName
-                val badgeAvatarUrl = linkedFace?.imageUrl?.takeIf { it.isNotBlank() } ?: rec.faceImageUrl
-                if (!badgePersonName.isNullOrBlank() && onOpenPersonProfile != null && !selectionMode) {
-                    PersonProfileBadgeOverlay(
-                        cfg = cfg,
-                        personName = badgePersonName,
-                        avatarUrl = badgeAvatarUrl,
-                        onClick = onOpenPersonProfile,
-                        compact = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                            .widthIn(max = 104.dp)
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        style = TABULAR_NUM_STYLE
                     )
                 }
             }
 
-            Column(modifier = Modifier.padding(start = 9.dp, end = 6.dp, top = 7.dp, bottom = 7.dp)) {
+            Column(modifier = Modifier.padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 7.dp)) {
+                // Constant-height 32.dp title row so both grid columns stay 100% uniform across person/photo/video cards
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(32.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Icon(
-                        imageVector = if (isVid) AppIcons.Video else AppIcons.Image,
-                        contentDescription = if (isVid) "فيديو" else "صورة",
-                        tint = if (isVid) p.accentEmerald else p.accentBlue,
-                        modifier = Modifier.size(13.5.dp)
-                    )
-                    Text(
-                        text = lbl,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.5.sp,
-                        color = p.textMain,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (profileLinkAction != null) {
+                        val chipShape = RoundedCornerShape(8.dp)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(30.dp)
+                                .clip(chipShape)
+                                .background(p.accentEmerald.copy(alpha = if (p.isDark) 0.14f else 0.09f))
+                                .border(0.8.dp, p.accentEmerald.copy(alpha = if (p.isDark) 0.32f else 0.24f), chipShape)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = "فتح الملف الشخصي",
+                                    onClick = profileLinkAction
+                                )
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.FaceScan,
+                                contentDescription = null,
+                                tint = p.accentEmerald,
+                                modifier = Modifier.size(12.5.dp)
+                            )
+                            Text(
+                                text = titleSpec.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp,
+                                color = p.accentEmerald,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = AppIcons.ChevronLeft,
+                                contentDescription = null,
+                                tint = p.accentEmerald.copy(alpha = 0.80f),
+                                modifier = Modifier.size(11.5.dp)
+                            )
+                        }
+                    } else {
+                        val leadingIcon: Pair<ImageVector, Color>? = when {
+                            titleSpec.isPersonLink -> AppIcons.FaceScan to p.accentEmerald
+                            isVid -> AppIcons.Video to p.accentEmerald
+                            titleSpec.title == "فتح الباب" -> AppIcons.LockOpen to p.accentBlue
+                            titleSpec.title == "غلق الباب" -> AppIcons.Lock to p.accentBlue
+                            titleSpec.title == "سلوك مشبوه" -> AppIcons.ShieldAlert to p.dangerRed
+                            titleSpec.title == "شخص مجهول" -> AppIcons.FaceScan to p.warnAmber
+                            else -> null
+                        }
+                        Row(
+                            modifier = Modifier.weight(1f).height(30.dp).padding(start = 1.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (leadingIcon != null) {
+                                Icon(
+                                    imageVector = leadingIcon.first,
+                                    contentDescription = null,
+                                    tint = leadingIcon.second,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Text(
+                                text = titleSpec.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp,
+                                color = if (titleSpec.isPersonLink) p.accentEmerald else p.textMain,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
                     if (!selectionMode) {
                         RecordingCardOverflowMenu(
-                            personName = (linkedFace?.name ?: rec.personName)?.takeIf { it.isNotBlank() },
+                            personName = linkedName?.takeIf { it.isNotBlank() } ?: rec.personName?.takeIf { it.isNotBlank() },
                             onOpenPersonProfile = onOpenPersonProfile,
                             onCorrectPerson = onCorrectPerson,
                             onRename = onRename,
@@ -5499,19 +5594,38 @@ private fun RecordingGridCard(
                         )
                     }
                 }
+
+                // Clean single-line bottom metadata: relative time + file size ("منذ ساعة • 34 KB") — zero repeated "صورة"
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, end = 3.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth().padding(top = 3.dp, start = 1.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = if (isVid) "فيديو" else "صورة",
-                        fontSize = 10.sp,
-                        color = if (isVid) p.accentEmerald else p.accentBlue,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    if (metaParts.relativeTime.isNotEmpty()) {
+                        Text(
+                            text = metaParts.relativeTime,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = "•",
+                            fontSize = 10.sp,
+                            color = p.textSubtle
+                        )
+                    }
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(sizeStr, fontSize = 10.sp, color = p.textSubtle)
+                        Text(
+                            text = metaParts.sizeLabel,
+                            fontSize = 10.sp,
+                            fontWeight = if (isVid) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isVid) p.accentEmerald else p.textSubtle,
+                            style = TABULAR_NUM_STYLE,
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -5533,12 +5647,28 @@ private fun RecordingCardOverflowMenu(
 ) {
     val p = LocalAppPalette.current
     var menuExpanded by remember { mutableStateOf(false) }
+    val btnShape = RoundedCornerShape(9.dp)
     Box {
-        IconButton(
-            onClick = { menuExpanded = true },
-            modifier = Modifier.size(24.dp)
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(btnShape)
+                .background(p.surface2.copy(alpha = if (p.isDark) 0.92f else 0.85f))
+                .border(0.8.dp, p.border, btnShape)
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = "خيارات",
+                    onClick = { menuExpanded = true }
+                )
+                .semantics { contentDescription = "خيارات التسجيل" },
+            contentAlignment = Alignment.Center
         ) {
-            Icon(AppIcons.MoreVertical, contentDescription = "خيارات", tint = p.textMuted, modifier = Modifier.size(15.dp))
+            Icon(
+                imageVector = AppIcons.MoreVertical,
+                contentDescription = null,
+                tint = p.textMain.copy(alpha = 0.85f),
+                modifier = Modifier.size(16.dp)
+            )
         }
         if (menuExpanded) {
             DropdownMenu(
@@ -5837,6 +5967,7 @@ private fun ArabicMonthCalendarDialog(
 @Composable
 private fun RecordingRenameDialog(
     target: RecordingItem,
+    linkedPersonName: String? = null,
     onDismiss: () -> Unit,
     onToast: (String) -> Unit,
     onRenamed: () -> Unit
@@ -5844,8 +5975,8 @@ private fun RecordingRenameDialog(
     val p = LocalAppPalette.current
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var renameInput by remember(target.url) {
-        mutableStateOf(target.customTitle ?: RecordingsEngine.displayTitleFor(target))
+    var renameInput by remember(target.url, target.customTitle, target.personName, linkedPersonName) {
+        mutableStateOf(RecordingsEngine.displayTitleFor(target, linkedPersonName))
     }
     var renamingRecNow by remember(target.url) { mutableStateOf(false) }
 

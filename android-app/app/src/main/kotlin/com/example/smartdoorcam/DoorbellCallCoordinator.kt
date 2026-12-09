@@ -224,10 +224,11 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         )
 
         // Persist doorbell ring event asynchronously so ioLock/AES disk write NEVER delays photo arrival!
+        // Use severity="info" (never "critical") so normal doorbell presses are never treated as suspicious alerts.
         scope.launch {
             runCatching {
                 LocalMediaStore.pushEvent(
-                    appCtx, "doorbell_ring", "critical",
+                    appCtx, "doorbell_ring", "info",
                     "رنين جرس الباب", "ضغط على جرس الباب",
                     snapshotUrl = initialSnapshotUrl
                 )

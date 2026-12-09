@@ -68,7 +68,7 @@ class EventsTimelineEngineTest {
         assertFalse(entries[2].isFirstInDay)
         assertTrue(entries[2].isLastInDay)
         assertFalse(entries[2].showDaySeparatorBefore)
-        assertEquals(TimelineNodeTone.KNOWN_OR_DOOR, entries[2].nodeTone)
+        assertEquals(TimelineNodeTone.DOOR_ACTION, entries[2].nodeTone)
 
         // Day 2 — item 3 (distinct day separator with breathing gap before it!)
         assertTrue(entries[3].isFirstInDay)
@@ -198,10 +198,69 @@ class EventsTimelineEngineTest {
         assertEquals(TimelineNodeTone.SUSPICIOUS, EventsEngine.classifyTimelineNodeTone(ev("1", "2026-12-09 12:00:00", "suspicious_loitering", "critical")))
         assertEquals(TimelineNodeTone.UNKNOWN_OR_ALERT, EventsEngine.classifyTimelineNodeTone(ev("2", "2026-12-09 12:00:00", "face_unknown", "warning")))
         assertEquals(TimelineNodeTone.UNKNOWN_OR_ALERT, EventsEngine.classifyTimelineNodeTone(ev("3", "2026-12-09 12:00:00", "person_detected", "warning")))
-        assertEquals(TimelineNodeTone.UNKNOWN_OR_ALERT, EventsEngine.classifyTimelineNodeTone(ev("4", "2026-12-09 12:00:00", "doorbell_ring", "info")))
+        assertEquals(TimelineNodeTone.DOORBELL, EventsEngine.classifyTimelineNodeTone(ev("4", "2026-12-09 12:00:00", "doorbell_ring", "info")))
         assertEquals(TimelineNodeTone.KNOWN_OR_DOOR, EventsEngine.classifyTimelineNodeTone(ev("5", "2026-12-09 12:00:00", "face_known", "info")))
-        assertEquals(TimelineNodeTone.KNOWN_OR_DOOR, EventsEngine.classifyTimelineNodeTone(ev("6", "2026-12-09 12:00:00", "door_open", "info")))
-        assertEquals(TimelineNodeTone.INFO_ACCENT, EventsEngine.classifyTimelineNodeTone(ev("7", "2026-12-09 12:00:00", "night_watch_end", "info")))
+        assertEquals(TimelineNodeTone.DOOR_ACTION, EventsEngine.classifyTimelineNodeTone(ev("6", "2026-12-09 12:00:00", "door_open", "info")))
+        assertEquals(TimelineNodeTone.DOOR_ACTION, EventsEngine.classifyTimelineNodeTone(ev("6b", "2026-12-09 12:00:00", "door_close", "info")))
+        assertEquals(TimelineNodeTone.MEDIA_CAPTURE, EventsEngine.classifyTimelineNodeTone(ev("7a", "2026-12-09 12:00:00", "scheduled_video", "info")))
+        assertEquals(TimelineNodeTone.MEDIA_CAPTURE, EventsEngine.classifyTimelineNodeTone(ev("7b", "2026-12-09 12:00:00", "scheduled_photo", "info")))
+        assertEquals(TimelineNodeTone.NIGHT_WATCH_START, EventsEngine.classifyTimelineNodeTone(ev("7c", "2026-12-09 00:00:00", "night_watch_start", "info")))
+        assertEquals(TimelineNodeTone.NIGHT_WATCH_END, EventsEngine.classifyTimelineNodeTone(ev("7d", "2026-12-09 05:30:00", "night_watch_end", "info")))
+        assertEquals(TimelineNodeTone.CAMERA_SYSTEM, EventsEngine.classifyTimelineNodeTone(ev("7e", "2026-12-09 12:00:00", "session_flush", "info")))
+        assertEquals(TimelineNodeTone.CAMERA_SYSTEM, EventsEngine.classifyTimelineNodeTone(ev("7f", "2026-12-09 12:00:00", "device_restart", "info")))
+        assertEquals(TimelineNodeTone.INFO_ACCENT, EventsEngine.classifyTimelineNodeTone(ev("7g", "2026-12-09 12:00:00", "vehicle", "info")))
         assertEquals(TimelineNodeTone.NEUTRAL, EventsEngine.classifyTimelineNodeTone(ev("8", "2026-12-09 12:00:00", "motion", "info")))
+    }
+
+    @Test
+    fun compactAlertCardClassifierSeparatesNonPhotoAlertsFromPhotoAndIdentityCards() {
+        val noPhotoRing = ev("c1", "2026-12-09 14:49:00", "doorbell_ring", "info").copy(snapshotUrl = null)
+        val manualVid = ev("c2", "2026-12-09 20:12:00", "scheduled_video", "info").copy(snapshotUrl = null, videoUrl = "/media/videos/v1.mp4")
+        val nightStart = ev("c3", "2026-12-09 00:00:00", "night_watch_start", "info").copy(snapshotUrl = null)
+        val camFlush = ev("c4", "2026-12-09 10:59:00", "session_flush", "info").copy(snapshotUrl = null)
+        val photoMotion = ev("p1", "2026-12-09 19:49:00", "motion", "info", details = "حركة")
+        val knownNoPhoto = ev("k1", "2026-12-09 18:47:00", "face_known", "info", personName = "خليل").copy(snapshotUrl = null)
+
+        assertTrue(EventsEngine.isCompactAlertCard(noPhotoRing))
+        assertTrue(EventsEngine.isCompactAlertCard(manualVid))
+        assertTrue(EventsEngine.isCompactAlertCard(nightStart))
+        assertTrue(EventsEngine.isCompactAlertCard(camFlush))
+        assertFalse(EventsEngine.isCompactAlertCard(photoMotion))
+        assertFalse(EventsEngine.isCompactAlertCard(knownNoPhoto, hasIdentityChip = true))
+    }
+
+    @Test
+    fun doorbellRingIsNeverClassifiedAsSuspiciousEvenWhenLegacySeverityIsCritical() {
+        val legacyRing = ev(
+            id = "ring-legacy",
+            ts = "2026-12-09 14:49:00",
+            kind = "doorbell_ring",
+            severity = "critical",
+            title = "رنين جرس الباب!",
+            details = "ضغط على جرس الباب"
+        )
+        val newRing = ev(
+            id = "ring-new",
+            ts = "2026-12-09 15:10:00",
+            kind = "doorbell_ring",
+            severity = "info",
+            title = "رنين جرس الباب",
+            details = "ضغط على جرس الباب"
+        )
+        for (ring in listOf(legacyRing, newRing)) {
+            assertFalse("Doorbell ring must never be suspicious", EventsEngine.isSuspiciousEvent(ring))
+            assertFalse("Doorbell ring must not match suspicious filter", EventsEngine.matchesCategory(ring, "suspicious"))
+            assertTrue("Doorbell ring must match door filter", EventsEngine.matchesCategory(ring, "door"))
+            assertEquals("جرس الباب", EventsEngine.categoryArabicLabel(ring.kind, ring.severity))
+            assertEquals(TimelineNodeTone.DOORBELL, EventsEngine.classifyTimelineNodeTone(ring))
+            assertEquals("رنين جرس الباب", EventsEngine.formatCleanEventTitle(ring, hasIdentityChip = false))
+        }
+
+        // Genuine suspicious alerts remain classified as suspicious
+        val tamper = ev("sus-1", "2026-12-09 16:00:00", "suspicious_tamper", "critical", "تلاعب بالعدسة")
+        assertTrue(EventsEngine.isSuspiciousEvent(tamper))
+        assertTrue(EventsEngine.matchesCategory(tamper, "suspicious"))
+        assertEquals("تنبيه مشبوه", EventsEngine.categoryArabicLabel(tamper.kind, tamper.severity))
+        assertEquals(TimelineNodeTone.SUSPICIOUS, EventsEngine.classifyTimelineNodeTone(tamper))
     }
 }

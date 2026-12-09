@@ -191,6 +191,80 @@ class TimelineAndZoomTest {
     }
 
     @Test
+    fun recordingsEngine_replacesKnownFaceTitleWithPersonNameAndPreservesOtherTitles() {
+        val ts = 1_796_580_000L
+        val knownPhoto = RecordingItem(
+            filename = "known_20261209_184700.jpg",
+            folder = "snapshots",
+            kind = "photo",
+            url = "/media/snapshots/known_20261209_184700.jpg",
+            sizeBytes = 34 * 1024L,
+            modifiedAt = "2026-12-09 18:47:00",
+            modifiedUnix = ts,
+            faceId = "face_1",
+            personName = "سعيد حرفيش"
+        )
+        val knownSpec = RecordingsEngine.resolveCardTitle(knownPhoto)
+        assertEquals("سعيد حرفيش", knownSpec.title)
+        assertTrue(knownSpec.isPersonLink)
+        assertEquals("سعيد حرفيش", RecordingsEngine.displayTitleFor(knownPhoto))
+
+        // Live face name override wins over stale embedded name
+        val overriddenSpec = RecordingsEngine.resolveCardTitle(knownPhoto, linkedPersonName = "عبد الله القذافي")
+        assertEquals("عبد الله القذافي", overriddenSpec.title)
+        assertTrue(overriddenSpec.isPersonLink)
+
+        // Background face_* snapshot also resolves to person name
+        val bgFacePhoto = knownPhoto.copy(filename = "face_20261209_184705.jpg", personName = "عبد الله القذافي")
+        assertEquals(RecordingCardTitleSpec("عبد الله القذافي", isPersonLink = true), RecordingsEngine.resolveCardTitle(bgFacePhoto))
+
+        // Known capture without personName falls back cleanly to "وجه معروف" (non-link)
+        val knownNoName = knownPhoto.copy(personName = null)
+        assertEquals(RecordingCardTitleSpec("وجه معروف", isPersonLink = false), RecordingsEngine.resolveCardTitle(knownNoName))
+
+        // Unknown capture corrected to a known person replaces "شخص مجهول" with person name; unattributed stays "شخص مجهول"
+        val correctedUnknown = knownPhoto.copy(filename = "unknown_20261209_184710.jpg", personName = "سعيد حرفيش")
+        assertEquals(RecordingCardTitleSpec("سعيد حرفيش", isPersonLink = true), RecordingsEngine.resolveCardTitle(correctedUnknown))
+        val plainUnknown = knownPhoto.copy(filename = "unknown_20261209_184710.jpg", personName = null)
+        assertEquals(RecordingCardTitleSpec("شخص مجهول", isPersonLink = false), RecordingsEngine.resolveCardTitle(plainUnknown))
+
+        // Non-face titles (فتح الباب، غلق الباب، لقطة صورة، تسجيل يدوي، سلوك مشبوه، customTitle) are strictly preserved!
+        val doorOpen = knownPhoto.copy(filename = "door_open_20261209_184720.jpg", personName = "سعيد حرفيش")
+        assertEquals(RecordingCardTitleSpec("فتح الباب", isPersonLink = false), RecordingsEngine.resolveCardTitle(doorOpen))
+
+        val doorClose = knownPhoto.copy(filename = "door_close_20261209_184730.jpg", personName = null)
+        assertEquals(RecordingCardTitleSpec("غلق الباب", isPersonLink = false), RecordingsEngine.resolveCardTitle(doorClose))
+
+        val genericPhoto = knownPhoto.copy(filename = "snap_20261209_184740.jpg", personName = null)
+        assertEquals(RecordingCardTitleSpec("لقطة صورة", isPersonLink = false), RecordingsEngine.resolveCardTitle(genericPhoto))
+
+        val manualRec = knownPhoto.copy(filename = "rec_20261209_184750.mp4", kind = "video", personName = null)
+        assertEquals(RecordingCardTitleSpec("تسجيل يدوي", isPersonLink = false), RecordingsEngine.resolveCardTitle(manualRec))
+
+        val customRenamed = knownPhoto.copy(customTitle = "زيارة عائلية")
+        assertEquals(RecordingCardTitleSpec("زيارة عائلية", isPersonLink = false), RecordingsEngine.resolveCardTitle(customRenamed))
+
+        // Bottom metadata line merges relative time + size without repeating "صورة"
+        val metaFull = RecordingsEngine.resolveCardMetaParts("منذ ساعة", 34 * 1024L)
+        assertEquals("منذ ساعة", metaFull.relativeTime)
+        assertEquals("34 KB", metaFull.sizeLabel)
+        assertEquals("منذ ساعة • 34 KB", metaFull.formatSummary())
+        assertFalse(metaFull.formatSummary().contains("صورة"))
+
+        val metaBlankRel = RecordingsEngine.resolveCardMetaParts("   ", 34 * 1024L)
+        assertEquals("", metaBlankRel.relativeTime)
+        assertEquals("34 KB", metaBlankRel.formatSummary())
+
+        // Search in RecordingsPage finds captures by person name
+        val hits = RecordingsEngine.filterAndSort(
+            items = listOf(knownPhoto, genericPhoto, doorOpen),
+            query = "سعيد",
+            nowEpochSec = ts + 60L
+        )
+        assertEquals(listOf(knownPhoto.filename, doorOpen.filename).toSet(), hits.map { it.filename }.toSet())
+    }
+
+    @Test
     fun sessionLifecyclePolicy_handlesTabSwitchAppExitAndKeepAliveCorrectly() {
         // Leaving LIVE while session active & keep-alive not chosen -> show floating confirmation box
         assertEquals(

@@ -30,8 +30,8 @@ android {
     applicationId = "com.example.smartdoorcam"
     minSdk = 26
     targetSdk = 36
-    versionCode = 46
-    versionName = "3.35.0"
+    versionCode = 47
+    versionName = "3.36.0"
     // Public GitHub Releases endpoint only — ZERO GitHub tokens or secrets in BuildConfig!
     buildConfigField("String", "GITHUB_UPDATE_REPO", "\"$safeUpdateRepo\"")
     buildConfigField("String", "GITHUB_REPO_URL", "\"https://github.com/$safeUpdateRepo\"")

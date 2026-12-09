@@ -1312,10 +1312,39 @@
 
 
 ## Release `v3.35.0` (Build 46) — Samsung One UI Doorbell Call, Instant Visitor Photo, Events Timeline & Night-IR Vision
-- **Status:** `IN_PROGRESS` -> publishing via `scripts/publish_github_release.py`
+- **Status:** `DONE` (Published at `https://github.com/khalilkorichi/SmartDoorCam/releases/tag/v3.35.0`)
 - **Included Commits since `v3.34.0` (`0ff0fef`):**
   - `0dda655` + `539f338`: Performance hardening, cellular burst budget, visit event coalescing, Night-IR person detection & `AGENTS.md` §6.
   - `9b0fd61`: `EventsPage` RTL timeline rail, day separators, clean photo cards, independent Person Identity Chip & 1:1 RTL shimmer skeleton.
   - `18f22c3`: Global concise 1-line Arabic UI copy, zero-jargon cleanup & `AGENTS.md` §8.
   - `6cedf49`: Samsung One UI incoming doorbell call redesign (360° circular drag Answer/Decline, hardware volume-key mute, pocket-safe 650ms hold-to-open Door pill, privacy-by-default muted mic & `LiveMicControlStrip`).
   - `a414f41`: Instant zero-wait visitor photo render (photo-first progressive publish before ONNX/disk/IPC, `RGB_565` `480px` decode, keep-alive TLS reuse, first WebRTC frame instant emit).
+
+
+## RecordingsPage Card Polish & Thumbnail De-Cluttering (3 Cycles — Starting from `080599c`)
+- **Status:** `DONE`
+- **Completed Engineering Changes:**
+  - **Cycle 1 (Pure Title/Metadata Engine, `RecordingGridCard` Cleanup & JVM Tests):**
+    - Added `RecordingCardTitleSpec`, `RecordingCardMetaParts`, `resolveCardTitle`, and `resolveCardMetaParts` in `RecordingsEngine.kt` (supporting `known_*`, `face_*`, and attributed `unknown_*` -> actual person name with `isPersonLink = true`, while strictly preserving non-face titles like `"فتح الباب"`, `"غلق الباب"`, `"لقطة صورة"`, `"تسجيل يدوي"`, and user custom titles; also enabled search-by-person-name in `filterAndSort`).
+    - Completely removed `PersonProfileBadgeOverlay` from `RecordingGridCard` thumbnails and deleted the now-unused composable from `SubPages.kt`.
+    - De-cluttered thumbnails: removed `"صورة"` badge on static photos (top-start badge renders **only** for videos), kept only the single lightweight 12h clock pill at top-end, and removed `"منذ ساعة"` from over the bottom of the thumbnail—merging relative time + size (`منذ ساعة • 34 KB`) into the single-line bottom metadata row with zero `"صورة"` repetition.
+    - Rendered linked person names inside a calm, independently clickable emerald chip (`AppIcons.FaceScan` + single-line ellipsized name + `AppIcons.ChevronLeft` -> `PersonProfileScreen`) inside a constant-height `32.dp` title row for pixel-identical 2-column card heights, while tapping the thumbnail/card opens `MediaPreviewDialog`.
+    - Upgraded the isolated `RecordingCardOverflowMenu` (`⋮`) button (`AGENTS.md` §6.2 — 0 card/grid recompositions) to a crisp `32.dp` bordered `surface2` pill with high-contrast icon, and clamped `LocalMinimumInteractiveComponentSize` to `34.dp` on the quick filter strip + `0.dp` first day-header top padding to tighten the vertical gap above the grid.
+    - Added JVM unit tests in `TimelineAndZoomTest.kt` (`recordingsEngine_replacesKnownFaceTitleWithPersonNameAndPreservesOtherTitles`).
+  - **Cycle 2 (1:1 RTL Skeleton Sync & Live Android 15 Emulator Verification):**
+    - Synced `RecordingGridCardSkeleton` & `RecordingsGridSkeleton` in `SkeletonSystem.kt` (`32.dp` title row + `32.dp` menu placeholder, `9.dp` spacing, `0.dp` top pad, `shadowElevation = 0.dp`, Zero Layout Shift).
+    - Visually & interactively verified on MuMuPlayer Android 15 (`127.0.0.1:16416`) in **Light & Dark modes**: unobstructed thumbnails, clickable person name (`قويدر بن ناصر باي`) opening `PersonProfileScreen`, thumbnail tap opening `MediaPreviewDialog`, equal 2-column card heights, crisp `⋮` overflow menu, tightened top spacing, smooth scrolling (`Janky frames: 7/136 = 5.15%`, `p50 = 10ms`), Safe Standby (`WebViews = 0`), Top Bar `"إنهاء الجلسة"` tapped, and `LOGCAT_APP_ERRS = 0`.
+  - **Cycle 3 (Independent Code Review `92626632`, Fixes & Fresh Verification):**
+    - Resolved all 3 Important findings + minor polish nits: added `rec.personName` to Live timeline `remember` keys (`MainActivity.kt`), wired live `linkedPersonName` into `RecordingRenameDialog` (`SubPages.kt`), wired `resolveCardMetaParts` directly into `RecordingGridCard`, fixed short-name chip chevron alignment & TalkBack double-reading, and aligned `RecordingsGridSkeleton` day header.
+    - **Fresh Build & JVM Tests (`subst S:`):** **`BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `123 / 123` tests passing across `13` suites, `0` failures, `0` skipped)**.
+    - **Guardrails & Final Emulator Smoke:** `PROTO_LOCK_DIFFS = 0`, `RAW_ALERT_DIALOG = 0`, `RAW_CIRCULAR_PROGRESS = 0`, `TUYA_APP_DEP = 0`, `WebViews = 0`, `TOTAL PSS = 151 MB`, `EndSessionTapped = True`, `LOGCAT_APP_ERRS = 0`.
+
+
+## Release `v3.36.0` (Build 47) — Compact Colored Alerts, Uniform Event Cards, Doorbell Classification Fix & Clean Recordings Library
+- **Status:** `DONE` (Published at `https://github.com/khalilkorichi/SmartDoorCam/releases/tag/v3.36.0`)
+- **Build & Verification (`subst S:`):** `BUILD SUCCESSFUL` (`exit 0`, `0` compiler warnings, `123 / 123` JVM unit tests passing across `13` suites, `PROTO_LOCK_DIFFS = 0`).
+- **Included Commits since `v3.35.0` (`06caa08`):**
+  - `29dd508`: Unified `EventRowCard` height by merging text-only `EventPersonIdentityChip` (no avatar) with icon-only `CompactCorrectPersonIconButton` (`AppIcons.Edit`) on a single row + synced `EventRowCardSkeleton`.
+  - `aeb2fce`: Fixed `doorbell_ring` misclassified as a suspicious alert (`EventsEngine`, `DoorbellCallCoordinator`, `SubPages`, `MainActivity`).
+  - `080599c`: Compact colored alert cards (icon + title + time only) with 11 expressive semantic color families across `EventsEngine`, `SubPages`, `SkeletonSystem`, and `EventsTimelineEngineTest`.
+  - `6296536`: Polished `RecordingsPage` (`RecordingGridCard`) — removed thumbnail badge clutter (`PersonProfileBadgeOverlay`, `"صورة"` on photos, `"منذ ساعة"` over photo), replaced `"وجه معروف"` with clickable person name -> `PersonProfileScreen`, merged relative time + size cleanly in bottom row, upgraded `⋮` overflow button, tightened top spacing, and synced `RecordingsGridSkeleton`.

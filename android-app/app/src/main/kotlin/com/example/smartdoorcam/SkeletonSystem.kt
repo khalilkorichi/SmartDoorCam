@@ -571,7 +571,8 @@ fun TimelineRowSkeleton(modifier: Modifier = Modifier) {
 fun EventRowCardSkeleton(
     modifier: Modifier = Modifier,
     isFirstInDay: Boolean = false,
-    isLastInDay: Boolean = false
+    isLastInDay: Boolean = false,
+    compactAlert: Boolean = false
 ) {
     val p = LocalAppPalette.current
     val railLineColor = p.border.copy(alpha = if (p.isDark) 0.78f else 0.82f)
@@ -634,42 +635,82 @@ fun EventRowCardSkeleton(
         }
         Spacer(modifier = Modifier.width(18.dp))
 
-        // 1:1 mirror of enlarged EventRowCard (18.dp radius, 11.dp pad, 98×80 photo, full-width body)
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = p.surface,
-            border = BorderStroke(1.dp, p.border),
-            shadowElevation = 0.dp,
-            modifier = Modifier.weight(1f)
-        ) {
-            Row(
-                modifier = Modifier.padding(11.dp),
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
-                verticalAlignment = Alignment.Top
+        // 1:1 mirror of EventRowCard (either Compact Alert Strip ~56.dp OR Full Photo Event Card ~105.dp)
+        if (compactAlert) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                shadowElevation = 0.dp,
+                modifier = Modifier.weight(1f)
             ) {
-                SkeletonBox(
-                    modifier = Modifier.size(width = 98.dp, height = 80.dp),
-                    shape = RoundedCornerShape(12.dp)
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    SkeletonBox(
+                        modifier = Modifier.size(38.dp),
+                        shape = RoundedCornerShape(11.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        SkeletonTextLine(widthFraction = 0.72f, height = 12.5.dp)
-                        SkeletonCircle(size = 18.dp)
+                        SkeletonTextLine(widthFraction = 0.68f, height = 12.dp)
+                        SkeletonTextLine(width = 56.dp, height = 9.dp)
                     }
-                    SkeletonTextLine(widthFraction = 0.92f, height = 10.5.dp)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    SkeletonCircle(size = 18.dp)
+                }
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = p.surface,
+                border = BorderStroke(1.dp, p.border),
+                shadowElevation = 0.dp,
+                modifier = Modifier.weight(1f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    SkeletonBox(
+                        modifier = Modifier.size(width = 98.dp, height = 84.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        SkeletonTextLine(width = 58.dp, height = 9.5.dp)
-                        SkeletonPill(width = 76.dp, height = 22.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SkeletonTextLine(widthFraction = 0.72f, height = 12.5.dp)
+                            SkeletonCircle(size = 18.dp)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SkeletonBox(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            SkeletonBox(
+                                modifier = Modifier.size(34.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        }
+                        SkeletonTextLine(width = 62.dp, height = 9.5.dp)
                     }
                 }
             }
@@ -728,15 +769,15 @@ fun EventsListSkeleton(modifier: Modifier = Modifier) {
                     }
                 }
             }
-            // Day 1 timeline group (3 connected cards)
+            // Day 1 timeline group (mix of compact alerts + full photo cards)
             EventDaySeparatorSkeleton(isFirstSection = true)
-            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false)
-            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = false)
-            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true)
+            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false, compactAlert = true)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = false, compactAlert = false)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true, compactAlert = true)
             // Day 2 distinct gap + separator + 2 connected cards
             EventDaySeparatorSkeleton(isFirstSection = false)
-            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false)
-            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true)
+            EventRowCardSkeleton(isFirstInDay = true, isLastInDay = false, compactAlert = false)
+            EventRowCardSkeleton(isFirstInDay = false, isLastInDay = true, compactAlert = true)
         }
     }
 }
@@ -757,17 +798,28 @@ fun RecordingGridCardSkeleton(modifier: Modifier = Modifier) {
                 shape = RoundedCornerShape(topStart = 15.dp, topEnd = 15.dp)
             )
             Column(
-                modifier = Modifier.padding(start = 9.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 7.dp)
             ) {
-                SkeletonTextLine(widthFraction = 0.76f, height = 11.dp)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().height(32.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        SkeletonTextLine(widthFraction = 0.74f, height = 11.5.dp)
+                    }
+                    SkeletonBox(
+                        modifier = Modifier.size(32.dp),
+                        shape = RoundedCornerShape(9.dp)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 3.dp, start = 1.dp, end = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SkeletonTextLine(width = 40.dp, height = 9.5.dp)
-                    SkeletonTextLine(width = 38.dp, height = 9.5.dp)
+                    SkeletonTextLine(width = 50.dp, height = 9.5.dp)
+                    SkeletonTextLine(width = 36.dp, height = 9.5.dp)
                 }
             }
         }
@@ -777,10 +829,10 @@ fun RecordingGridCardSkeleton(modifier: Modifier = Modifier) {
 @Composable
 fun RecordingsGridSkeleton(modifier: Modifier = Modifier) {
     SkeletonContainer(announcementAr = "جاري تحميل مكتبة التسجيلات", modifier = modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().padding(top = 0.dp, bottom = 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 SkeletonTextLine(width = 128.dp, height = 12.dp)

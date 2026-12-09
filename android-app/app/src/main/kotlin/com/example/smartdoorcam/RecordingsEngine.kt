@@ -31,6 +31,21 @@ data class DayRecordingSection(
 )
 
 @Immutable
+data class RecordingCardTitleSpec(
+    val title: String,
+    val isPersonLink: Boolean
+)
+
+@Immutable
+data class RecordingCardMetaParts(
+    val relativeTime: String,
+    val sizeLabel: String
+) {
+    fun formatSummary(): String =
+        if (relativeTime.isNotEmpty()) "$relativeTime • $sizeLabel" else sizeLabel
+}
+
+@Immutable
 data class CalendarDayCell(
     val dayOfMonth: Int, // 0 = empty padding cell
     val dayKey: String,  // "yyyy-MM-dd" or ""
@@ -178,7 +193,7 @@ object RecordingsEngine {
             f.startsWith("suspicious") -> "سلوك مشبوه"
             f.startsWith("door_open") -> "فتح الباب"
             f.startsWith("door_close") -> "غلق الباب"
-            f.startsWith("known") -> "وجه معروف"
+            f.startsWith("known") || f.startsWith("face") -> "وجه معروف"
             f.startsWith("unknown") -> "شخص مجهول"
             f.startsWith("sched") -> if (kind == "video") "فيديو مجدول" else "صورة مجدولة"
             f.startsWith("manual") -> "لقطة سريعة"
@@ -187,8 +202,40 @@ object RecordingsEngine {
         }
     }
 
-    fun displayTitleFor(item: RecordingItem): String =
-        item.customTitle?.takeIf { it.isNotBlank() } ?: defaultArabicLabel(item.filename, item.kind)
+    /**
+     * Resolves the single-line card title for a recording:
+     * - Replaces generic face labels ("وجه معروف" / corrected "شخص مجهول") with the actual person name
+     *   and marks `isPersonLink = true` so tapping the name opens PersonProfileScreen directly.
+     * - Preserves user custom titles and non-face capture titles ("فتح الباب"، "لقطة صورة"، إلخ).
+     */
+    fun resolveCardTitle(item: RecordingItem, linkedPersonName: String? = null): RecordingCardTitleSpec {
+        val effectivePerson = linkedPersonName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: item.personName?.trim()?.takeIf { it.isNotEmpty() }
+        val custom = item.customTitle?.trim()?.takeIf { it.isNotEmpty() }
+        if (custom != null) {
+            return if (custom == "وجه معروف" && effectivePerson != null) {
+                RecordingCardTitleSpec(title = effectivePerson, isPersonLink = true)
+            } else {
+                RecordingCardTitleSpec(title = custom, isPersonLink = false)
+            }
+        }
+        val baseLabel = defaultArabicLabel(item.filename, item.kind)
+        return if ((baseLabel == "وجه معروف" || baseLabel == "شخص مجهول") && effectivePerson != null) {
+            RecordingCardTitleSpec(title = effectivePerson, isPersonLink = true)
+        } else {
+            RecordingCardTitleSpec(title = baseLabel, isPersonLink = false)
+        }
+    }
+
+    fun displayTitleFor(item: RecordingItem, linkedPersonName: String? = null): String =
+        resolveCardTitle(item, linkedPersonName).title
+
+    /** Resolves the clean single-line bottom metadata ("منذ ساعة" + "34 KB") without repeating "صورة". */
+    fun resolveCardMetaParts(relativeTimeAr: String, sizeBytes: Long): RecordingCardMetaParts =
+        RecordingCardMetaParts(
+            relativeTime = relativeTimeAr.trim(),
+            sizeLabel = formatSize(sizeBytes)
+        )
 
     /** Builds a 7-column Saturday-first Arabic calendar month grid with active capture counts per day. */
     fun buildCalendarMonth(
@@ -284,9 +331,11 @@ object RecordingsEngine {
             if (q.isNotEmpty()) {
                 val ep = TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
                 val title = displayTitleFor(rec).lowercase(Locale.ROOT)
+                val person = rec.personName?.lowercase(Locale.ROOT).orEmpty()
                 val kindAr = if (rec.kind == "video") "فيديو mp4 video" else "صورة صور jpeg jpg photo"
                 val time12 = TimeFormatters.format12HourShort(rec.modifiedAt, ep).lowercase(Locale.ROOT)
                 val matched = title.contains(q) ||
+                    (person.isNotEmpty() && person.contains(q)) ||
                     rec.filename.lowercase(Locale.US).contains(q) ||
                     dKey.contains(q) ||
                     time12.contains(q) ||

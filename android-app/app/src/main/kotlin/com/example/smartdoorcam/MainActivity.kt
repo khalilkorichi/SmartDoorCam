@@ -3962,7 +3962,9 @@ fun SmartDoorCamRoot(
                                                     ) { idx, rec ->
                                                         val isNewest = idx == 0
                                                         val isVid = rec.kind == "video"
-                                                        val lbl = remember(rec.url, rec.customTitle, rec.filename, rec.kind) { RecordingsEngine.displayTitleFor(rec) }
+                                                        val lbl = remember(rec.url, rec.customTitle, rec.filename, rec.kind, rec.personName) {
+                                                            RecordingsEngine.displayTitleFor(rec)
+                                                        }
                                                         val epochSec = remember(rec.url, rec.modifiedUnix, rec.modifiedAt) {
                                                             TimeFormatters.resolveEpochSec(rec.modifiedUnix, rec.modifiedAt)
                                                         }
@@ -4438,7 +4440,7 @@ fun SmartDoorCamRoot(
                         }
 
                         val dockHorizSwipeMinPx = with(density) { 44.dp.toPx() }
-                        val hasCriticalAlert = remember(events) { events.any { it.severity == "critical" } }
+                        val hasCriticalAlert = remember(events) { events.any { EventsEngine.isSuspiciousEvent(it) } }
                         val imeInsets = WindowInsets.ime
                         val isImeVisible by remember(imeInsets, density) {
                             derivedStateOf { imeInsets.getBottom(density) > 0 }

@@ -24,8 +24,14 @@ data class EventsPageWindow(
 
 enum class TimelineNodeTone {
     SUSPICIOUS,
+    DOORBELL,
     UNKNOWN_OR_ALERT,
     KNOWN_OR_DOOR,
+    DOOR_ACTION,
+    MEDIA_CAPTURE,
+    NIGHT_WATCH_START,
+    NIGHT_WATCH_END,
+    CAMERA_SYSTEM,
     INFO_ACCENT,
     NEUTRAL
 }
@@ -57,13 +63,41 @@ object EventsEngine {
     private val SECONDS_REGEX = Regex("(\\d+)\\s*ث")
     private val COUNT_REGEX = Regex("(\\d+)\\s*(?:مرات|مرة)")
 
+    /**
+     * Authoritative suspicious-event predicate:
+     * Doorbell presses (`doorbell_ring`) are NEVER classified as suspicious alerts, even for legacy
+     * persisted records on disk that stored `severity == "critical"`.
+     */
+    fun isSuspiciousEvent(kind: String, severity: String): Boolean {
+        if (kind == "doorbell_ring") return false
+        return kind.startsWith("suspicious") || severity == "critical"
+    }
+
+    fun isSuspiciousEvent(e: DoorEventItem): Boolean = isSuspiciousEvent(e.kind, e.severity)
+
+    /**
+     * Returns `true` when an event should render as a sleek, shorter Compact Alert Card
+     * (same width, ~56.dp height: colored icon badge with zero caption below + title + relative time only)
+     * instead of a full-height Photo Event Card.
+     * Any non-photo alert/notification (including manual/scheduled video alerts, night watch start/end,
+     * camera reconnect/restart, doorbell rings without photo, motion/door without photo) uses compact mode.
+     */
+    fun isCompactAlertCard(e: DoorEventItem, hasIdentityChip: Boolean = false): Boolean {
+        if (hasIdentityChip) return false
+        return e.snapshotUrl.isNullOrBlank()
+    }
+
     fun classifyTimelineNodeTone(e: DoorEventItem): TimelineNodeTone = when {
-        e.severity == "critical" || e.kind.startsWith("suspicious") -> TimelineNodeTone.SUSPICIOUS
-        e.kind == "face_unknown" || e.kind == "person_detected" || e.kind == "doorbell_ring" || e.severity == "warning" -> TimelineNodeTone.UNKNOWN_OR_ALERT
-        e.kind == "face_known" || e.kind == "door_open" || e.kind == "door_close" -> TimelineNodeTone.KNOWN_OR_DOOR
-        e.kind == "night_watch_start" || e.kind == "night_watch_end" ||
-            e.kind == "scheduled_video" || e.kind == "scheduled_photo" ||
-            e.kind == "vehicle" || e.kind == "device_restart" || e.kind == "session_flush" -> TimelineNodeTone.INFO_ACCENT
+        e.kind == "doorbell_ring" -> TimelineNodeTone.DOORBELL
+        isSuspiciousEvent(e) -> TimelineNodeTone.SUSPICIOUS
+        e.kind == "face_unknown" || e.kind == "person_detected" || e.severity == "warning" -> TimelineNodeTone.UNKNOWN_OR_ALERT
+        e.kind == "face_known" -> TimelineNodeTone.KNOWN_OR_DOOR
+        e.kind == "door_open" || e.kind == "door_close" -> TimelineNodeTone.DOOR_ACTION
+        e.kind == "scheduled_video" || e.kind == "scheduled_photo" -> TimelineNodeTone.MEDIA_CAPTURE
+        e.kind == "night_watch_start" -> TimelineNodeTone.NIGHT_WATCH_START
+        e.kind == "night_watch_end" -> TimelineNodeTone.NIGHT_WATCH_END
+        e.kind == "device_restart" || e.kind == "session_flush" -> TimelineNodeTone.CAMERA_SYSTEM
+        e.kind == "vehicle" -> TimelineNodeTone.INFO_ACCENT
         else -> TimelineNodeTone.NEUTRAL
     }
 
@@ -151,6 +185,7 @@ object EventsEngine {
             }
         }
         return when {
+            event.kind == "doorbell_ring" && event.title.trim() == "رنين جرس الباب!" -> "رنين جرس الباب"
             event.kind == "session_flush" -> "تحديث اتصال الكاميرا"
             event.kind == "motion" && event.title.contains("لقطة فورية") -> "حركة أمام الباب"
             event.kind == "scheduled_video" && event.title.contains("يدوي") -> "تسجيل فيديو يدوي"
@@ -222,7 +257,7 @@ object EventsEngine {
     }
 
     fun matchesCategory(e: DoorEventItem, category: String): Boolean = when (category) {
-        "suspicious" -> e.kind.startsWith("suspicious") || e.severity == "critical"
+        "suspicious" -> isSuspiciousEvent(e)
         "face" -> e.kind.startsWith("face") || e.kind == "person_detected"
         "face_unknown" -> e.kind == "face_unknown" || e.kind == "person_detected"
         "face_known" -> e.kind == "face_known"
@@ -253,8 +288,8 @@ object EventsEngine {
     }
 
     fun categoryArabicLabel(kind: String, severity: String): String = when {
-        kind.startsWith("suspicious") || severity == "critical" -> "تنبيه مشبوه"
         kind == "doorbell_ring" -> "جرس الباب"
+        isSuspiciousEvent(kind, severity) -> "تنبيه مشبوه"
         kind.startsWith("face_known") -> "وجه معروف"
         kind.startsWith("face") -> "زائر مجهول"
         kind == "door_open" -> "فتح الباب"

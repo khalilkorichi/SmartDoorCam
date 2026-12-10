@@ -60,8 +60,44 @@ class NativeHeadlessWebRtcClient(
 
     companion object {
         private const val TAG = "NativeHeadlessWebRtc"
-        private const val FRAME_INTERVAL_MS = 650L // ~1.5 FPS matching foreground VisionEngine
+        private const val FAST_INITIAL_FRAME_INTERVAL_MS = 280L // ~3.5 FPS for first 3s to catch brisk walkers immediately!
+        private const val STEADY_FRAME_INTERVAL_MS = 650L       // ~1.5 FPS steady-state
+        private const val FAST_WINDOW_MS = 3_000L
+        private const val WEBRTC_CFG_CACHE_TTL_MS = 180_000L    // Reuse TURN/ICE creds for 3m to shave 400–800ms per burst!
         private val webrtcInitialized = AtomicBoolean(false)
+
+        private data class CachedWebRtcCfg(val cacheKey: String, val cfg: TuyaWebRtcConfig, val cachedAtMs: Long)
+        private val cfgCacheLock = Any()
+        @Volatile
+        private var cachedWebRtcCfg: CachedWebRtcCfg? = null
+
+        private fun cacheKeyFor(creds: TuyaCredentials): String =
+            "${creds.endpoint.trim()}|${creds.accessId.trim()}|${creds.deviceId.trim()}"
+
+        private fun getWebRtcConfigFast(creds: TuyaCredentials): TuyaWebRtcConfig {
+            val now = System.currentTimeMillis()
+            val key = cacheKeyFor(creds)
+            synchronized(cfgCacheLock) {
+                val cur = cachedWebRtcCfg
+                if (cur != null && cur.cacheKey == key && (now - cur.cachedAtMs) < WEBRTC_CFG_CACHE_TTL_MS) {
+                    return cur.cfg
+                }
+            }
+            val fresh = TuyaCloudClient.getWebRtcConfigsSync(creds)
+            synchronized(cfgCacheLock) {
+                cachedWebRtcCfg = CachedWebRtcCfg(key, fresh, System.currentTimeMillis())
+            }
+            return fresh
+        }
+
+        private fun invalidateWebRtcConfigCache(creds: TuyaCredentials) {
+            val key = cacheKeyFor(creds)
+            synchronized(cfgCacheLock) {
+                if (cachedWebRtcCfg?.cacheKey == key) {
+                    cachedWebRtcCfg = null
+                }
+            }
+        }
 
         private fun ensureWebRtcInitialized(appCtx: Context) {
             if (webrtcInitialized.compareAndSet(false, true)) {
@@ -84,6 +120,7 @@ class NativeHeadlessWebRtcClient(
     private val endOfCandsSent = AtomicBoolean(false)
     private val rawSinkFrames = AtomicInteger(0)
     private val decodedFrames = AtomicInteger(0)
+    private val corruptFramesSkipped = AtomicInteger(0)
     private val iceConnectedAtMs = AtomicLong(0L)
     @Volatile private var remoteSdpMid: String = "0"
     @Volatile private var lastStage: String = "تهيئة"
@@ -120,8 +157,8 @@ class NativeHeadlessWebRtcClient(
         TuyaWebRtcMqttManager.init(appCtx)
         ensureWebRtcInitialized(appCtx)
 
-        // 1) Fetch ICE servers from Tuya Cloud (filtering out bracketed IPv6 URLs)
-        val wrtcCfg = TuyaCloudClient.getWebRtcConfigsSync(creds)
+        // 1) Fetch (or reuse 3m warm cache of) ICE/TURN config from Tuya Cloud -> saves 400–800ms on cold bursts!
+        val wrtcCfg = getWebRtcConfigFast(creds)
         val iceServers = parseIceServers(wrtcCfg)
 
         // 2) Create completely muted AudioDeviceModule (zero speaker/mic/AudioFocus!) + ZERO-EGL CPU ByteBuffer H.264 decoder!
@@ -186,10 +223,11 @@ class NativeHeadlessWebRtcClient(
 
         if (closed.get()) throw IOException("تم إجهاض النبضة الخلفية")
 
-        // 5) Sanitize Offer SDP identically to mobile_player.html and publish via untouched TuyaWebRtcMqttManager
+        // 5) Sanitize Offer SDP identically to mobile_player.html and start on low-latency SD for fastest first keyframe!
+        // (AGENTS.md §6.3: request "sd" first; schedulePostDtlsHdWake(600L) escalates only if camera needs HD wake.)
         lastStage = "تفاوض MQTT مع الكاميرا"
         val cleanOfferSdp = HeadlessBurstPolicy.sanitizeTuyaOfferSdp(offer.description)
-        val startRes = TuyaWebRtcMqttManager.startSession(creds, cleanOfferSdp, resolution = "hd")
+        val startRes = TuyaWebRtcMqttManager.startSession(creds, cleanOfferSdp, resolution = "sd")
         val sid = startRes.sessionId
         sessionIdRef.set(sid)
 
@@ -279,6 +317,7 @@ class NativeHeadlessWebRtcClient(
                     scheduleFallbackHdWakeAfterIce()
                 }
             } else if (state == PeerConnection.IceConnectionState.FAILED) {
+                invalidateWebRtcConfigCache(creds)
                 lastStage = "فشل مسار الشبكة"
                 onRemoteDisconnected(null)
             }
@@ -291,6 +330,7 @@ class NativeHeadlessWebRtcClient(
                 lastStage = "تم الاتصال — انتظار الصورة"
                 schedulePostDtlsHdWake(600L)
             } else if (newState == PeerConnection.PeerConnectionState.FAILED) {
+                invalidateWebRtcConfigCache(creds)
                 lastStage = "فشل القناة المشفرة"
                 onRemoteDisconnected(null)
             }
@@ -406,7 +446,10 @@ class NativeHeadlessWebRtcClient(
         if (closed.get()) return
         rawSinkFrames.incrementAndGet()
         val now = System.currentTimeMillis()
-        if (now - lastFrameAcceptedMs.get() < FRAME_INTERVAL_MS) return
+        val firstIceMs = iceConnectedAtMs.get()
+        val inFastStart = decodedFrames.get() < 10 && (firstIceMs == 0L || (now - firstIceMs) <= FAST_WINDOW_MS)
+        val targetInterval = if (inFastStart) FAST_INITIAL_FRAME_INTERVAL_MS else STEADY_FRAME_INTERVAL_MS
+        if (now - lastFrameAcceptedMs.get() < targetInterval) return
         if (!frameBusy.compareAndSet(false, true)) return
         lastFrameAcceptedMs.set(now)
 
@@ -464,6 +507,15 @@ class NativeHeadlessWebRtcClient(
                         finalJpeg = jpegRaw
                     }
                     bmp = finalBmp
+                    if (LocalMediaStore.isBlankBlackBitmap(finalBmp)) return@execute
+                    // Skip green/hazy P-frame smears ONLY on the first <= 3 decoded frames before IDR arrives
+                    if (decodedFrames.get() == 0 &&
+                        corruptFramesSkipped.get() < 3 &&
+                        LocalMediaStore.isCorruptInitialVideoFrameBitmap(finalBmp)
+                    ) {
+                        corruptFramesSkipped.incrementAndGet()
+                        return@execute
+                    }
                     decodedFrames.incrementAndGet()
                     lastStage = "تحليل الإطارات"
                     if (firstFrameNotified.compareAndSet(false, true)) {

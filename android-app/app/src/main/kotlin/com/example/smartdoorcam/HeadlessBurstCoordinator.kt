@@ -329,7 +329,8 @@ object HeadlessBurstCoordinator {
                 },
                 onDecodedFrame = { bmp, jpegBytes ->
                     if (preemptRequested.get() || remoteClosed.get()) return@NativeHeadlessWebRtcClient
-                    val nonBlank = !LocalMediaStore.isBlankBlackBitmap(bmp)
+                    // NativeHeadlessWebRtcClient already filters blank/corrupt initial frames before delivery
+                    val nonBlank = true
                     // Instant-photo first: push the VERY FIRST non-blank doorbell frame to the incoming call UI
                     // BEFORE ONNX Face AI (~300–1200ms) so the visitor appears on screen immediately!
                     if (nonBlank && onLiveVisitorUpdate != null && deliveredInitialVisitorFrame.compareAndSet(false, true)) {
@@ -767,7 +768,7 @@ object HeadlessBurstCoordinator {
         }.getOrDefault(100 to false)
     }
 
-    private fun isNightWatchActiveNow(ctx: Context): Boolean {
+    internal fun isNightWatchActiveNow(ctx: Context): Boolean {
         return runCatching {
             val rules = LocalMediaStore.loadSettings(ctx).optJSONObject("suspicious_rules") ?: return false
             if (!rules.optBoolean("night_watch_enabled", true)) return false

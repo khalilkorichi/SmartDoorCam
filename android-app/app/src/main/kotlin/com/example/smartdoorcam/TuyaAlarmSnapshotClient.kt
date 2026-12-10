@@ -60,6 +60,25 @@ data class InstantSnapshotResult(
 )
 
 /**
+ * Typed Tuya shadow trigger snapshot that decodes `initiative_message` Base64 `cmd` so cameras
+ * reporting BOTH doorbell rings (`ipc_doorbell*`) and motion (`ipc_motion`) on DP 212 never miss rings!
+ */
+data class TypedTriggerShadow(
+    val lastMotionTs: Long = 0L,
+    val lastDoorbellTs: Long = 0L,
+    val motionSwitch: Boolean = true,
+    val motionPayload: TuyaAlarmPayload? = null,
+    val doorbellPayload: TuyaAlarmPayload? = null
+)
+
+data class TuyaAlarmHistoryEntry(
+    val eventTimeMs: Long,
+    val isDoorbell: Boolean,
+    val cmd: String,
+    val alarmPayload: TuyaAlarmPayload? = null
+)
+
+/**
  * Pure-Kotlin, zero-Android-dependency parser and AES-CBC decryptor for Tuya IPC instant alarm
  * snapshots (`initiative_message` v5.0 / v3.0 / v4.0, `doorbell_pic`, `movement_detect_pic`,
  * `alarm_message`). 100% JVM-testable with strict SSRF, path-traversal, and image-magic validation.
@@ -420,6 +439,169 @@ object TuyaAlarmSnapshotProtocol {
         if (raw <= 0L) return 0L
         return if (raw > 10_000_000_000L) raw / 1_000L else raw
     }
+
+    /**
+     * Pure JVM-testable parser for `/v2.0/cloud/thing/{id}/shadow/properties` that decodes
+     * `initiative_message` (`dp_id=212`) Base64 `cmd` to separate `ipc_doorbell*` rings from `ipc_motion`,
+     * while preserving compatibility with legacy `doorbell_active` / `doorbell_pic` DPs.
+     */
+    fun parseTypedTriggerShadow(shadowJson: String?): TypedTriggerShadow {
+        if (shadowJson.isNullOrBlank()) return TypedTriggerShadow()
+        val root = DoorbellCallEngine.PureJsonParser.parseObject(shadowJson) ?: return TypedTriggerShadow()
+        if (root["success"] == false) return TypedTriggerShadow()
+        val result = root["result"] as? Map<*, *> ?: return TypedTriggerShadow()
+        val props = result["properties"] as? List<*> ?: return TypedTriggerShadow()
+
+        var lastMotionTs = 0L
+        var lastDoorbellTs = 0L
+        var motionSwitch = true
+        var motionPayload: TuyaAlarmPayload? = null
+        var doorbellPayload: TuyaAlarmPayload? = null
+
+        for (item in props) {
+            val map = item as? Map<*, *> ?: continue
+            val code = strField(map["code"]).lowercase(Locale.ROOT)
+            val ts = DoorbellCallEngine.normalizeEpochMillis(longField(map["time"]))
+            val rawVal = map["value"]
+            when (code) {
+                "motion_switch" -> {
+                    if (rawVal is Boolean) motionSwitch = rawVal
+                }
+                "doorbell_active", "doorbell_pic" -> {
+                    if (ts > lastDoorbellTs) {
+                        val parsed = parseAlarmPayload(rawVal)
+                        doorbellPayload = when {
+                            parsed != null -> parsed
+                            ts > lastDoorbellTs + 5_000L -> null
+                            else -> doorbellPayload
+                        }
+                        lastDoorbellTs = ts
+                    }
+                }
+                "initiative_message", "alarm_message", "movement_detect_pic" -> {
+                    val parsed = parseAlarmPayload(rawVal)
+                    val isDb = parsed != null && isDoorbellPayload(code, parsed)
+                    if (isDb) {
+                        if (ts > lastDoorbellTs) {
+                            lastDoorbellTs = ts
+                            doorbellPayload = parsed
+                        }
+                    } else if (ts > lastMotionTs) {
+                        motionPayload = when {
+                            parsed != null -> parsed
+                            ts > lastMotionTs + 5_000L -> null
+                            else -> motionPayload
+                        }
+                        lastMotionTs = ts
+                    }
+                }
+            }
+        }
+        return TypedTriggerShadow(
+            lastMotionTs = lastMotionTs,
+            lastDoorbellTs = lastDoorbellTs,
+            motionSwitch = motionSwitch,
+            motionPayload = motionPayload,
+            doorbellPayload = doorbellPayload
+        )
+    }
+
+    /**
+     * Pure JVM-testable parser for `/v2.0/cloud/thing/{id}/report-logs?codes=initiative_message,...`.
+     * Extracts exact camera-side timestamps and classifies each entry (`ipc_doorbell*` vs motion).
+     */
+    fun parseReportLogsEntries(logsJson: String?): List<TuyaAlarmHistoryEntry> {
+        if (logsJson.isNullOrBlank()) return emptyList()
+        val root = DoorbellCallEngine.PureJsonParser.parseObject(logsJson) ?: return emptyList()
+        if (root["success"] == false) return emptyList()
+        val result = root["result"] as? Map<*, *> ?: return emptyList()
+        val logs = (result["logs"] as? List<*>) ?: (result["list"] as? List<*>) ?: return emptyList()
+
+        val out = ArrayList<TuyaAlarmHistoryEntry>(logs.size)
+        for (item in logs) {
+            val map = item as? Map<*, *> ?: continue
+            val code = strField(map["code"]).lowercase(Locale.ROOT)
+            if (code != "initiative_message" &&
+                code != "doorbell_pic" &&
+                code != "doorbell_active" &&
+                code != "movement_detect_pic" &&
+                code != "alarm_message"
+            ) {
+                continue
+            }
+            val tsMs = DoorbellCallEngine.normalizeEpochMillis(
+                longField(map["event_time"]).takeIf { it > 0L } ?: longField(map["time"])
+            )
+            if (tsMs <= 0L) continue
+            val rawVal = map["value"]
+            val parsed = parseAlarmPayload(rawVal)
+            val isDb = code == "doorbell_pic" || code == "doorbell_active" ||
+                (parsed != null && isDoorbellPayload(code, parsed))
+            val cmd = parsed?.cmd?.ifBlank { code } ?: code
+            out.add(
+                TuyaAlarmHistoryEntry(
+                    eventTimeMs = tsMs,
+                    isDoorbell = isDb,
+                    cmd = cmd,
+                    alarmPayload = parsed
+                )
+            )
+        }
+        return out.sortedByDescending { it.eventTimeMs }
+    }
+
+    /**
+     * Collapses closely spaced cloud triggers (e.g. `ipc_doorbell_to_154` + `ipc_doorbell` 1s apart)
+     * and filters out events already captured locally (within ±45s) or older than [minTsExclusiveMs].
+     * Always prefers doorbell rings over generic motion inside the same 25s collapse window, and when
+     * [existingDoorbellEpochSecs] is supplied, never lets a generic local motion suppress a doorbell ring!
+     */
+    fun collapseAndFilterBackfill(
+        entries: List<TuyaAlarmHistoryEntry>,
+        existingVisitEpochSecs: List<Long>,
+        minTsExclusiveMs: Long,
+        nowMs: Long,
+        collapseWindowMs: Long = 25_000L,
+        localMatchSlackSec: Long = 45L,
+        existingDoorbellEpochSecs: List<Long>? = null
+    ): List<TuyaAlarmHistoryEntry> {
+        if (entries.isEmpty()) return emptyList()
+        // Sort oldest -> newest so collapsing merges bursts cleanly in chronological order
+        val fresh = entries
+            .filter { it.eventTimeMs > minTsExclusiveMs && it.eventTimeMs <= nowMs + 60_000L }
+            .sortedBy { it.eventTimeMs }
+        if (fresh.isEmpty()) return emptyList()
+
+        val collapsed = ArrayList<TuyaAlarmHistoryEntry>(fresh.size)
+        for (entry in fresh) {
+            val prev = collapsed.lastOrNull()
+            if (prev != null && (entry.eventTimeMs - prev.eventTimeMs) <= collapseWindowMs) {
+                // Within same trigger burst: keep doorbell if either is doorbell, and keep payload with encryptedRef
+                val keepEntry = when {
+                    entry.isDoorbell && !prev.isDoorbell -> entry
+                    !entry.isDoorbell && prev.isDoorbell -> prev
+                    prev.alarmPayload?.encryptedRef == null && entry.alarmPayload?.encryptedRef != null -> entry
+                    else -> prev
+                }
+                collapsed[collapsed.lastIndex] = keepEntry
+            } else {
+                collapsed.add(entry)
+            }
+        }
+
+        // Exclude any entry already covered locally within ±45s (doorbell rings check doorbell timestamps only when supplied!)
+        return collapsed.filter { item ->
+            val sec = item.eventTimeMs / 1_000L
+            val compareSecs = if (item.isDoorbell && existingDoorbellEpochSecs != null) {
+                existingDoorbellEpochSecs
+            } else {
+                existingVisitEpochSecs
+            }
+            compareSecs.none { existingSec ->
+                kotlin.math.abs(existingSec - sec) <= localMatchSlackSec
+            }
+        }.sortedByDescending { it.eventTimeMs }
+    }
 }
 
 /**
@@ -440,8 +622,15 @@ object TuyaAlarmSnapshotClient {
     private const val MAX_REDIRECTS = 2
     private const val UNSUPPORTED_CACHE_TTL_MS = 24L * 60L * 60L * 1_000L
     private const val CAP_PREFS_NAME = "sdc_tuya_cap_cache"
+    private const val HISTORY_PREFS_NAME = "sdc_cloud_history_sync"
+    private const val KEY_LAST_BACKFILL_CURSOR_MS = "last_backfill_cursor_ms"
+    private const val BACKFILL_MIN_INTERVAL_MS = 30_000L
+    private const val MAX_BACKFILL_SNAPSHOTS_PER_SYNC = 4
 
     private val unsupportedUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val backfillLock = Any()
+    @Volatile
+    private var lastBackfillAttemptMs = 0L
     @Volatile
     private var appCtxRef: Context? = null
     @Volatile
@@ -622,6 +811,190 @@ object TuyaAlarmSnapshotClient {
             }
         }
         return null
+    }
+
+    /**
+     * Typed 1-call shadow trigger poll that decodes `initiative_message` Base64 `cmd` so doorbell presses
+     * reported on DP 212 (`ipc_doorbell` / `ipc_doorbell_to_154`) trigger incoming calls immediately
+     * and carry their parsed [TuyaAlarmPayload] with zero duplicate shadow round-trips.
+     */
+    fun pollTypedTriggerShadowSync(creds: TuyaCredentials): TypedTriggerShadow {
+        val devId = creds.deviceId.trim()
+        if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(devId)) {
+            return TypedTriggerShadow()
+        }
+        val shadow = TuyaCloudClient.signedRequestSync(
+            creds,
+            "GET",
+            "/v2.0/cloud/thing/$devId/shadow/properties?codes=initiative_message,doorbell_pic,doorbell_active,motion_switch,alarm_message,movement_detect_pic"
+        )
+        return TuyaAlarmSnapshotProtocol.parseTypedTriggerShadow(shadow.toString())
+    }
+
+    /**
+     * Backfills any doorway motion/doorbell events missed during phone sleep, Doze, offline periods,
+     * or `family_member` role gaps by querying Tuya's subscribed `/v2.0/cloud/thing/{id}/report-logs`.
+     * - Rate-limited (30s cooldown unless [force] = true), tiny ~1–2 KB JSON payload.
+     * - Advances a persisted cursor (`last_backfill_cursor_ms`) so user-deleted events NEVER reappear.
+     * - When `movement_configs` is authorized, also downloads & analyzes up to 4 exact-moment hardware photos!
+     */
+    fun syncMissedCloudEventsSync(
+        ctx: Context,
+        creds: TuyaCredentials,
+        cfg: ServerConfig,
+        lookbackHours: Int = 12,
+        force: Boolean = false
+    ): Int {
+        val appCtx = ctx.applicationContext
+        init(appCtx)
+        val devId = creds.deviceId.trim()
+        if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(devId)) return 0
+        if (NetworkStateMonitor.currentKind(appCtx) == NetworkKind.NONE) return 0
+
+        synchronized(backfillLock) {
+            val nowMs = System.currentTimeMillis()
+            if (!force && (nowMs - lastBackfillAttemptMs) < BACKFILL_MIN_INTERVAL_MS) return 0
+            lastBackfillAttemptMs = nowMs
+
+            val sp = appCtx.getSharedPreferences(HISTORY_PREFS_NAME, Context.MODE_PRIVATE)
+            val cursorKey = "${KEY_LAST_BACKFILL_CURSOR_MS}_$devId"
+            val prevCursorMs = sp.getLong(cursorKey, 0L)
+            val safeLookbackMs = lookbackHours.coerceIn(1, 24) * 3_600_000L
+            val startMs = if (prevCursorMs > 0L) {
+                maxOf(prevCursorMs - 5_000L, nowMs - safeLookbackMs)
+            } else {
+                nowMs - safeLookbackMs
+            }
+
+            val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
+            val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
+            if (!resp.optBoolean("success", false)) return 0
+
+            val parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+            if (parsed.isEmpty()) return 0
+
+            val existing = LocalMediaStore.getEvents(appCtx)
+            val existingVisitSecs = existing
+                .filter { VisitEventCoalescer.isVisitLifecycleKind(it.kind) }
+                .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } }
+            val existingDoorbellSecs = existing
+                .filter { it.kind == "doorbell_ring" }
+                .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } }
+
+            val toImport = TuyaAlarmSnapshotProtocol.collapseAndFilterBackfill(
+                entries = parsed,
+                existingVisitEpochSecs = existingVisitSecs,
+                minTsExclusiveMs = prevCursorMs,
+                nowMs = nowMs,
+                existingDoorbellEpochSecs = existingDoorbellSecs
+            )
+
+            val newestSeenMs = parsed.maxOfOrNull { it.eventTimeMs } ?: prevCursorMs
+            if (toImport.isEmpty()) {
+                if (newestSeenMs > prevCursorMs) {
+                    sp.edit().putLong(cursorKey, newestSeenMs).apply()
+                }
+                return 0
+            }
+
+            val canFetchEncryptedPics = !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)
+            var attemptedSnaps = 0
+            val prepared = ArrayList<Pair<Long, DoorEventItem>>(toImport.size)
+
+            for (entry in toImport) {
+                var snapUrl: String? = null
+                var kind = if (entry.isDoorbell) "doorbell_ring" else "motion"
+                var severity = "info"
+                var title = if (entry.isDoorbell) "رنين جرس الباب" else "حركة أمام الباب"
+                var details = if (entry.isDoorbell) "ضغط على جرس الباب" else "حركة قرب الباب"
+                var faceId: String? = null
+                var personName: String? = null
+                var personRole: String? = null
+
+                val payload = entry.alarmPayload
+                val canTrySnap = payload != null &&
+                    (payload.directHttpsUrl != null || (canFetchEncryptedPics && payload.encryptedRef != null))
+                if (canTrySnap && attemptedSnaps < MAX_BACKFILL_SNAPSHOTS_PER_SYNC) {
+                    attemptedSnaps++
+                    val snap = runCatching {
+                        fetchAlarmSnapshotSync(
+                            creds = creds,
+                            alarmPayload = payload,
+                            expectedEventTsMs = entry.eventTimeMs,
+                            preferDoorbellOnly = entry.isDoorbell,
+                            allowShadowLookup = false,
+                            allowCloudCaptureFallback = false
+                        )
+                    }.getOrNull()
+                    if (snap != null) {
+                        val analysis = if (cfg.onDeviceAiEnabled) {
+                            runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, snap.jpegBytes) }.getOrNull()
+                        } else null
+                        if (analysis?.blankFrame != true) {
+                            val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
+                            if (knownName != null) {
+                                val role = analysis.knownRole?.takeIf { it.isNotBlank() } ?: "عائلة"
+                                val (_, savedUrl) = LocalMediaStore.saveSnapshotBytes(
+                                    appCtx,
+                                    snap.jpegBytes,
+                                    if (entry.isDoorbell) "doorbell" else "face"
+                                )
+                                analysis.knownFaceId?.let { fid ->
+                                    LocalMediaStore.tagMediaWithPerson(appCtx, savedUrl, fid, knownName, role)
+                                }
+                                snapUrl = savedUrl
+                                faceId = analysis.knownFaceId
+                                personName = knownName
+                                personRole = role
+                                if (entry.isDoorbell) {
+                                    details = "ضغط على الجرس • $knownName"
+                                } else {
+                                    kind = "face_known"
+                                    title = "تم التعرف على: $knownName ($role)"
+                                    details = if (analysis.knownScorePct > 0) "تطابق ${analysis.knownScorePct}%" else "رصد أمام الباب"
+                                }
+                            } else if (analysis?.unknownFaceDetected == true && !entry.isDoorbell) {
+                                snapUrl = LocalMediaStore.saveSnapshotBytes(appCtx, snap.jpegBytes, "unknown").second
+                                kind = "face_unknown"
+                                severity = "warning"
+                                title = "شخص مجهول أمام الباب"
+                                details = "وجه غير مسجل أمام الباب"
+                            } else {
+                                snapUrl = LocalMediaStore.saveSnapshotBytes(
+                                    appCtx,
+                                    snap.jpegBytes,
+                                    if (entry.isDoorbell) "doorbell" else "motion"
+                                ).second
+                            }
+                        }
+                    }
+                }
+
+                val tsFormatted = LocalMediaStore.formatTimestamp(entry.eventTimeMs)
+                prepared.add(
+                    entry.eventTimeMs to DoorEventItem(
+                        id = "cloud_${entry.eventTimeMs}_${if (entry.isDoorbell) "db" else "mt"}",
+                        timestamp = tsFormatted,
+                        kind = kind,
+                        severity = severity,
+                        title = title,
+                        details = details,
+                        snapshotUrl = snapUrl,
+                        videoUrl = null,
+                        faceId = faceId,
+                        personName = personName,
+                        personRole = personRole
+                    )
+                )
+            }
+
+            val inserted = LocalMediaStore.insertBackfilledCloudEvents(appCtx, prepared)
+            // Advance backfill cursor strictly AFTER atomic persistence completes so process kills never lose events!
+            if (newestSeenMs > prevCursorMs) {
+                sp.edit().putLong(cursorKey, newestSeenMs).apply()
+            }
+            return inserted
+        }
     }
 
     /** Reads the latest FRESH `initiative_message` / `doorbell_pic` / `alarm_message` Base64 value from Tuya Shadow Properties. */

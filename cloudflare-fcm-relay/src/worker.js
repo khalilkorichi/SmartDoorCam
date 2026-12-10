@@ -627,15 +627,23 @@ async function registerDeviceInKv(kv, token, role, label, nowSec) {
   };
   await kv.put(kvKey, JSON.stringify(record));
 
-  // Enforce MAX_REGISTERED_DEVICES cap by deleting only the oldest non-primary key(s)
-  const all = await loadDevices(kv);
-  const evicted = selectEvictionTargets(all, MAX_REGISTERED_DEVICES);
+  // Enforce MAX_REGISTERED_DEVICES cap by deleting only the oldest non-primary key(s),
+  // and compute accurate counts in one KV pass merged with the just-written record
+  // to avoid eventual-consistency stale primary_count=0 right after kv.put.
+  const loaded = await loadDevices(kv);
+  const merged = loaded.filter((d) => d._kvKey !== kvKey && d.token !== cleanTok);
+  merged.push({ ...record, _kvKey: kvKey });
+  const evicted = selectEvictionTargets(merged, MAX_REGISTERED_DEVICES);
+  const evictedKeys = new Set();
   for (const ev of evicted) {
     if (ev._kvKey && ev._kvKey !== kvKey) {
       await kv.delete(ev._kvKey);
+      evictedKeys.add(ev._kvKey);
     }
   }
-  return Math.max(1, all.length - evicted.length);
+  const surviving = merged.filter((d) => !evictedKeys.has(d._kvKey));
+  const primaryCount = surviving.filter((d) => d.role === "primary").length;
+  return { count: Math.max(1, surviving.length), primaryCount };
 }
 
 async function unregisterDeviceInKv(kv, token) {
@@ -853,6 +861,28 @@ async function tuyaSignedGet(endpoint, accessId, accessSecret, pathAndQuery, acc
   return resp.json();
 }
 
+function decodeInitiativeMessageCmd(rawVal) {
+  if (typeof rawVal !== "string") return "";
+  const trimmed = rawVal.trim();
+  if (!trimmed) return "";
+  let jsonText = "";
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    jsonText = trimmed;
+  } else {
+    const bytes = base64ToBytes(trimmed.replace(/\s+/g, ""));
+    if (!bytes || bytes.length < 2) return "";
+    jsonText = textDecoder.decode(bytes).trim();
+  }
+  if (!jsonText.startsWith("{")) return "";
+  try {
+    const parsed = JSON.parse(jsonText);
+    const cmd = parsed?.cmd || parsed?.event || parsed?.action || "";
+    return typeof cmd === "string" ? cmd.trim().toLowerCase() : "";
+  } catch {
+    return "";
+  }
+}
+
 export function extractLatestTuyaShadowTrigger(shadowJson) {
   const props = shadowJson?.result?.properties;
   if (!Array.isArray(props)) return null;
@@ -869,15 +899,24 @@ export function extractLatestTuyaShadowTrigger(shadowJson) {
       code.includes("doorbell")
     ) {
       ev = "ring";
+    } else if (code === "initiative_message") {
+      const cmd = decodeInitiativeMessageCmd(p?.value);
+      ev = /(?:^|[^a-z0-9])(ipc_doorbell|doorbell_ring|doorbell|ring)(?:$|[^a-z0-9])/i.test(cmd)
+        ? "ring"
+        : "motion";
     } else if (
       code === "alarm_message" ||
       code === "movement_detect_pic" ||
-      code === "motion_switch" ||
       code === "pir_state"
     ) {
       ev = "motion";
     }
-    if (ev && (!best || tsMs > best.tsMs)) {
+    if (
+      ev &&
+      (!best ||
+        tsMs > best.tsMs ||
+        (tsMs === best.tsMs && ev === "ring" && best.ev !== "ring"))
+    ) {
       best = { ev, tsMs };
     }
   }
@@ -951,7 +990,7 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
       return { ran: true, triggered: false, reason: "tuya_token_failed" };
     }
 
-    const shadowPath = `/v2.0/cloud/thing/${encodeURIComponent(deviceId)}/shadow/properties`;
+    const shadowPath = `/v2.0/cloud/thing/${encodeURIComponent(deviceId)}/shadow/properties?codes=initiative_message,doorbell_pic,doorbell_active,alarm_message,movement_detect_pic,pir_state`;
     let shadowResp = await tuyaSignedGet(endpoint, accessId, accessSecret, shadowPath, token, fetchFn);
 
     // Handle Tuya HTTP-200 token expiration/revocation (code 1010) immediately instead of stalling 2 hours!
@@ -1105,10 +1144,19 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     const key32 = await resolveFamilyKey(env);
     let fp = "";
     if (key32) {
-      fp = await keyFingerprintShort(key32);
-      key32.fill(0);
+      try {
+        fp = await keyFingerprintShort(key32);
+      } finally {
+        key32.fill(0);
+      }
     }
     const devices = await loadDevices(env.FCM_KV);
+    const primaryCount = devices.filter((d) => d.role === "primary").length;
+    const tuyaCronConfigured = Boolean(
+      (env?.TUYA_ACCESS_ID || "").trim() &&
+        (env?.TUYA_ACCESS_SECRET || "").trim() &&
+        (env?.TUYA_DEVICE_ID || "").trim()
+    );
     return jsonResponse(200, {
       ok: true,
       configured: account !== null,
@@ -1116,6 +1164,8 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       family_key_ready: Boolean(fp),
       key_fingerprint: fp,
       device_count: devices.length,
+      primary_count: primaryCount,
+      tuya_cron_configured: tuyaCronConfigured,
       relay_only: true,
       provider: "cloudflare_worker",
     });
@@ -1133,14 +1183,34 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     if (!isValidFcmDeviceToken(token)) {
       return jsonResponse(400, { ok: false, error: "رمز الإشعارات المرسل غير صالح" });
     }
-    const count = await registerDeviceInKv(
+    const { count, primaryCount } = await registerDeviceInKv(
       env.FCM_KV,
       token,
       bodyRes.data?.role,
       bodyRes.data?.label,
       Math.floor(Date.now() / 1000)
     );
-    return jsonResponse(200, { ok: true, device_count: count });
+    const key32 = await resolveFamilyKey(env);
+    let fp = "";
+    if (key32) {
+      try {
+        fp = await keyFingerprintShort(key32);
+      } finally {
+        key32.fill(0);
+      }
+    }
+    const tuyaCronConfigured = Boolean(
+      (env?.TUYA_ACCESS_ID || "").trim() &&
+        (env?.TUYA_ACCESS_SECRET || "").trim() &&
+        (env?.TUYA_DEVICE_ID || "").trim()
+    );
+    return jsonResponse(200, {
+      ok: true,
+      device_count: count,
+      primary_count: primaryCount,
+      key_fingerprint: fp,
+      tuya_cron_configured: tuyaCronConfigured,
+    });
   }
 
   if (method === "POST" && path === "/api/fcm/unregister") {

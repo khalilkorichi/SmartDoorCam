@@ -233,6 +233,7 @@ class AlertMonitorService : Service() {
     @Volatile private var lastOAuthPrewarmFailMs = 0L
     @Volatile private var lastOAuthPrewarmNetKind: NetworkKind? = null
     @Volatile private var lastOAuthPrewarmCredsHash: Int = 0
+    @Volatile private var lastBackgroundBackfillMs: Long = 0L
     private val executorLock = Any()
     private var doorbellEventExecutor: ExecutorService? = null
     private var motionEventExecutor: ExecutorService? = null
@@ -406,7 +407,27 @@ class AlertMonitorService : Service() {
                                     if (backoffExpired) {
                                         val ok = runCatching { TuyaCloudClient.getTokenSync(creds).isNotBlank() }.getOrDefault(false)
                                         if (ok) {
+                                            val networkChanged = lastOAuthPrewarmNetKind != netNow
                                             lastOAuthPrewarmFailMs = 0L
+                                            lastOAuthPrewarmNetKind = netNow
+                                            lastOAuthPrewarmCredsHash = credsSig
+                                            // Backfill missed report-log events ONLY on startup, network reconnect,
+                                            // or >= 20 min interval (avoids 1,440 calls/day on healthy Pulsar!)
+                                            val backfillDue = lastBackgroundBackfillMs == 0L ||
+                                                networkChanged ||
+                                                (nowMs - lastBackgroundBackfillMs) >= 1_200_000L
+                                            if (backfillDue) {
+                                                lastBackgroundBackfillMs = nowMs
+                                                runCatching {
+                                                    TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                                        ctx = applicationContext,
+                                                        creds = creds,
+                                                        cfg = cfg,
+                                                        lookbackHours = 12,
+                                                        force = false
+                                                    )
+                                                }
+                                            }
                                         } else {
                                             lastOAuthPrewarmFailMs = nowMs
                                             lastOAuthPrewarmNetKind = netNow
@@ -426,7 +447,7 @@ class AlertMonitorService : Service() {
                                 val netKind = NetworkStateMonitor.currentKind(applicationContext)
                                 if (creds.isConfigured() && netKind != NetworkKind.NONE) {
                                     val nowMs = System.currentTimeMillis()
-                                    val trig = TuyaCloudClient.pollTriggerShadowSync(creds)
+                                    val trig = TuyaAlarmSnapshotClient.pollTypedTriggerShadowSync(creds)
                                     HeadlessBurstCoordinator.recordCloudPoll(
                                         nowMs = nowMs,
                                         lastMotionTs = trig.lastMotionTs,
@@ -462,7 +483,7 @@ class AlertMonitorService : Service() {
                                             source = DoorbellTriggerSource.CLOUD_POLL,
                                             eventId = "poll_${trig.lastDoorbellTs}",
                                             eventTimestampMs = trig.lastDoorbellTs,
-                                            alarmPayload = null
+                                            alarmPayload = trig.doorbellPayload
                                         )
                                     } else {
                                         false
@@ -472,7 +493,7 @@ class AlertMonitorService : Service() {
                                             cfg = cfg,
                                             creds = creds,
                                             eventTimestampMs = trig.lastMotionTs,
-                                            alarmPayload = null
+                                            alarmPayload = trig.motionPayload
                                         )
                                     }
                                 } else if (!creds.isConfigured()) {

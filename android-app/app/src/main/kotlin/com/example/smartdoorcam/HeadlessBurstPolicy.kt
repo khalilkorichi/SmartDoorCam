@@ -269,8 +269,9 @@ object HeadlessBurstPolicy {
  * from overwriting the earliest person/motion frame captured right after the door opened!
  *
  * Strict priority order:
- * - Tier 4 (`KNOWN_FACE`): prefers highest sharpness / confidence
- * - Tier 3 (`UNKNOWN_FACE`): prefers earliest clear unknown face frame
+ * - Tier 5 (`KNOWN_FACE`): prefers highest sharpness / confidence
+ * - Tier 4 (`UNKNOWN_FACE`): prefers earliest clear unknown face frame
+ * - Tier 3 (`PERSON_SILHOUETTE`): prefers earliest coherent upright human silhouette frame
  * - Tier 2 (`ACTIVE_MOTION_OR_VEHICLE`): prefers EARLIEST active motion/vehicle frame
  * - Tier 1 (`FIRST_CLEAR`): locks strictly onto the VERY FIRST non-blank decoded frame (closest to trigger time!)
  */
@@ -278,8 +279,9 @@ enum class HeadlessFrameTier(val rank: Int) {
     NONE(0),
     FIRST_CLEAR(1),
     ACTIVE_MOTION_OR_VEHICLE(2),
-    UNKNOWN_FACE(3),
-    KNOWN_FACE(4)
+    PERSON_SILHOUETTE(3),
+    UNKNOWN_FACE(4),
+    KNOWN_FACE(5)
 }
 
 object HeadlessFrameSelector {
@@ -295,7 +297,8 @@ object HeadlessFrameSelector {
         return when {
             knownFaceCount > 0 -> HeadlessFrameTier.KNOWN_FACE
             unknownFaceDetected -> HeadlessFrameTier.UNKNOWN_FACE
-            motionInRoi || vehicleCandidate || personCandidate -> HeadlessFrameTier.ACTIVE_MOTION_OR_VEHICLE
+            personCandidate -> HeadlessFrameTier.PERSON_SILHOUETTE
+            motionInRoi || vehicleCandidate -> HeadlessFrameTier.ACTIVE_MOTION_OR_VEHICLE
             else -> HeadlessFrameTier.FIRST_CLEAR
         }
     }
@@ -453,9 +456,17 @@ object VehicleShadowClassifier {
         val visited = BooleanArray(total)
         val queue = IntArray(total)
         var personBlobs = 0
+        var personComponentCount = 0
+        var personAreaSum = 0f
         var componentVehicle = false
         val minPersonEdge = (11.0f * edgeScale).coerceAtLeast(5.5f)
         val minVehicleEdge = (18.0f * edgeScale).coerceAtLeast(9.0f)
+        val minPersonPix = if (isLowLight) 38 else 64
+        val minPersonHFrac = if (isLowLight) 0.14f else 0.18f
+        val minPersonArea = if (isLowLight) 0.004f else 0.008f
+        val minPersonFill = if (isLowLight) 0.25f else 0.34f
+        val minPersonBottomYFrac = if (isLowLight) 0.36f else 0.46f
+        val effPersonEdge = if (isLowLight) minPersonEdge else (minPersonEdge * 1.15f)
 
         for (y in minY..maxY) {
             val rowOff = y * width
@@ -502,32 +513,45 @@ object VehicleShadowClassifier {
                 val cAspect = cw / ch
                 val cFill = (cPix.toFloat() / (cw * ch)).coerceIn(0f, 1f)
                 val cMeanEdge = cEdge.toFloat() / cPix.toFloat()
+                val cBottomYFrac = cMaxY.toFloat() / height.toFloat()
+
+                // Reject upper-canopy hanging tree leaves / sky flicker (real doorway pedestrians extend into ground zone!)
+                val reachesGroundZone = cBottomYFrac >= minPersonBottomYFrac
 
                 // Coherent upright human silhouette check FIRST so close-up touching pedestrian pairs (aspect 0.95..1.35)
-                // are NEVER misclassified as a vehicle! Rejects diffuse shadows (low cMeanEdge) & tiny foliage.
-                val isUprightPerson = chFrac >= 0.14f &&
+                // are NEVER misclassified as a vehicle! Rejects diffuse shadows (low cMeanEdge) & wind foliage.
+                val isUprightPerson = reachesGroundZone &&
+                    cPix >= minPersonPix &&
+                    chFrac >= minPersonHFrac &&
                     cwFrac in 0.03f..0.40f &&
-                    cAreaFrac in 0.004f..0.38f &&
+                    cAreaFrac in minPersonArea..0.38f &&
                     cAspect in 0.16f..0.95f &&
-                    cFill >= 0.25f &&
-                    cMeanEdge >= minPersonEdge
+                    cFill >= minPersonFill &&
+                    cMeanEdge >= effPersonEdge
                 // Pair walking closely side-by-side touching in silhouette (wider upright pair, still tall & high-edge)
                 val isTouchingPair = !isUprightPerson &&
+                    reachesGroundZone &&
+                    cPix >= minPersonPix &&
                     chFrac >= 0.20f &&
                     cwFrac in 0.12f..0.46f &&
                     cAspect in 0.95f..1.35f &&
-                    cFill >= 0.28f &&
-                    cMeanEdge >= minPersonEdge * 1.1f
+                    cFill >= (minPersonFill + 0.02f) &&
+                    cMeanEdge >= effPersonEdge * 1.1f
                 if (isUprightPerson) {
                     personBlobs++
+                    personComponentCount++
+                    personAreaSum += cAreaFrac
                     continue
                 } else if (isTouchingPair) {
                     personBlobs += 2
+                    personComponentCount++
+                    personAreaSum += cAreaFrac
                     continue
                 }
 
-                // Component vehicle check: large wide horizontal body with strong structural edges
-                val isCompVehicle = cwFrac >= 0.24f &&
+                // Component vehicle check: large wide horizontal ground-zone body with strong structural edges
+                val isCompVehicle = reachesGroundZone &&
+                    cwFrac >= 0.24f &&
                     chFrac >= 0.16f &&
                     cAreaFrac in 0.08f..0.82f &&
                     cAspect in 1.36f..3.8f &&
@@ -539,8 +563,20 @@ object VehicleShadowClassifier {
             }
         }
 
-        // Global vehicle signature (preserved for multi-part car motion such as headlights + bumper moving together)
-        val globalVehicle = wFrac >= 0.24f &&
+        // Reject scattered windy-foliage bursts (>= 4 tiny disconnected blobs averaging < 2.5% frame area = leaves, not 5 people!)
+        val avgPersonArea = if (personComponentCount > 0) personAreaSum / personComponentCount.toFloat() else 0f
+        var rejectedFoliageSwarm = false
+        if (!isLowLight && personComponentCount >= 4 && avgPersonArea < 0.025f) {
+            personBlobs = 0
+            rejectedFoliageSwarm = true
+        }
+
+        // Global vehicle signature (strictly gated on ground-zone reach and non-foliage-swarm so swaying tree
+        // canopies in the upper frame can NEVER fall through into false "vehicle" alerts!)
+        val globalBottomYFrac = maxY.toFloat() / height.toFloat()
+        val globalVehicle = globalBottomYFrac >= minPersonBottomYFrac &&
+            !rejectedFoliageSwarm &&
+            wFrac >= 0.24f &&
             hFrac >= 0.16f &&
             bboxAreaFrac in 0.08f..0.82f &&
             aspect in 0.75f..3.8f &&
@@ -561,7 +597,7 @@ object VehicleShadowClassifier {
             meanEdgeEnergy = meanEdgeEnergy,
             isVehicleCandidate = isVehicle,
             isPersonCandidate = isPerson,
-            personBlobCount = if (isPerson) personBlobs else 0,
+            personBlobCount = if (isPerson) personBlobs.coerceAtMost(4) else 0,
             isLowLightScene = isLowLight
         )
     }

@@ -8875,7 +8875,13 @@ internal fun SettingsPage(
                                     nextCfg.apiToken.isNotBlank()
                                 }
                                 if (nextCfg.fcmEnabled && hasAuth && nextCfg.effectiveFcmRelayUrl().isNotBlank() && !ServerConfig.isLoopbackUrl(nextCfg.effectiveFcmRelayUrl())) {
-                                    scope.launch { FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg) }
+                                    scope.launch {
+                                        FcmFamilyKeyManager.syncRegistrationWithServer(
+                                            context = ctx,
+                                            cfg = nextCfg,
+                                            syncFamilyKeyIfPrimary = (role == DeviceRole.PRIMARY)
+                                        )
+                                    }
                                 }
                             },
                             onToggleFcmEnabled = { enabled ->
@@ -8890,7 +8896,11 @@ internal fun SettingsPage(
                                 if (hasAuth && nextCfg.effectiveFcmRelayUrl().isNotBlank() && !ServerConfig.isLoopbackUrl(nextCfg.effectiveFcmRelayUrl())) {
                                     scope.launch {
                                         if (enabled) {
-                                            FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg)
+                                            FcmFamilyKeyManager.syncRegistrationWithServer(
+                                                context = ctx,
+                                                cfg = nextCfg,
+                                                syncFamilyKeyIfPrimary = (nextCfg.resolvedDeviceRole() == DeviceRole.PRIMARY)
+                                            )
                                         } else {
                                             FcmFamilyKeyManager.unregisterFromServer(ctx, nextCfg)
                                         }

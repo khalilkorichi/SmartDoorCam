@@ -1388,3 +1388,24 @@
   - `3752d79`: Pure-Rust FCM HTTP v1 broadcaster (`rust-app/src/fcm.rs`), `--fcm-relay-only` / `--no-default-features` headless 24/7 mode, authenticated `/api/fcm/*` endpoints, and `FCM_SETUP_GUIDE.md`.
   - `7636fb2`: Isolated `SettingsFcmFamilyCard` (`20/8/12` role selector, `ReAuthGateDialog` PIN key sharing, local E2EE wake self-test, synced `SettingsFcmStatusSkeleton`), permanent `AGENTS.md` §9 rules, and full Final Independent Review hardening (reverse-proxy token isolation, `ACTION_WAKE_IMMEDIATE` SSE abort, active SSE wake dedup, server unregister/role re-sync, URL & Arabic error hygiene).
   - `b110e2d`: Automatic discovery of `firebase-service-account.json` in `rust-app/` and current working directory.
+
+
+## Release `v3.39.0` (Build 51) — Alarm Reliability, Cloud Backfill, 24/7 Mode B Wake & Vision Accuracy Rescue
+- **Root Causes Diagnosed & Resolved (Live Tuya API + Cloudflare KV + Vision Forensics):**
+  1. **Zero Missing Doorway Events (`initiative_message` DP 212 + Cloud History Backfill + 24/7 Cloudflare Cron):**
+     - Proved the doorbell camera reports BOTH motion (`ipc_motion`) and doorbell presses (`ipc_doorbell` / `ipc_doorbell_to_154`) via `initiative_message` (DP 212).
+     - Upgraded `TuyaAlarmSnapshotClient` (`parseTypedTriggerShadow`, `parseReportLogsEntries`, `collapseAndFilterBackfill`, `syncMissedCloudEventsSync`) and `LocalMediaStore.insertBackfilledCloudEvents` to accurately classify DP 212 doorbell vs. motion and automatically recover missed events on launch, manual refresh, WorkManager, and reconnect — with doorbell-safe dedup (generic motion never drops a `doorbell_ring`), post-persistence cursor commit, and orphan snapshot cleanup.
+     - Upgraded & deployed Cloudflare Worker (`cloudflare-fcm-relay/src/worker.js`, `7/7` Node tests, Version `cdb64b70`) with live 24/7 Mode B Tuya shadow cron (`tuya_cron_configured: true`, timestamp-tie doorbell priority, `pir_state`, single-pass KV primary count, `key_fingerprint: 3DFCA430`).
+     - Upgraded `SmartDoorCamMessagingService` MOTION wake path with foreground Live guard, ±55s local visit dedup, fast-timeout hardware snapshot + Face AI, WakeLock handoff to bounded PRIMARY burst (zero Doze gap), fallback persistence when skipped, Night Watch classification, and `backgroundHeadlessPeopleVehiclesOnly` respect.
+     - Fixed foreground `DoorbellCallActivity` launch from `MainActivity` (`FLAG_ACTIVITY_NEW_TASK` + single-launch `DoorbellCallCoordinator.claimCallActivityLaunch` + `doorbellFullScreenEnabled` check) so dismissing a ring never closes `MainActivity`.
+  2. **Faster, Cleaner Headless Photos & Zero False Alarms (`VehicleShadowClassifier`, `KnownFaceQualityGate`, `FrameQualityPolicy`, `NativeHeadlessWebRtcClient`):**
+     - Filtered upper-canopy hanging tree wind in `VehicleShadowClassifier.analyze` (ground-zone bottom-Y gate on both person & vehicle signatures + foliage-swarm guard + accurate touching-pair component count) eliminating `"رصد 5 أشخاص أمام الباب"` and vehicle-fallback false alarms.
+     - Added resolution-normalized (`frameWidth`) `KnownFaceQualityGate` + `isPlausibleUnknownFace` (never inverting a known family member match into a false `"شخص مجهول"` alert) and `90s` known-face cooldown in `OnDeviceVisionEngine`.
+     - Split strict `isBlankBlackBitmap` (`isStrictlyBlankOrYuvZero`) from bounded initial-frame `isCorruptInitialVideoFrameBitmap` (first `<= 3` H.264 frames in `NativeHeadlessWebRtcClient`), added 3m keyed `TuyaWebRtcConfig` cache (invalidated on ICE/DTLS `FAILED`), switched initial burst request to low-latency `"sd"` (`280ms` fast initial frame sampling), and added `HeadlessFrameTier.PERSON_SILHOUETTE`.
+  3. **Zero Silent E2EE Key Mismatch (`FcmFamilyKeyManager`, `SettingsFcmFamilyCard`, `ApiClient`):**
+     - Added remote key fingerprint & `primaryCount`/`tuyaCronConfigured` validation with one-sided missing-key & mismatch alerts, automatic key sync on initial key generation / regeneration / import / role switch / token rotation, and hardened token paste sanitization.
+- **Independent Review (`e666c9fb`) & Fresh Final Verification:**
+  - Resolved 100% of independent review findings (`5` Critical, `5` Important, `5` Minor).
+  - Cloudflare Worker: `7 / 7` Node tests passing, live deployed (`tuya_cron_configured: true`, `key_fingerprint: "3DFCA430"`).
+  - Android `subst S:`: `BUILD SUCCESSFUL`, `0` compiler warnings, **`135 / 135` JVM unit tests passing across `15` suites**, `PROTO_LOCK_DIFFS = 0`, `MERGED_AD_ID = 0`, `TRACKED_SECRETS = 0`.
+  - Live Android 15 Emulator (`127.0.0.1:16416`): Verified automatic backfill of all missed Dec 10 events (`3:47`, `2:38`, `1:56`, `1:18`, `1:16`, `11:28`, **`11:26 رنين جرس الباب`**, `10:50`), live Cloudflare `/api/fcm/test` `2/2` delivery opening `DoorbellCallActivity` cleanly in foreground (`t360`) and dismissing back to `MainActivity` (`t359`), mandatory Top Bar `"إنهاء الجلسة"` tap, `WebViews = 0`, and `0` app errors.

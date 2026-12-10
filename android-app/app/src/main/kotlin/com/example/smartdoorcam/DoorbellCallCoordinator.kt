@@ -60,6 +60,14 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     private var activeAllowFullScreen: Boolean = true
     private var activeSnapshotSavedUrl: String? = null
     private var activeSnapshotSaveInFlight: Boolean = false
+    private var lastLaunchedCallActivityId: String = ""
+
+    /** Atomically claims single-launch ownership for [DoorbellCallActivity] per unique [callId]. */
+    fun claimCallActivityLaunch(callId: String): Boolean = synchronized(callLock) {
+        if (callId.isBlank() || lastLaunchedCallActivityId == callId) return false
+        lastLaunchedCallActivityId = callId
+        true
+    }
 
     private data class PendingAnsweredHandoff(
         val callId: String,
@@ -472,18 +480,21 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             job.cancel()
         }
 
-        // Open DoorbellCallActivity immediately in parallel while IO finishes (~15ms)
-        runCatching {
-            val showIntent = Intent(appCtx, DoorbellCallActivity::class.java).apply {
-                action = IntentSecurityPolicy.ACTION_SHOW_DOORBELL_CALL
-                putExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID, callId)
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
+        // Open DoorbellCallActivity immediately in parallel while IO finishes (~15ms),
+        // claiming single-launch ownership so MainActivity's foreground observer doesn't double-launch.
+        if (claimCallActivityLaunch(callId)) {
+            runCatching {
+                val showIntent = Intent(appCtx, DoorbellCallActivity::class.java).apply {
+                    action = IntentSecurityPolicy.ACTION_SHOW_DOORBELL_CALL
+                    putExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID, callId)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+                }
+                appCtx.startActivity(showIntent)
             }
-            appCtx.startActivity(showIntent)
         }
         return true
     }

@@ -396,7 +396,20 @@ internal fun SettingsFcmFamilyCard(
                         scope.launch {
                             try {
                                 val next = FcmFamilyKeyManager.generateNewFamilyKey(ctx)
-                                onToast("تم إنشاء المفتاح العائلي بنجاح (${next.keyFingerprint})")
+                                if (cfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+                                    cfg.fcmEnabled &&
+                                    cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                                    !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+                                ) {
+                                    val (_, syncMsg) = FcmFamilyKeyManager.syncRegistrationWithServer(
+                                        context = ctx,
+                                        cfg = cfg,
+                                        syncFamilyKeyIfPrimary = true
+                                    )
+                                    onToast("تم إنشاء المفتاح (${next.keyFingerprint}) • $syncMsg")
+                                } else {
+                                    onToast("تم إنشاء المفتاح العائلي بنجاح (${next.keyFingerprint})")
+                                }
                             } catch (_: Exception) {
                                 onToast("تعذر إنشاء المفتاح العائلي")
                             } finally {
@@ -597,13 +610,19 @@ internal fun SettingsFcmFamilyCard(
                                     if (clearToken || newTokenOpt.isNotEmpty()) {
                                         FcmFamilyKeyManager.saveRelayToken(ctx, if (clearToken) "" else newTokenOpt)
                                     }
-                                    onToast(
-                                        if (cleanedUrl.isEmpty() && clearToken) {
-                                            "تم مسح إعدادات الوسيط السحابي"
-                                        } else {
-                                            "تم حفظ إعدادات الوسيط السحابي بأمان"
-                                        }
-                                    )
+                                    if (cleanedUrl.isEmpty() && clearToken) {
+                                        onToast("تم مسح إعدادات الوسيط السحابي")
+                                    } else if (cleanedUrl.isNotEmpty() && fcmEnabled) {
+                                        val syncedCfg = cfg.copy(fcmRelayUrl = cleanedUrl)
+                                        val (_, syncMsg) = FcmFamilyKeyManager.syncRegistrationWithServer(
+                                            context = ctx,
+                                            cfg = syncedCfg,
+                                            syncFamilyKeyIfPrimary = true
+                                        )
+                                        onToast(syncMsg)
+                                    } else {
+                                        onToast("تم حفظ إعدادات الوسيط السحابي بأمان")
+                                    }
                                 } catch (_: Exception) {
                                     onToast("تعذر حفظ إعدادات الوسيط السحابي")
                                 } finally {
@@ -738,7 +757,20 @@ internal fun SettingsFcmFamilyCard(
                         try {
                             val next = FcmFamilyKeyManager.generateNewFamilyKey(ctx)
                             showRegenerateConfirmState.value = false
-                            onToast("تم تحديث المفتاح العائلي (${next.keyFingerprint})")
+                            if (cfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+                                cfg.fcmEnabled &&
+                                cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+                            ) {
+                                val (_, syncMsg) = FcmFamilyKeyManager.syncRegistrationWithServer(
+                                    context = ctx,
+                                    cfg = cfg,
+                                    syncFamilyKeyIfPrimary = true
+                                )
+                                onToast("تم تحديث المفتاح (${next.keyFingerprint}) • $syncMsg")
+                            } else {
+                                onToast("تم تحديث المفتاح العائلي (${next.keyFingerprint})")
+                            }
                         } catch (_: Exception) {
                             onToast("تعذر إنشاء المفتاح العائلي")
                         } finally {
@@ -776,17 +808,36 @@ internal fun SettingsFcmFamilyCard(
         if (showImportDialogState.value) {
             FcmImportFamilyKeyDialog(
                 onDismiss = { showImportDialogState.value = false },
-                onImportedRelayUrl = { importedRelay ->
+                onImported = { importedRelay ->
                     val normalized = importedRelay.trim().trimEnd('/')
-                    if (normalized.isNotBlank() &&
+                    val effectiveRelay = if (normalized.isNotBlank() &&
                         !ServerConfig.isLoopbackUrl(normalized) &&
-                        SecurityCrypto.isAllowedServerUrl(normalized) &&
-                        normalized != fcmRelayUrl
+                        SecurityCrypto.isAllowedServerUrl(normalized)
                     ) {
-                        onSaveRelayUrl(normalized)
+                        if (normalized != fcmRelayUrl) onSaveRelayUrl(normalized)
+                        normalized
+                    } else {
+                        fcmRelayUrl
                     }
-                },
-                onToast = onToast
+                    if (fcmEnabled && effectiveRelay.isNotBlank() && !ServerConfig.isLoopbackUrl(effectiveRelay) && !syncBusy) {
+                        syncBusy = true
+                        scope.launch {
+                            try {
+                                val syncedCfg = cfg.copy(fcmRelayUrl = effectiveRelay)
+                                val (_, syncMsg) = FcmFamilyKeyManager.syncRegistrationWithServer(
+                                    context = ctx,
+                                    cfg = syncedCfg,
+                                    syncFamilyKeyIfPrimary = true
+                                )
+                                onToast("تم استيراد المفتاح • $syncMsg")
+                            } finally {
+                                syncBusy = false
+                            }
+                        }
+                    } else {
+                        onToast("تم استيراد المفتاح العائلي وحفظه بأمان")
+                    }
+                }
             )
         }
     }
@@ -909,13 +960,17 @@ private fun RelayUrlEditorInner(
                         onToast("أدخل رابطاً آمناً صالحاً يبدأ بـ https، أو اتركه فارغاً")
                         return@Button
                     }
-                    val trimmedTok = draftToken.trim()
-                    if (trimmedTok.isNotEmpty() && trimmedTok.length < 16) {
+                    val rawTok = draftToken.trim()
+                        .replace(Regex("^(?i)(authorization\\s*:\\s*)?(bearer\\s+)?"), "")
+                        .replace(Regex("^(?i)relay_api_token\\s*=\\s*"), "")
+                        .trim().trim('"', '\'')
+                        .replace(Regex("\\s+"), "")
+                    if (rawTok.isNotEmpty() && rawTok.length < 16) {
                         onToast("رمز الوصول قصير جداً (يجب أن لا يقل عن 16 خانة)")
                         return@Button
                     }
                     draftToken = ""
-                    onSave(trimmedUrl, trimmedTok, false)
+                    onSave(trimmedUrl, rawTok, false)
                 },
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
@@ -1048,8 +1103,7 @@ private fun FcmShareFamilyKeyDialog(
 @Composable
 private fun FcmImportFamilyKeyDialog(
     onDismiss: () -> Unit,
-    onImportedRelayUrl: (String) -> Unit,
-    onToast: (String) -> Unit
+    onImported: (String) -> Unit
 ) {
     val p = LocalAppPalette.current
     val ctx = LocalContext.current
@@ -1088,13 +1142,10 @@ private fun FcmImportFamilyKeyDialog(
                         pin = cleanPin
                     )
                     res.onSuccess { importedRelay ->
-                        if (importedRelay.isNotBlank()) {
-                            onImportedRelayUrl(importedRelay)
-                        }
                         bundleText = ""
                         pin = ""
                         onDismiss()
-                        onToast("تم استيراد المفتاح العائلي وحفظه بأمان")
+                        onImported(importedRelay)
                     }.onFailure { err ->
                         errorMsg = err.message?.takeIf { it.any { ch -> ch in '\u0600'..'\u06FF' } }
                             ?: "تعذر فك الحزمة — تحقق من رمز الحماية"

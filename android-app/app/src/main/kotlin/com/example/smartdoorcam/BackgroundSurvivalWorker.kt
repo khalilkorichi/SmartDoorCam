@@ -38,6 +38,21 @@ class MonitorWatchdogWorker(
         if (!AlertMonitorService.isActive) {
             AlertMonitorService.ensureRunning(ctx)
         }
+        // Backfill any doorway events missed during deep Doze / OEM background restrictions (1 KB report-logs call)
+        if (DoorRepository.usesDirectCloud(cfg) && cfg.resolvedDeviceRole() != DeviceRole.HOME_SERVER_CLIENT) {
+            runCatching {
+                val creds = SecureCredentialsStore.load(ctx)
+                if (creds.isConfigured()) {
+                    TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                        ctx = ctx,
+                        creds = creds,
+                        cfg = cfg,
+                        lookbackHours = 12,
+                        force = false
+                    )
+                }
+            }
+        }
         return Result.success()
     }
 

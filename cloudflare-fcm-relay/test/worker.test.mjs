@@ -414,14 +414,72 @@ test("Optional Tuya shadow cron seeds watermark, handles HTTP 200 code=1010 toke
   assert.equal(tuyaTokenCalls, 2);
   assert.equal(fcmPushes, 1);
 
-  // Official trigger helper check
-  const trigger = extractLatestTuyaShadowTrigger({
-    result: {
-      properties: [
-        { code: "motion_switch", time: 1765324000000 },
-        { code: "doorbell_pic", time: 1765324800000 },
-      ],
-    },
-  });
-  assert.deepEqual(trigger, { ev: "ring", tsMs: 1765324800000 });
+  // Official trigger helper check: initiative_message Base64 decoding + motion_switch ignored
+  const b64Motion = Buffer.from(
+    JSON.stringify({ v: "5.0", cmd: "ipc_motion", type: "image", files: [] })
+  ).toString("base64");
+  const b64Doorbell = Buffer.from(
+    JSON.stringify({ v: "5.0", cmd: "ipc_doorbell", type: "image", files: [] })
+  ).toString("base64");
+  const b64Doorbell154 = Buffer.from(
+    JSON.stringify({ v: "5.0", cmd: "ipc_doorbell_to_154", type: "image", files: [] })
+  ).toString("base64");
+
+  assert.equal(
+    extractLatestTuyaShadowTrigger({
+      result: { properties: [{ code: "motion_switch", value: true, time: 1765324999000 }] },
+    }),
+    null
+  );
+  assert.deepEqual(
+    extractLatestTuyaShadowTrigger({
+      result: {
+        properties: [
+          { code: "motion_switch", value: true, time: 1765325999000 },
+          { code: "initiative_message", value: b64Motion, time: 1765324800000 },
+        ],
+      },
+    }),
+    { ev: "motion", tsMs: 1765324800000 }
+  );
+  assert.deepEqual(
+    extractLatestTuyaShadowTrigger({
+      result: {
+        properties: [{ code: "initiative_message", value: b64Doorbell, time: 1765324850000 }],
+      },
+    }),
+    { ev: "ring", tsMs: 1765324850000 }
+  );
+  assert.deepEqual(
+    extractLatestTuyaShadowTrigger({
+      result: {
+        properties: [{ code: "initiative_message", value: b64Doorbell154, time: 1765324860000 }],
+      },
+    }),
+    { ev: "ring", tsMs: 1765324860000 }
+  );
+
+  assert.deepEqual(
+    extractLatestTuyaShadowTrigger({
+      result: {
+        properties: [
+          { code: "initiative_message", value: b64Motion, time: 1765324860000 },
+          { code: "doorbell_pic", time: 1765324860000 },
+        ],
+      },
+    }),
+    { ev: "ring", tsMs: 1765324860000 }
+  );
+
+  // /api/fcm/status & /api/fcm/register report primary_count, key_fingerprint, and tuya_cron_configured
+  const stRes = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/status", {
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  const stBody = await stRes.json();
+  assert.equal(stBody.primary_count, 0);
+  assert.equal(stBody.tuya_cron_configured, true);
+  assert.equal(stBody.key_fingerprint, await keyFingerprintShort(famKey));
 });

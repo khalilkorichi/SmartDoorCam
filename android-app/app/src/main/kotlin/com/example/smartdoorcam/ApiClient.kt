@@ -447,16 +447,24 @@ object DoorApiClient {
         return targetUrl to authToken
     }
 
+    data class FcmRegisterResult(
+        val ok: Boolean,
+        val message: String,
+        val remoteKeyFingerprint: String = "",
+        val primaryCount: Int = -1,
+        val tuyaCronConfigured: Boolean = false
+    )
+
     fun registerFcmTokenSync(
         cfg: ServerConfig,
         token: String,
         role: DeviceRole,
         label: String,
         relayTokenOverride: String = ""
-    ): Pair<Boolean, String> {
+    ): FcmRegisterResult {
         val (targetUrl, authToken) = resolveRelayTarget(cfg, relayTokenOverride)
         if (targetUrl.isBlank() || authToken.isBlank()) {
-            return false to "أضف رابط الوسيط السحابي ورمز الوصول أولاً"
+            return FcmRegisterResult(false, "أضف رابط الوسيط السحابي ورمز الوصول أولاً")
         }
         val targetCfg = cfg.copy(serverUrl = targetUrl, apiToken = authToken)
         val body = JSONObject()
@@ -473,7 +481,13 @@ object DoorApiClient {
         } else {
             "تعذر الاتصال بالوسيط — تحقق من الرابط ورمز الوصول والشبكة"
         }
-        return ok to msg
+        return FcmRegisterResult(
+            ok = ok,
+            message = msg,
+            remoteKeyFingerprint = res.optString("key_fingerprint", "").trim().uppercase(java.util.Locale.US),
+            primaryCount = if (res.has("primary_count")) res.optInt("primary_count", -1) else -1,
+            tuyaCronConfigured = res.optBoolean("tuya_cron_configured", false)
+        )
     }
 
     fun unregisterFcmTokenSync(

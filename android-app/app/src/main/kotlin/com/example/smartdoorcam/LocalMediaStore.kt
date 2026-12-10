@@ -597,8 +597,10 @@ object LocalMediaStore {
         }
     }
 
-    fun nowTimestamp(): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+    fun nowTimestamp(): String = formatTimestamp(System.currentTimeMillis())
+
+    fun formatTimestamp(epochMs: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(epochMs))
 
     fun fileStamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -745,29 +747,92 @@ object LocalMediaStore {
         return parts[0] to parts[1]
     }
 
-    /** Fast (<0.1ms) check whether a decoded frame is pure digital black (e.g. unrendered startup/tamper frame). */
-    fun isBlankBlackBitmap(bmp: Bitmap): Boolean {
-        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return true
+    private data class BitmapFrameMetrics(
+        val meanLuma: Double,
+        val stdLuma: Double,
+        val meanSpatialEdge: Double,
+        val meanGreenExcess: Double,
+        val greenDominantFraction: Double
+    )
+
+    private fun sampleBitmapFrameMetrics(bmp: Bitmap): BitmapFrameMetrics? {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
         val cols = 10
         val rows = 8
+        val lumGrid = IntArray(rows * cols)
         var sum = 0.0
         var sumSq = 0.0
+        var greenExcessSum = 0.0
+        var greenExcessPixels = 0
         var n = 0
         for (r in 0 until rows) {
             val y = ((r + 0.5) * bmp.height / rows).toInt().coerceIn(0, bmp.height - 1)
             for (c in 0 until cols) {
                 val x = ((c + 0.5) * bmp.width / cols).toInt().coerceIn(0, bmp.width - 1)
                 val px = bmp.getPixel(x, y)
-                val lum = (((px shr 16) and 0xFF) * 77 + ((px shr 8) and 0xFF) * 150 + (px and 0xFF) * 29) shr 8
+                val rv = (px shr 16) and 0xFF
+                val gv = (px shr 8) and 0xFF
+                val bv = px and 0xFF
+                val lum = (rv * 77 + gv * 150 + bv * 29) shr 8
+                lumGrid[n] = lum
                 sum += lum
                 sumSq += lum * lum
+                val gExcess = gv - ((rv + bv) * 0.5)
+                greenExcessSum += gExcess
+                if (gExcess >= 7.0) greenExcessPixels++
                 n++
             }
         }
-        if (n == 0) return true
+        if (n == 0) return null
         val mean = sum / n
-        val variance = (sumSq / n - mean * mean).coerceAtLeast(0.0)
-        return mean < 2.2 && kotlin.math.sqrt(variance) < 1.2
+        val stdDev = kotlin.math.sqrt((sumSq / n - mean * mean).coerceAtLeast(0.0))
+        var edgeSum = 0
+        var edgePairs = 0
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val idx = r * cols + c
+                if (c + 1 < cols) {
+                    edgeSum += kotlin.math.abs(lumGrid[idx] - lumGrid[idx + 1])
+                    edgePairs++
+                }
+                if (r + 1 < rows) {
+                    edgeSum += kotlin.math.abs(lumGrid[idx] - lumGrid[idx + cols])
+                    edgePairs++
+                }
+            }
+        }
+        val meanEdge = if (edgePairs > 0) edgeSum.toDouble() / edgePairs else 0.0
+        return BitmapFrameMetrics(
+            meanLuma = mean,
+            stdLuma = stdDev,
+            meanSpatialEdge = meanEdge,
+            meanGreenExcess = greenExcessSum / n,
+            greenDominantFraction = greenExcessPixels.toDouble() / n
+        )
+    }
+
+    /** Strict (<0.1ms) check for pitch-black or extreme YUV-zero frames (safe for static snapshots & tamper detection). */
+    fun isBlankBlackBitmap(bmp: Bitmap): Boolean {
+        val m = sampleBitmapFrameMetrics(bmp) ?: return true
+        return FrameQualityPolicy.isStrictlyBlankOrYuvZero(
+            meanLuma = m.meanLuma,
+            stdLuma = m.stdLuma,
+            meanSpatialEdge = m.meanSpatialEdge,
+            meanGreenExcess = m.meanGreenExcess,
+            greenDominantFraction = m.greenDominantFraction
+        )
+    }
+
+    /** Bounded initial-frame smear filter used ONLY on the first `<= 3` decoded frames of a headless WebRTC stream. */
+    fun isCorruptInitialVideoFrameBitmap(bmp: Bitmap): Boolean {
+        val m = sampleBitmapFrameMetrics(bmp) ?: return true
+        return FrameQualityPolicy.isCorruptInitialVideoFrame(
+            meanLuma = m.meanLuma,
+            stdLuma = m.stdLuma,
+            meanSpatialEdge = m.meanSpatialEdge,
+            meanGreenExcess = m.meanGreenExcess,
+            greenDominantFraction = m.greenDominantFraction
+        )
     }
 
     fun deleteMedia(ctx: Context, relativeUrl: String): Boolean {
@@ -1419,6 +1484,80 @@ object LocalMediaStore {
         suggestionId = suggestionId,
         coalesce = coalesce
     ).event
+
+    /** Fast local check whether a visit-lifecycle event already exists within ±[windowSec] of [targetEpochSec]. */
+    fun hasRecentVisitEventWithin(ctx: Context, targetEpochSec: Long, windowSec: Long = 55L): Boolean {
+        if (targetEpochSec <= 0L) return false
+        return getEvents(ctx).any { ev ->
+            if (!VisitEventCoalescer.isVisitLifecycleKind(ev.kind)) return@any false
+            val s = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
+            s > 0L && kotlin.math.abs(s - targetEpochSec) <= windowSec
+        }
+    }
+
+    /**
+     * Atomically inserts backfilled cloud events at their true chronological timestamps (newest-first),
+     * comparing ONLY against pre-existing local events (never dropping a doorbell ring due to generic motion!),
+     * and cleans up any orphan snapshot files belonging to skipped items strictly outside `ioLock`.
+     */
+    fun insertBackfilledCloudEvents(
+        ctx: Context,
+        incoming: List<Pair<Long, DoorEventItem>>
+    ): Int {
+        if (incoming.isEmpty()) return 0
+        val orphanSnapshotsToDelete = ArrayList<String>()
+        val insertedCount = synchronized(ioLock) {
+            val existing = getEvents(ctx).toMutableList()
+            val existingIds = existing.mapTo(HashSet()) { it.id }
+            val preExistingVisitSecs = existing
+                .filter { VisitEventCoalescer.isVisitLifecycleKind(it.kind) }
+                .mapNotNull { TimeFormatters.resolveEpochSec(0L, it.timestamp).takeIf { s -> s > 0L } }
+            val preExistingDoorbellSecs = existing
+                .filter { it.kind == "doorbell_ring" }
+                .mapNotNull { TimeFormatters.resolveEpochSec(0L, it.timestamp).takeIf { s -> s > 0L } }
+            val liveReferencedUrls = HashSet<String>(existing.size * 2)
+            for (ev in existing) {
+                ev.snapshotUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
+                ev.videoUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
+            }
+
+            var inserted = 0
+            for ((tsMs, item) in incoming) {
+                val sec = tsMs / 1_000L
+                val isDoorbell = item.kind == "doorbell_ring"
+                val alreadyCovered = (item.id in existingIds) || if (isDoorbell) {
+                    preExistingDoorbellSecs.any { kotlin.math.abs(it - sec) <= 45L }
+                } else {
+                    preExistingVisitSecs.any { kotlin.math.abs(it - sec) <= 45L }
+                }
+                if (alreadyCovered) {
+                    val snap = item.snapshotUrl?.substringBefore('?')?.trim().orEmpty()
+                    if (snap.startsWith("/media/snapshots/") && snap !in liveReferencedUrls) {
+                        orphanSnapshotsToDelete.add(snap)
+                    }
+                    continue
+                }
+                existing.add(
+                    item.copy(
+                        title = stripEmojis(item.title),
+                        details = stripEmojis(item.details)
+                    )
+                )
+                existingIds.add(item.id)
+                item.snapshotUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
+                inserted++
+            }
+            if (inserted > 0) {
+                existing.sortByDescending { TimeFormatters.resolveEpochSec(0L, it.timestamp) }
+                saveEventsLocked(ctx, existing.take(300))
+            }
+            inserted
+        }
+        for (orphanUrl in orphanSnapshotsToDelete) {
+            runCatching { deleteMedia(ctx, orphanUrl) }
+        }
+        return insertedCount
+    }
 
     fun patchEventSuggestionId(ctx: Context, eventId: String, suggestionId: String?): Boolean = synchronized(ioLock) {
         val list = getEvents(ctx).toMutableList()

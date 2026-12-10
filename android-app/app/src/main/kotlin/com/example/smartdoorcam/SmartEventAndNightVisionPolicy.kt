@@ -420,3 +420,115 @@ object NightIrVisionPolicy {
         return title to details
     }
 }
+
+/**
+ * Pure JVM-testable blank & corrupt initial H.264 frame filter:
+ * - [isStrictlyBlankOrYuvZero] rejects ONLY pitch-black or extreme YUV-zero green decode failures so
+ *   static misty/uniform doorway snapshots are NEVER falsely hidden or marked as camera-tamper dark.
+ * - [isCorruptInitialVideoFrame] adds the hazy grey-green P-frame smear check used ONLY on the first
+ *   few frames (`<= 3`) of a fresh headless WebRTC stream before the first clean IDR keyframe arrives.
+ */
+object FrameQualityPolicy {
+    fun isStrictlyBlankOrYuvZero(
+        meanLuma: Double,
+        stdLuma: Double,
+        meanSpatialEdge: Double,
+        meanGreenExcess: Double,
+        greenDominantFraction: Double
+    ): Boolean {
+        // 1) Pitch-black or completely blank buffer
+        if (meanLuma < 2.2 && stdLuma < 1.2) return true
+        // 2) Severe green YUV-zero / missing-reference H.264 decode failure
+        if (meanGreenExcess >= 16.0 && greenDominantFraction >= 0.78 && meanSpatialEdge < 14.0) return true
+        return false
+    }
+
+    fun isCorruptInitialVideoFrame(
+        meanLuma: Double,
+        stdLuma: Double,
+        meanSpatialEdge: Double,
+        meanGreenExcess: Double,
+        greenDominantFraction: Double
+    ): Boolean {
+        if (isStrictlyBlankOrYuvZero(meanLuma, stdLuma, meanSpatialEdge, meanGreenExcess, greenDominantFraction)) {
+            return true
+        }
+        // 2) Moderate green YUV-zero decode artifact
+        if (meanGreenExcess >= 14.0 && greenDominantFraction >= 0.72 && meanSpatialEdge < 18.0) return true
+        // 3) Flat hazy grey-green P-frame smear (low variance + near-zero edges + green cast or uniform fog)
+        if (meanLuma in 55.0..185.0 && stdLuma < 16.0 && meanSpatialEdge < 8.5 &&
+            (meanGreenExcess >= 4.5 || stdLuma < 8.0)
+        ) {
+            return true
+        }
+        return false
+    }
+}
+
+/**
+ * Pure JVM-testable Known & Unknown Face Recognition Quality Gate:
+ * - Normalizes pixel cutoffs by `frameWidth` (so 640x360 SD headless streams and 1280x720 HD streams
+ *   apply identical angular face-size gates!).
+ * - Eliminates false identity matches on tiny distant figures, tree foliage, or blurry patches.
+ * - Guarantees a known family member (`bestKnownScore >= baseFaceThresh`) whose detection missed strict
+ *   sharpness/size checks is NEVER inverted into a false `"شخص مجهول"` stranger alert!
+ */
+object KnownFaceQualityGate {
+    fun resolutionScale(frameWidth: Int): Float =
+        (frameWidth.coerceAtLeast(320) / 1280f).coerceIn(0.45f, 1.0f)
+
+    fun acceptKnownMatch(
+        faceW: Float,
+        faceH: Float,
+        detScore: Float,
+        sharpness: Float,
+        matchScore: Float,
+        matchMargin: Float,
+        baseFaceThresh: Float,
+        isNightIr: Boolean,
+        frameWidth: Int = 1280
+    ): Boolean {
+        val scale = resolutionScale(frameWidth)
+        val minPx = (if (isNightIr) 24f else 32f) * scale
+        if (faceW < minPx || faceH < minPx) return false
+        val aspect = faceW / faceH.coerceAtLeast(1f)
+        if (aspect !in 0.55f..1.45f) return false
+        // Aligned with NightIrVisionPolicy.recommendedFaceThreshold (0.48f Night-IR burst / 0.54f Night-IR)
+        val minDet = if (isNightIr) 0.46f else 0.56f
+        if (detScore < minDet) return false
+        val minSharp = if (isNightIr) 7.5f else 11.0f
+        if (sharpness < minSharp) return false
+
+        val smallCutoff = 48f * scale
+        val minDim = minOf(faceW, faceH)
+        return if (minDim < smallCutoff) {
+            val strictThresh = maxOf(baseFaceThresh + 0.08f, 0.46f)
+            matchScore >= strictThresh && (matchScore >= 0.56f || matchMargin >= 0.06f)
+        } else {
+            matchScore >= baseFaceThresh && (matchScore >= 0.48f || matchMargin >= 0.04f)
+        }
+    }
+
+    fun isPlausibleUnknownFace(
+        faceW: Float,
+        faceH: Float,
+        detScore: Float,
+        sharpness: Float,
+        bestKnownScore: Float,
+        baseFaceThresh: Float,
+        isNightIr: Boolean,
+        frameWidth: Int = 1280
+    ): Boolean {
+        // NEVER invert a known family member match into a false unknown-stranger alert!
+        if (bestKnownScore >= baseFaceThresh) return false
+        val scale = resolutionScale(frameWidth)
+        val minUnknownPx = NightIrVisionPolicy.recommendedUnknownMinFacePx(isNightIr) * scale
+        if (faceW < minUnknownPx || faceH < minUnknownPx) return false
+        val aspect = faceW / faceH.coerceAtLeast(1f)
+        if (aspect !in 0.55f..1.45f) return false
+        val minDet = if (isNightIr) 0.46f else 0.58f
+        if (detScore < minDet) return false
+        val minUnknownSharp = NightIrVisionPolicy.recommendedUnknownMinSharpness(isNightIr)
+        return sharpness >= minUnknownSharp
+    }
+}

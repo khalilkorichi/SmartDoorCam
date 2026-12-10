@@ -65,8 +65,11 @@ object FcmFamilyKeyManager {
         val firebaseReady = isFirebaseReady(appCtx)
         val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
         val hasKey = rawKey != null
-        val fp = FcmPrivacyEngine.keyFingerprintShort(rawKey)
-        rawKey?.fill(0)
+        val fp = try {
+            FcmPrivacyEngine.keyFingerprintShort(rawKey)
+        } finally {
+            rawKey?.fill(0)
+        }
         val token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
         val hasRelayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx).isNotBlank()
         val cur = _status.value
@@ -240,13 +243,15 @@ object FcmFamilyKeyManager {
 
         val role = cfg.resolvedDeviceRole()
         val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
-        var (ok, msg) = DoorApiClient.registerFcmTokenSync(
+        val regRes = DoorApiClient.registerFcmTokenSync(
             cfg = cfg,
             token = token,
             role = role,
             label = label,
             relayTokenOverride = relayTok
         )
+        var ok = regRes.ok
+        var msg = regRes.message
         // When the PRIMARY phone explicitly syncs registration, automatically push the Keystore
         // family E2EE key over authenticated TLS so the relay/server shares the exact same key!
         if (ok && syncFamilyKeyIfPrimary && role == DeviceRole.PRIMARY) {
@@ -267,6 +272,29 @@ object FcmFamilyKeyManager {
                 } finally {
                     rawKey.fill(0)
                 }
+            } else {
+                msg = "تم تسجيل الهاتف الرئيسي — أنشئ مفتاحاً عائلياً لإتمام التشفير"
+            }
+        } else if (ok) {
+            // Detect silent E2EE key mismatch or one-sided missing key before test wakes fail with DECRYPT_FAILED!
+            val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
+            val localFp = try {
+                FcmPrivacyEngine.keyFingerprintShort(rawKey)
+            } finally {
+                rawKey?.fill(0)
+            }
+            val remoteFp = regRes.remoteKeyFingerprint
+            if (remoteFp.isNotEmpty() && localFp.isEmpty()) {
+                ok = false
+                msg = "هذا الهاتف لا يملك المفتاح العائلي ($remoteFp) — استورده من الهاتف الرئيسي"
+            } else if (remoteFp.isEmpty() && localFp.isNotEmpty()) {
+                ok = false
+                msg = "الوسيط السحابي لا يملك المفتاح العائلي بعد — اضغط «مزامنة التسجيل» من الهاتف الرئيسي"
+            } else if (remoteFp.isNotEmpty() && localFp.isNotEmpty() && !remoteFp.equals(localFp, ignoreCase = true)) {
+                ok = false
+                msg = "بصمة مفتاح الوسيط ($remoteFp) تختلف عن مفتاح هذا الهاتف ($localFp) — زامن من الهاتف الرئيسي"
+            } else if (regRes.primaryCount == 0 && !regRes.tuyaCronConfigured) {
+                msg = "تم الربط — اجعل أحد الهواتف «هاتف رئيسي» لاستقبال تنبيهات الكاميرا"
             }
         }
         updateSyncStateSync(appCtx, ok = ok, message = msg)
@@ -410,8 +438,11 @@ object FcmFamilyKeyManager {
         val appCtx = context.applicationContext
         val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
         val hasKey = rawKey != null
-        val fp = FcmPrivacyEngine.keyFingerprintShort(rawKey)
-        rawKey?.fill(0)
+        val fp = try {
+            FcmPrivacyEngine.keyFingerprintShort(rawKey)
+        } finally {
+            rawKey?.fill(0)
+        }
         val token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
         val hasRelayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx).isNotBlank()
         _status.value = FcmKeyStatusSnapshot(

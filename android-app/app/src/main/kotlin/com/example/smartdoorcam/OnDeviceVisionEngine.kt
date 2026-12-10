@@ -218,8 +218,7 @@ object OnDeviceVisionEngine {
                     }
                 }
 
-                val minUnknownPx = NightIrVisionPolicy.recommendedUnknownMinFacePx(sceneStats.isNightIr)
-                val minUnknownSharp = NightIrVisionPolicy.recommendedUnknownMinSharpness(sceneStats.isNightIr)
+                val faceFrameW = faceSourceBmp.width
                 var bestKnown: FaceAiEngine.FaceMatchDetail? = null
                 var unknownClear = false
                 for (f in rawFaces) {
@@ -232,14 +231,36 @@ object OnDeviceVisionEngine {
                     }
                     val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
                     val bestScore = match?.score ?: 0f
-                    val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
-                    if (match != null && bestScore >= faceThresh && marginOk) {
-                        if (bestKnown == null || match.score > bestKnown.score) {
-                            bestKnown = match
+                    val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
+                    val acceptedMatch = match?.takeIf {
+                        KnownFaceQualityGate.acceptKnownMatch(
+                            faceW = f.w,
+                            faceH = f.h,
+                            detScore = f.score,
+                            sharpness = sharp,
+                            matchScore = bestScore,
+                            matchMargin = it.margin,
+                            baseFaceThresh = faceThresh,
+                            isNightIr = sceneStats.isNightIr,
+                            frameWidth = faceFrameW
+                        )
+                    }
+                    if (acceptedMatch != null) {
+                        if (bestKnown == null || acceptedMatch.score > bestKnown.score) {
+                            bestKnown = acceptedMatch
                         }
-                    } else if (f.w >= minUnknownPx && f.h >= minUnknownPx) {
-                        val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
-                        if (sharp >= minUnknownSharp) unknownClear = true
+                    } else if (KnownFaceQualityGate.isPlausibleUnknownFace(
+                            faceW = f.w,
+                            faceH = f.h,
+                            detScore = f.score,
+                            sharpness = sharp,
+                            bestKnownScore = bestScore,
+                            baseFaceThresh = faceThresh,
+                            isNightIr = sceneStats.isNightIr,
+                            frameWidth = faceFrameW
+                        )
+                    ) {
+                        unknownClear = true
                     }
                 }
 
@@ -902,8 +923,7 @@ object OnDeviceVisionEngine {
                         }
                     }
                 }
-                val minUnknownPx = NightIrVisionPolicy.recommendedUnknownMinFacePx(sceneStats.isNightIr)
-                val minUnknownSharp = NightIrVisionPolicy.recommendedUnknownMinSharpness(sceneStats.isNightIr)
+                val faceFrameW = faceSourceBmp.width
                 for (f in rawFaces) {
                     val cx = (f.x + f.w * 0.5f) / w.toFloat()
                     val cy = (f.y + f.h * 0.5f) / h.toFloat()
@@ -919,24 +939,43 @@ object OnDeviceVisionEngine {
                     val match = if (feat != null) FaceAiEngine.matchEmbeddingDetailed(feat) else null
                     val bestName = match?.name
                     val bestScore = match?.score ?: 0f
-                    val marginOk = match != null && (bestScore >= 0.48f || match.margin >= 0.04f)
-                    val isKnown = match != null && bestScore >= faceThresh && marginOk
+                    val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
+                    val acceptedMatch = match?.takeIf {
+                        KnownFaceQualityGate.acceptKnownMatch(
+                            faceW = f.w,
+                            faceH = f.h,
+                            detScore = f.score,
+                            sharpness = sharp,
+                            matchScore = bestScore,
+                            matchMargin = it.margin,
+                            baseFaceThresh = faceThresh,
+                            isNightIr = sceneStats.isNightIr,
+                            frameWidth = faceFrameW
+                        )
+                    }
+                    val isKnown = acceptedMatch != null
                     if (inRoi) {
-                        if (isKnown && feat != null) {
-                            val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
-                            val maxCos = FaceAiEngine.maxCosineForFace(match.id, feat)
-                            knownInRoi.add(KnownFaceDetection(match, f, feat, sharp, maxCos))
-                        } else if (!isKnown) {
+                        if (acceptedMatch != null && feat != null) {
+                            val maxCos = FaceAiEngine.maxCosineForFace(acceptedMatch.id, feat)
+                            knownInRoi.add(KnownFaceDetection(acceptedMatch, f, feat, sharp, maxCos))
+                        } else if (!isKnown && bestScore < faceThresh) {
                             unknownInRoi = true
-                            // Quality gate for unknown-stranger alerting (Night-IR adaptive size & sharpness!)
-                            if (f.w >= minUnknownPx && f.h >= minUnknownPx) {
-                                val sharp = FaceAiEngine.computeLaplacianSharpness(faceSourceBmp, f)
-                                if (sharp >= minUnknownSharp) {
-                                    unknownQualityPass = true
-                                    if (f.score > maxUnknownDetScore) maxUnknownDetScore = f.score
-                                    if (primaryUnknownEmbedding == null && feat != null) {
-                                        primaryUnknownEmbedding = feat
-                                    }
+                            // Quality gate for unknown-stranger alerting (frameWidth-scaled, aspect + detScore + sharpness!)
+                            if (KnownFaceQualityGate.isPlausibleUnknownFace(
+                                    faceW = f.w,
+                                    faceH = f.h,
+                                    detScore = f.score,
+                                    sharpness = sharp,
+                                    bestKnownScore = bestScore,
+                                    baseFaceThresh = faceThresh,
+                                    isNightIr = sceneStats.isNightIr,
+                                    frameWidth = faceFrameW
+                                )
+                            ) {
+                                unknownQualityPass = true
+                                if (f.score > maxUnknownDetScore) maxUnknownDetScore = f.score
+                                if (primaryUnknownEmbedding == null && feat != null) {
+                                    primaryUnknownEmbedding = feat
                                 }
                             }
                         }
@@ -1023,7 +1062,7 @@ object OnDeviceVisionEngine {
 
                 val prevTs = lastKnownSeenMs[kName] ?: 0L
                 val bypassCd = headlessBypassFaceCooldown
-                val willEmitEvent = bypassCd || now - prevTs > 45_000L
+                val willEmitEvent = bypassCd || now - prevTs > 90_000L
                 val savedSnapUrl = if (willEmitEvent) {
                     LocalMediaStore.saveSnapshotBytes(ctx, jpegBytes, "known").second
                 } else null

@@ -946,6 +946,9 @@ fun SmartDoorCamRoot(
         initialLocalLoaded = true
     }
 
+    // Plain non-Snapshot guard so marking initial cloud backfill complete causes 0 root recompositions!
+    val didInitialCloudBackfill = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+
     suspend fun refreshAll(manual: Boolean = false) = coroutineScope {
         if (manual) {
             isManualRefreshing = true
@@ -977,6 +980,52 @@ fun SmartDoorCamRoot(
                 health = h
                 initialHealthLoaded = true
                 if (h.ok) everConnected = true
+                // Sync any missed doorway events from Tuya report-logs on manual refresh (await)
+                // or asynchronously on first launch hydration (0 cold-start stall, skipped on HOME_SERVER_CLIENT)
+                val allowCloudBackfill = h.ok && currentCfg.resolvedDeviceRole() != DeviceRole.HOME_SERVER_CLIENT
+                if (allowCloudBackfill && manual) {
+                    val syncedAdded = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val creds = SecureCredentialsStore.load(context)
+                            if (creds.isConfigured()) {
+                                TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                    ctx = context,
+                                    creds = creds,
+                                    cfg = currentCfg,
+                                    lookbackHours = 12,
+                                    force = true
+                                )
+                            } else 0
+                        }.getOrDefault(0)
+                    }
+                    if (syncedAdded > 0) {
+                        events = DoorRepository.getEvents(context, currentCfg)
+                        recordings = DoorRepository.getRecordings(context, currentCfg)
+                        lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
+                    }
+                } else if (allowCloudBackfill && didInitialCloudBackfill.compareAndSet(false, true)) {
+                    scope.launch {
+                        val syncedAdded = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val creds = SecureCredentialsStore.load(context)
+                                if (creds.isConfigured()) {
+                                    TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                        ctx = context,
+                                        creds = creds,
+                                        cfg = currentCfg,
+                                        lookbackHours = 12,
+                                        force = false
+                                    )
+                                } else 0
+                            }.getOrDefault(0)
+                        }
+                        if (syncedAdded > 0) {
+                            events = DoorRepository.getEvents(context, currentCfg)
+                            recordings = DoorRepository.getRecordings(context, currentCfg)
+                            lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
+                        }
+                    }
+                }
             } else {
                 var h = DoorRepository.getHealth(context, currentCfg, forceRefresh = manual)
                 // Only run 254-host LAN subnet scan on explicit manual refresh — NEVER auto-scan on cold launch!
@@ -1081,6 +1130,34 @@ fun SmartDoorCamRoot(
                     )
                 }
                 delay(60_000L)
+            }
+        }
+    }
+
+    // Open full-screen DoorbellCallActivity cleanly whenever a ring arrives while MainActivity is RESUMED
+    // (100% BAL-safe since app is actively foregrounded; uses FLAG_ACTIVITY_NEW_TASK so DoorbellCallActivity's
+    // finishAndRemoveTask() NEVER closes MainActivity's task, and single-launch claims prevent races!)
+    val latestDoorbellFullScreenEnabled by rememberUpdatedState(serverCfg.doorbellFullScreenEnabled)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            DoorbellCallCoordinator.state.collect { st ->
+                if (st is DoorbellCallState.Ringing &&
+                    st.callId.isNotBlank() &&
+                    (latestDoorbellFullScreenEnabled || st.isSimulated) &&
+                    DoorbellCallCoordinator.claimCallActivityLaunch(st.callId)
+                ) {
+                    val callIntent = Intent(context, DoorbellCallActivity::class.java).apply {
+                        action = IntentSecurityPolicy.ACTION_SHOW_DOORBELL_CALL
+                        putExtra(NotificationChannelIds.EXTRA_DOORBELL_CALL_ID, st.callId)
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                        )
+                    }
+                    runCatching { context.startActivity(callIntent) }
+                }
             }
         }
     }

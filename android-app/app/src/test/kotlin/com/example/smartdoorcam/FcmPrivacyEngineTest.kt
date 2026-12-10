@@ -232,4 +232,29 @@ class FcmPrivacyEngineTest {
         assertEquals("", FcmPrivacyEngine.maskTokenForUi("   "))
         assertEquals(8, FcmPrivacyEngine.keyFingerprintShort(secretKey).length)
     }
+
+    @Test
+    fun effectiveFcmRelayUrl_ignoresLoopbackAndFallsBackToLanServer() {
+        assertTrue(ServerConfig.isLoopbackUrl("http://127.0.0.1:8787"))
+        assertTrue(ServerConfig.isLoopbackUrl("https://localhost:8787"))
+        assertFalse(ServerConfig.isLoopbackUrl("https://192.168.100.2:8787"))
+
+        val poisoned = ServerConfig(
+            serverUrl = "https://192.168.100.2:8787/",
+            apiToken = "tok",
+            safeHoldToOpen = true,
+            alertsEnabled = true,
+            fcmRelayUrl = "http://127.0.0.1:8787"
+        )
+        assertEquals("https://192.168.100.2:8787", poisoned.effectiveFcmRelayUrl())
+
+        val validRelay = ServerConfig(
+            serverUrl = "https://192.168.100.2:8787",
+            apiToken = "tok",
+            safeHoldToOpen = true,
+            alertsEnabled = true,
+            fcmRelayUrl = "https://relay.example.com/"
+        )
+        assertEquals("https://relay.example.com", validRelay.effectiveFcmRelayUrl())
+    }
 }

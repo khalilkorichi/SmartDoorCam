@@ -165,9 +165,21 @@ object FcmFamilyKeyManager {
     internal fun syncRegistrationBlocking(
         context: Context,
         cfg: ServerConfig,
-        tokenOverride: String? = null
+        tokenOverride: String? = null,
+        syncFamilyKeyIfPrimary: Boolean = false
     ): Pair<Boolean, String> {
         val appCtx = context.applicationContext
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || cfg.apiToken.isBlank()) {
+            val msg = "أضف عنوان خادم المنزل ورمز الوصول في تبويب «الربط» أولاً"
+            updateSyncStateSync(appCtx, ok = false, message = msg)
+            return false to msg
+        }
+        if (ServerConfig.isLoopbackUrl(targetUrl)) {
+            val msg = "أدخل عنوان خادم المنزل على الشبكة في تبويب «الربط» (بدلاً من 127.0.0.1)"
+            updateSyncStateSync(appCtx, ok = false, message = msg)
+            return false to msg
+        }
         var token = tokenOverride?.trim().orEmpty()
         if (token.isEmpty()) {
             token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
@@ -188,13 +200,32 @@ object FcmFamilyKeyManager {
             return false to msg
         }
 
+        val role = cfg.resolvedDeviceRole()
         val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }
-        val (ok, msg) = DoorApiClient.registerFcmTokenSync(
+        var (ok, msg) = DoorApiClient.registerFcmTokenSync(
             cfg = cfg,
             token = token,
-            role = cfg.resolvedDeviceRole(),
+            role = role,
             label = label
         )
+        // When the PRIMARY phone explicitly syncs registration, automatically push the Keystore
+        // family E2EE key over authenticated TLS so the home server/relay shares the exact same key!
+        if (ok && syncFamilyKeyIfPrimary && role == DeviceRole.PRIMARY) {
+            val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
+            if (rawKey != null) {
+                try {
+                    val (keyOk, keyMsg) = DoorApiClient.uploadFcmFamilyKeySync(cfg, rawKey)
+                    if (keyOk) {
+                        msg = keyMsg
+                    } else {
+                        ok = false
+                        msg = keyMsg
+                    }
+                } finally {
+                    rawKey.fill(0)
+                }
+            }
+        }
         updateSyncStateSync(appCtx, ok = ok, message = msg)
         return ok to msg
     }
@@ -203,9 +234,20 @@ object FcmFamilyKeyManager {
     suspend fun syncRegistrationWithServer(
         context: Context,
         cfg: ServerConfig,
-        tokenOverride: String? = null
+        tokenOverride: String? = null,
+        syncFamilyKeyIfPrimary: Boolean = false
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        syncRegistrationBlocking(context, cfg, tokenOverride)
+        syncRegistrationBlocking(context, cfg, tokenOverride, syncFamilyKeyIfPrimary)
+    }
+
+    /** Triggers a genuine encrypted E2EE wake broadcast from the home server / relay to all registered phones. */
+    suspend fun sendRemoteServerTestWake(
+        context: Context,
+        cfg: ServerConfig
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val res = DoorApiClient.triggerServerFcmTestWakeSync(cfg)
+        updateSyncStateSync(context.applicationContext, ok = res.first, message = res.second)
+        res
     }
 
     /** Unregisters the stored FCM device token from the relay/home server when user disables encrypted family push. */

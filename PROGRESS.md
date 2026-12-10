@@ -1366,7 +1366,13 @@
   - **Fresh Final Verification:** Android `subst S:` `BUILD SUCCESSFUL` (`exit 0`, `0` warnings, `129 / 129` JVM tests across `14` suites); Rust `cargo check`, `cargo check --no-default-features`, and `cargo test` (`13 / 13` passing, `0` warnings); Static Guardrails (`PROTO_LOCK_DIFFS = 0`, `TRACKED_SECRETS = 0`, `MERGED_AD_ID_COUNT = 0`, `RAW_ALERT_DIALOG = 0`, `RAW_CIRCULAR_PROGRESS = 0`, `TUYA_APP_DEP = 0`); Final Android 15 Emulator Smoke (`FINAL_SAFE_STANDBY = True`, `WebViews = 0`, Top Bar `"إنهاء الجلسة"` tapped, `FINAL_LOGCAT_APP_ERRS = 0`).
 
 ## Release `v3.37.0` (Build 48) — Zero-Knowledge E2EE Firebase FCM & Multi-Device Role Policy
-- **Status:** `RELEASING` (Version bumped to `3.37.0` / `versionCode = 48`, real local gitignored `google-services.json` active for Spark `$0` FCM wake on `smartdoorcam-a27d6`, `TRACKED_SECRETS = 0`, `MERGED_AD_ID_COUNT = 0`).
+- **Status:** `RELEASED` (`v3.37.0` published at `https://github.com/khalilkorichi/SmartDoorCam/releases/tag/v3.37.0`, `main = eb62146`).
+
+## Release `v3.37.1` (Build 49) — One-Tap Primary Family Key Sync, Loopback Guard & Remote Real Wake Test
+- **Root Causes Resolved from Live Multi-Device Testing:**
+  1. Upgraded running PC desktop server `D:\كميرا\smart-door-cam.exe` from stale `12/7/2026` build to fresh FCM HTTP v1 release build (`project=smartdoorcam-a27d6`, `/api/fcm/*` live on port `8787`).
+  2. Prevented default `http://127.0.0.1:8787` loopback URLs from being bundled into `SDCK1:` key exports or overriding LAN `serverUrl` in `ServerConfig.effectiveFcmRelayUrl()`.
+  3. Made `PRIMARY` phone's **«مزامنة التسجيل»** button automatically push the Keystore family E2EE key (`POST /api/fcm/key`) over authenticated TLS alongside device token registration, and added a 1-tap **«اختبار إيقاظ حقيقي لجميع الهواتف عبر الخادم»** (`POST /api/fcm/test`) button in `SettingsFcmFamilyCard.kt`.
 - **Included Commits since `v3.36.0` (`76296c5`):**
   - `2f07c80`: Android Zero-Knowledge E2EE FCM wake engine (`FcmPrivacyEngine`), Keystore family key manager (`FcmFamilyKeyManager`), non-exported Data-Only `SmartDoorCamMessagingService`, and 4-phone `MultiDeviceRolePolicy`.
   - `3752d79`: Pure-Rust FCM HTTP v1 broadcaster (`rust-app/src/fcm.rs`), `--fcm-relay-only` / `--no-default-features` headless 24/7 mode, authenticated `/api/fcm/*` endpoints, and `FCM_SETUP_GUIDE.md`.

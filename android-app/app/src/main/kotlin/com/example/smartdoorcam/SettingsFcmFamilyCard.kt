@@ -89,6 +89,7 @@ internal fun SettingsFcmFamilyCard(
     var genBusy by remember { mutableStateOf(false) }
     var syncBusy by remember { mutableStateOf(false) }
     var selfTestBusy by remember { mutableStateOf(false) }
+    var remoteTestBusy by remember { mutableStateOf(false) }
     var relaySectionExpanded by remember { mutableStateOf(false) }
 
     // Isolated dialog state holders read ONLY inside DialogOverlayScope (0 card recompositions on dialog open/close!)
@@ -499,7 +500,11 @@ internal fun SettingsFcmFamilyCard(
                     syncBusy = true
                     scope.launch {
                         try {
-                            val (_, msg) = FcmFamilyKeyManager.syncRegistrationWithServer(ctx, cfg)
+                            val (_, msg) = FcmFamilyKeyManager.syncRegistrationWithServer(
+                                context = ctx,
+                                cfg = cfg,
+                                syncFamilyKeyIfPrimary = true
+                            )
                             onToast(msg)
                         } finally {
                             syncBusy = false
@@ -645,6 +650,45 @@ internal fun SettingsFcmFamilyCard(
             color = p.textSubtle,
             lineHeight = 15.sp
         )
+
+        // 8. Real End-to-End Encrypted Wake Test Across All Registered Family Phones via Home Server / Relay
+        OutlinedButton(
+            onClick = {
+                if (remoteTestBusy) return@OutlinedButton
+                remoteTestBusy = true
+                scope.launch {
+                    try {
+                        val (_, msg) = FcmFamilyKeyManager.sendRemoteServerTestWake(ctx, cfg)
+                        onToast(msg)
+                    } finally {
+                        remoteTestBusy = false
+                    }
+                }
+            },
+            enabled = !remoteTestBusy,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.55f)),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = p.accentEmerald.copy(alpha = 0.08f),
+                contentColor = p.accentEmerald,
+                disabledContainerColor = p.accentEmerald.copy(alpha = 0.08f),
+                disabledContentColor = p.accentEmerald
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .rtlButtonShimmer(busy = remoteTestBusy, shape = RoundedCornerShape(14.dp))
+        ) {
+            Icon(AppIcons.Zap, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = if (remoteTestBusy) "جاري إرسال الإيقاظ لجميع الهواتف..." else "اختبار إيقاظ حقيقي لجميع الهواتف عبر الخادم",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 
     // ==================== ISOLATED DIALOGS (DialogOverlayScope — 0 Card Recompositions!) ====================
@@ -694,8 +738,13 @@ internal fun SettingsFcmFamilyCard(
         }
 
         if (showShareDialogState.value) {
+            val exportRelay = fcmRelayUrl.ifBlank { cfg.serverUrl }
+                .trim()
+                .trimEnd('/')
+                .takeIf { it.isNotBlank() && !ServerConfig.isLoopbackUrl(it) }
+                .orEmpty()
             FcmShareFamilyKeyDialog(
-                relayUrl = fcmRelayUrl.ifBlank { cfg.serverUrl },
+                relayUrl = exportRelay,
                 onDismiss = { showShareDialogState.value = false },
                 onToast = onToast
             )
@@ -707,6 +756,7 @@ internal fun SettingsFcmFamilyCard(
                 onImportedRelayUrl = { importedRelay ->
                     val normalized = importedRelay.trim().trimEnd('/')
                     if (normalized.isNotBlank() &&
+                        !ServerConfig.isLoopbackUrl(normalized) &&
                         SecurityCrypto.isAllowedServerUrl(normalized) &&
                         normalized != fcmRelayUrl
                     ) {
@@ -804,6 +854,10 @@ private fun RelayUrlEditorInner(
             Button(
                 onClick = {
                     val trimmed = draft.trim().trimEnd('/')
+                    if (trimmed.isNotEmpty() && ServerConfig.isLoopbackUrl(trimmed)) {
+                        onToast("لا يمكن استخدام 127.0.0.1 على الهاتف — أدخل عنوان خادم المنزل على الشبكة أو اتركه فارغاً")
+                        return@Button
+                    }
                     if (trimmed.isNotEmpty() && !SecurityCrypto.isAllowedServerUrl(trimmed)) {
                         onToast("أدخل رابطاً آمناً صالحاً (أو عنوان شبكة منزلية)، أو اتركه فارغاً")
                         return@Button

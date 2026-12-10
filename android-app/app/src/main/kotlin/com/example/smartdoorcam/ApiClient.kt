@@ -56,7 +56,22 @@ data class ServerConfig(
 ) {
     fun resolvedDeviceRole(): DeviceRole = DeviceRole.fromWire(deviceRole)
 
-    fun effectiveFcmRelayUrl(): String = fcmRelayUrl.trim().trimEnd('/').ifBlank { serverUrl.trim().trimEnd('/') }
+    fun effectiveFcmRelayUrl(): String {
+        val relay = fcmRelayUrl.trim().trimEnd('/')
+        val main = serverUrl.trim().trimEnd('/')
+        return when {
+            relay.isNotBlank() && !isLoopbackUrl(relay) -> relay
+            main.isNotBlank() -> main
+            else -> relay
+        }
+    }
+
+    companion object {
+        fun isLoopbackUrl(raw: String): Boolean = runCatching {
+            val host = java.net.URI(raw.trim()).host?.lowercase(java.util.Locale.US)?.trim('[', ']') ?: return false
+            host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0"
+        }.getOrDefault(false)
+    }
 }
 
 @Immutable
@@ -442,6 +457,52 @@ object DoorApiClient {
         val targetCfg = cfg.copy(serverUrl = targetUrl)
         val body = JSONObject().put("token", token.trim())
         return requestJsonSync(targetCfg, "/api/fcm/unregister", "POST", body).optBoolean("ok", false)
+    }
+
+    fun uploadFcmFamilyKeySync(cfg: ServerConfig, keyBytes32: ByteArray): Pair<Boolean, String> {
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || cfg.apiToken.isBlank()) {
+            return false to "أضف عنوان الخادم ورمز الوصول أولاً"
+        }
+        if (keyBytes32.size != FcmPrivacyEngine.KEY_BYTES_LEN) {
+            return false to "صيغة المفتاح العائلي غير صالحة"
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl)
+        val keyB64 = java.util.Base64.getEncoder().encodeToString(keyBytes32)
+        val body = JSONObject().put("key_b64", keyB64)
+        val res = requestJsonSync(targetCfg, "/api/fcm/key", "POST", body)
+        val ok = res.optBoolean("ok", false)
+        val rawErr = res.optString("error", "").trim()
+        val msg = if (ok) {
+            "تم ربط الجهاز ومزامنة المفتاح العائلي مع الخادم"
+        } else if (rawErr.any { it in '\u0600'..'\u06FF' } && rawErr.length <= 90) {
+            rawErr
+        } else {
+            "تم تسجيل الهاتف لكن تعذر إرسال المفتاح للخادم"
+        }
+        return ok to msg
+    }
+
+    fun triggerServerFcmTestWakeSync(cfg: ServerConfig): Pair<Boolean, String> {
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || cfg.apiToken.isBlank()) {
+            return false to "أضف عنوان الخادم ورمز الوصول في تبويب الربط أولاً"
+        }
+        if (ServerConfig.isLoopbackUrl(targetUrl)) {
+            return false to "أدخل عنوان خادم المنزل على الشبكة (بدلاً من العنوان المحلي)"
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl)
+        val res = requestJsonSync(targetCfg, "/api/fcm/test", "POST", JSONObject())
+        val ok = res.optBoolean("ok", false)
+        val rawMsg = res.optString("message", "").ifBlank { res.optString("error", "") }.trim()
+        val delivered = res.optInt("delivered", 0)
+        val msg = when {
+            ok && delivered > 0 -> "تم إرسال إيقاظ مشفّر حقيقي إلى $delivered جهاز"
+            ok -> "تم إرسال الاختبار بنجاح"
+            rawMsg.any { it in '\u0600'..'\u06FF' } && rawMsg.length <= 100 -> rawMsg
+            else -> "تعذر الاتصال بخادم الإشعارات — تحقق من تشغيله والشبكة"
+        }
+        return ok to msg
     }
 
     fun requestJsonSync(cfg: ServerConfig, path: String, method: String = "GET", body: JSONObject? = null): JSONObject {

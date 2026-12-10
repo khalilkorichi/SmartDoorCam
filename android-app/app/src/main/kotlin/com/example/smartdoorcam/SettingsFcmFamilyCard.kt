@@ -90,6 +90,7 @@ internal fun SettingsFcmFamilyCard(
     var syncBusy by remember { mutableStateOf(false) }
     var selfTestBusy by remember { mutableStateOf(false) }
     var remoteTestBusy by remember { mutableStateOf(false) }
+    var relaySaveBusy by remember { mutableStateOf(false) }
     var relaySectionExpanded by remember { mutableStateOf(false) }
 
     // Isolated dialog state holders read ONLY inside DialogOverlayScope (0 card recompositions on dialog open/close!)
@@ -557,9 +558,11 @@ internal fun SettingsFcmFamilyCard(
                 ) {
                     Text(
                         text = if (fcmRelayUrl.isBlank()) {
-                            "عنوان وسيط الإشعارات (اختياري)"
+                            "الوسيط السحابي المستقل للإشعارات"
+                        } else if (fcmStatus.hasRelayToken) {
+                            "الوسيط السحابي المستقل • الرابط والرمز مضبوطان"
                         } else {
-                            "عنوان وسيط الإشعارات • مضبوط"
+                            "الوسيط السحابي المستقل • الرابط مضبوط"
                         },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -583,9 +586,30 @@ internal fun SettingsFcmFamilyCard(
                 ) {
                     RelayUrlEditorInner(
                         currentRelayUrl = fcmRelayUrl,
-                        onSave = { cleaned ->
-                            onSaveRelayUrl(cleaned)
-                            onToast(if (cleaned.isEmpty()) "تم اعتماد عنوان خادم المنزل الافتراضي" else "تم حفظ عنوان وسيط الإشعارات")
+                        hasSavedRelayToken = fcmStatus.hasRelayToken,
+                        busy = relaySaveBusy,
+                        onSave = { cleanedUrl, newTokenOpt, clearToken ->
+                            if (relaySaveBusy) return@RelayUrlEditorInner
+                            relaySaveBusy = true
+                            scope.launch {
+                                try {
+                                    onSaveRelayUrl(cleanedUrl)
+                                    if (clearToken || newTokenOpt.isNotEmpty()) {
+                                        FcmFamilyKeyManager.saveRelayToken(ctx, if (clearToken) "" else newTokenOpt)
+                                    }
+                                    onToast(
+                                        if (cleanedUrl.isEmpty() && clearToken) {
+                                            "تم مسح إعدادات الوسيط السحابي"
+                                        } else {
+                                            "تم حفظ إعدادات الوسيط السحابي بأمان"
+                                        }
+                                    )
+                                } catch (_: Exception) {
+                                    onToast("تعذر حفظ إعدادات الوسيط السحابي")
+                                } finally {
+                                    relaySaveBusy = false
+                                }
+                            }
                         },
                         onToast = onToast
                     )
@@ -682,7 +706,7 @@ internal fun SettingsFcmFamilyCard(
             Icon(AppIcons.Zap, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(7.dp))
             Text(
-                text = if (remoteTestBusy) "جاري إرسال الإيقاظ لجميع الهواتف..." else "اختبار إيقاظ حقيقي لجميع الهواتف عبر الخادم",
+                text = if (remoteTestBusy) "جاري إرسال الإيقاظ لجميع الهواتف..." else "اختبار إيقاظ حقيقي لجميع هواتف العائلة",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -738,13 +762,12 @@ internal fun SettingsFcmFamilyCard(
         }
 
         if (showShareDialogState.value) {
-            val exportRelay = fcmRelayUrl.ifBlank { cfg.serverUrl }
-                .trim()
-                .trimEnd('/')
+            val exportRelay = cfg.effectiveFcmRelayUrl()
                 .takeIf { it.isNotBlank() && !ServerConfig.isLoopbackUrl(it) }
                 .orEmpty()
             FcmShareFamilyKeyDialog(
                 relayUrl = exportRelay,
+                includeRelayToken = cfg.usesDedicatedFcmRelay(),
                 onDismiss = { showShareDialogState.value = false },
                 onToast = onToast
             )
@@ -826,11 +849,16 @@ private fun DeviceRoleOption(
 @Composable
 private fun RelayUrlEditorInner(
     currentRelayUrl: String,
-    onSave: (String) -> Unit,
+    hasSavedRelayToken: Boolean,
+    busy: Boolean,
+    onSave: (cleanedUrl: String, newToken: String, clearToken: Boolean) -> Unit,
     onToast: (String) -> Unit
 ) {
     val p = LocalAppPalette.current
-    var draft by remember(currentRelayUrl) { mutableStateOf(currentRelayUrl) }
+    var draftUrl by remember(currentRelayUrl) { mutableStateOf(currentRelayUrl) }
+    var draftToken by remember { mutableStateOf("") }
+    var showToken by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -839,10 +867,29 @@ private fun RelayUrlEditorInner(
     ) {
         HorizontalDivider(color = p.border.copy(alpha = 0.5f))
         OutlinedTextField(
-            value = draft,
-            onValueChange = { draft = it },
-            label = { Text("رابط وسيط الإشعارات", fontSize = 12.sp) },
-            placeholder = { Text("يُترك فارغاً لاستخدام عنوان خادم المنزل", fontSize = 11.5.sp) },
+            value = draftUrl,
+            onValueChange = { draftUrl = it },
+            label = { Text("رابط الوسيط السحابي الآمن", fontSize = 12.sp) },
+            placeholder = { Text("https://smartdoorcam-fcm-relay.<account>.workers.dev", fontSize = 11.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = draftToken,
+            onValueChange = { draftToken = it },
+            label = {
+                Text(
+                    if (hasSavedRelayToken) "رمز الوصول (محفوظ ومشفّر — اتركه فارغاً للإبقاء)" else "رمز وصول الوسيط السحابي",
+                    fontSize = 11.5.sp
+                )
+            },
+            visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { showToken = !showToken }) {
+                    Text(if (showToken) "إخفاء" else "إظهار", fontSize = 11.sp)
+                }
+            },
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
@@ -853,37 +900,55 @@ private fun RelayUrlEditorInner(
         ) {
             Button(
                 onClick = {
-                    val trimmed = draft.trim().trimEnd('/')
-                    if (trimmed.isNotEmpty() && ServerConfig.isLoopbackUrl(trimmed)) {
-                        onToast("لا يمكن استخدام 127.0.0.1 على الهاتف — أدخل عنوان خادم المنزل على الشبكة أو اتركه فارغاً")
+                    val trimmedUrl = draftUrl.trim().trimEnd('/')
+                    if (trimmedUrl.isNotEmpty() && ServerConfig.isLoopbackUrl(trimmedUrl)) {
+                        onToast("لا يمكن استخدام العنوان المحلي على الهاتف — أدخل رابط الوسيط السحابي أو اتركه فارغاً")
                         return@Button
                     }
-                    if (trimmed.isNotEmpty() && !SecurityCrypto.isAllowedServerUrl(trimmed)) {
-                        onToast("أدخل رابطاً آمناً صالحاً (أو عنوان شبكة منزلية)، أو اتركه فارغاً")
+                    if (trimmedUrl.isNotEmpty() && !SecurityCrypto.isAllowedServerUrl(trimmedUrl)) {
+                        onToast("أدخل رابطاً آمناً صالحاً يبدأ بـ https، أو اتركه فارغاً")
                         return@Button
                     }
-                    onSave(trimmed)
+                    val trimmedTok = draftToken.trim()
+                    if (trimmedTok.isNotEmpty() && trimmedTok.length < 16) {
+                        onToast("رمز الوصول قصير جداً (يجب أن لا يقل عن 16 خانة)")
+                        return@Button
+                    }
+                    draftToken = ""
+                    onSave(trimmedUrl, trimmedTok, false)
                 },
+                enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = p.activePill,
-                    contentColor = p.activePillText
+                    contentColor = p.activePillText,
+                    disabledContainerColor = p.activePill,
+                    disabledContentColor = p.activePillText
                 ),
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp)
+                    .height(48.dp)
+                    .rtlButtonShimmer(busy = busy, shape = RoundedCornerShape(12.dp))
             ) {
-                Text("حفظ العنوان", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(if (busy) "جاري الحفظ..." else "حفظ إعدادات الوسيط", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
-            if (draft.isNotBlank() || currentRelayUrl.isNotBlank()) {
+            if (draftUrl.isNotBlank() || currentRelayUrl.isNotBlank() || hasSavedRelayToken) {
                 OutlinedButton(
                     onClick = {
-                        draft = ""
-                        onSave("")
+                        draftUrl = ""
+                        draftToken = ""
+                        onSave("", "", true)
                     },
+                    enabled = !busy,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, p.borderStrong),
-                    modifier = Modifier.height(44.dp)
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = p.surface2,
+                        contentColor = p.textMain,
+                        disabledContainerColor = p.surface2,
+                        disabledContentColor = p.textMain
+                    ),
+                    modifier = Modifier.height(48.dp)
                 ) {
                     Text("مسح", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
                 }
@@ -896,6 +961,7 @@ private fun RelayUrlEditorInner(
 @Composable
 private fun FcmShareFamilyKeyDialog(
     relayUrl: String,
+    includeRelayToken: Boolean,
     onDismiss: () -> Unit,
     onToast: (String) -> Unit
 ) {
@@ -931,7 +997,8 @@ private fun FcmShareFamilyKeyDialog(
                     val res = FcmFamilyKeyManager.exportFamilyKeyWithPin(
                         context = ctx,
                         pin = cleanPin,
-                        relayUrl = relayUrl
+                        relayUrl = relayUrl,
+                        includeRelayToken = includeRelayToken
                     )
                     res.onSuccess { encoded ->
                         val copied = copySensitiveToClipboard(ctx, "SmartDoorCam Family Key", encoded)

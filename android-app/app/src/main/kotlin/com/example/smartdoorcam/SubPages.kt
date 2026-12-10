@@ -8869,7 +8869,12 @@ internal fun SettingsPage(
                                 deviceRole = role
                                 val nextCfg = buildCurrentCfg().copy(deviceRole = role.wireValue)
                                 onSaveLocal(nextCfg, true)
-                                if (nextCfg.fcmEnabled && nextCfg.effectiveFcmRelayUrl().isNotBlank() && nextCfg.apiToken.isNotBlank()) {
+                                val hasAuth = if (nextCfg.usesDedicatedFcmRelay()) {
+                                    FcmFamilyKeyManager.status.value.hasRelayToken
+                                } else {
+                                    nextCfg.apiToken.isNotBlank()
+                                }
+                                if (nextCfg.fcmEnabled && hasAuth && nextCfg.effectiveFcmRelayUrl().isNotBlank() && !ServerConfig.isLoopbackUrl(nextCfg.effectiveFcmRelayUrl())) {
                                     scope.launch { FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg) }
                                 }
                             },
@@ -8877,7 +8882,12 @@ internal fun SettingsPage(
                                 fcmEnabled = enabled
                                 val nextCfg = buildCurrentCfg().copy(fcmEnabled = enabled)
                                 onSaveLocal(nextCfg, true)
-                                if (nextCfg.effectiveFcmRelayUrl().isNotBlank() && nextCfg.apiToken.isNotBlank()) {
+                                val hasAuth = if (nextCfg.usesDedicatedFcmRelay()) {
+                                    FcmFamilyKeyManager.status.value.hasRelayToken
+                                } else {
+                                    nextCfg.apiToken.isNotBlank()
+                                }
+                                if (hasAuth && nextCfg.effectiveFcmRelayUrl().isNotBlank() && !ServerConfig.isLoopbackUrl(nextCfg.effectiveFcmRelayUrl())) {
                                     scope.launch {
                                         if (enabled) {
                                             FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg)

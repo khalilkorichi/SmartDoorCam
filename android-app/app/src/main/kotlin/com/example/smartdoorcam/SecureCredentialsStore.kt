@@ -73,6 +73,7 @@ object SecureCredentialsStore {
     private const val KEY_LAN_TLS_PINS = "enc_lan_tls_pins_v1"
     private const val KEY_FCM_E2EE_SECRET = "enc_fcm_e2ee_secret_v1"
     private const val KEY_FCM_DEVICE_TOKEN = "enc_fcm_device_token_v1"
+    private const val KEY_FCM_RELAY_TOKEN = "enc_fcm_relay_token_v1"
 
     private const val PREFIX_V2 = "SDC2:"
     private const val PREFIX_V1 = "SDC1:"
@@ -102,6 +103,8 @@ object SecureCredentialsStore {
 
     @Volatile
     private var cachedFcmToken: String? = null
+    @Volatile
+    private var cachedFcmRelayToken: String? = null
 
     fun peekCachedCredentials(): TuyaCredentials? = cachedCreds
 
@@ -371,6 +374,38 @@ object SecureCredentialsStore {
             val enc = sp.getString(KEY_FCM_DEVICE_TOKEN, null)
             val dec = if (!enc.isNullOrBlank()) decryptWithKeystore(enc).orEmpty() else ""
             cachedFcmToken = dec
+            return dec
+        }
+    }
+
+    /** Hardware-backed Keystore storage for the standalone Cloudflare Worker / relay Bearer token (independent of Rust). */
+    fun saveFcmRelayToken(context: Context, token: String) {
+        synchronized(fcmTokenLock) {
+            val clean = token.trim()
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            if (clean.isEmpty()) {
+                cachedFcmRelayToken = ""
+                sp.edit().remove(KEY_FCM_RELAY_TOKEN).apply()
+            } else {
+                val enc = encryptWithKeystore(clean)
+                cachedFcmRelayToken = clean
+                sp.edit().putString(KEY_FCM_RELAY_TOKEN, enc).apply()
+            }
+        }
+    }
+
+    fun loadFcmRelayToken(context: Context): String {
+        cachedFcmRelayToken?.let { return it }
+        synchronized(fcmTokenLock) {
+            cachedFcmRelayToken?.let { return it }
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            val enc = sp.getString(KEY_FCM_RELAY_TOKEN, null)
+            if (enc.isNullOrBlank()) {
+                cachedFcmRelayToken = ""
+                return ""
+            }
+            val dec = decryptWithKeystore(enc) ?: return ""
+            cachedFcmRelayToken = dec
             return dec
         }
     }

@@ -1,0 +1,10 @@
+{
+  "name": "smartdoorcam-cloudflare-fcm-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-Knowledge E2EE Firebase FCM HTTP v1 relay for SmartDoorCam (100% independent of Rust/PC, 24/7 Cloudflare Workers Free Tier)",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs"
+  }
+}

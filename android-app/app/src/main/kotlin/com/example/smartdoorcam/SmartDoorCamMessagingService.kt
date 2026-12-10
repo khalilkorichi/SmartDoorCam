@@ -28,7 +28,9 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
             FcmFamilyKeyManager.persistNewTokenSync(appCtx, token)
             val cfg = AppPrefs.load(appCtx)
             if (!cfg.fcmEnabled) return
-            if (cfg.effectiveFcmRelayUrl().isBlank() || cfg.apiToken.isBlank()) return
+            val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+            val (targetUrl, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+            if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl) || authTok.isBlank()) return
             val (ok, _) = FcmFamilyKeyManager.syncRegistrationBlocking(
                 context = appCtx,
                 cfg = cfg,

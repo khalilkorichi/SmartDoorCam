@@ -648,7 +648,7 @@ class AlertMonitorService : Service() {
         alarmPayload: TuyaAlarmPayload? = null
     ): Boolean {
         // Single authoritative dedup + incoming call orchestration lives in DoorbellCallCoordinator!
-        return DoorbellCallCoordinator.startRealDoorbellCall(
+        val started = DoorbellCallCoordinator.startRealDoorbellCall(
             ctx = applicationContext,
             cfg = cfg,
             creds = creds,
@@ -659,6 +659,17 @@ class AlertMonitorService : Service() {
             alarmPayload = alarmPayload,
             onServiceBannerChanged = { banner -> updateServiceBanner(cfg, banner) }
         )
+        if (started && source != DoorbellTriggerSource.FCM_WAKE) {
+            // 100% Rust/PC-independent Zero-Knowledge wake fan-out from PRIMARY phone to standalone relay
+            FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                context = applicationContext,
+                cfg = cfg,
+                eventKind = FcmWakeEventKind.RING,
+                eventId = eventId,
+                timestampMs = eventTimestampMs
+            )
+        }
+        return started
     }
 
     private sealed class InstantMotionResult {
@@ -684,6 +695,19 @@ class AlertMonitorService : Service() {
         }
         if (!allowMotion) return
 
+        // Fan out an opaque Zero-Knowledge SDCM1 motion wake from PRIMARY phone to other family phones
+        // ONLY when motion alerts are enabled and people/vehicles-only filtering isn't suppressing raw shadows
+        // (when people/vehicles-only is on, fan-out fires below only after real person/vehicle confirmation).
+        if (cfg.notifyMotionAndSecurity && !cfg.backgroundHeadlessPeopleVehiclesOnly) {
+            FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                context = applicationContext,
+                cfg = cfg,
+                eventKind = FcmWakeEventKind.MOTION,
+                eventId = "mot_$normTs",
+                timestampMs = normTs
+            )
+        }
+
         // Respect foreground Live View: avoid duplicate alerts, redundant snapshots, and FaceAiEngine.lock contention!
         if (TuyaWebRtcMqttManager.hasActiveSession() || HeadlessBurstCoordinator.isForegroundLiveActive()) {
             return
@@ -705,7 +729,18 @@ class AlertMonitorService : Service() {
         if (instantSnap != null) {
             val isCell = NetworkStateMonitor.currentKind(applicationContext) == NetworkKind.CELLULAR
             when (val instantRes = handleInstantMotionSnapshot(cfg, instantSnap, isCellular = isCell)) {
-                InstantMotionResult.HandledDone -> return
+                InstantMotionResult.HandledDone -> {
+                    if (cfg.notifyMotionAndSecurity && cfg.backgroundHeadlessPeopleVehiclesOnly) {
+                        FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                            context = applicationContext,
+                            cfg = cfg,
+                            eventKind = FcmWakeEventKind.MOTION,
+                            eventId = "mot_$normTs",
+                            timestampMs = normTs
+                        )
+                    }
+                    return
+                }
                 is InstantMotionResult.SavedNeedsOptionalBurst -> {
                     // Exact-moment photo is already preserved in Events; on metered 4G/5G daytime motion skip expensive
                     // WebRTC follow-up burst to preserve mobile data budget, while allowing Wi-Fi & Night-IR follow-up checks!

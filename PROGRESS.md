@@ -1372,7 +1372,17 @@
 - **Root Causes Resolved from Live Multi-Device Testing:**
   1. Upgraded running PC desktop server `D:\كميرا\smart-door-cam.exe` from stale `12/7/2026` build to fresh FCM HTTP v1 release build (`project=smartdoorcam-a27d6`, `/api/fcm/*` live on port `8787`).
   2. Prevented default `http://127.0.0.1:8787` loopback URLs from being bundled into `SDCK1:` key exports or overriding LAN `serverUrl` in `ServerConfig.effectiveFcmRelayUrl()`.
-  3. Made `PRIMARY` phone's **«مزامنة التسجيل»** button automatically push the Keystore family E2EE key (`POST /api/fcm/key`) over authenticated TLS alongside device token registration, and added a 1-tap **«اختبار إيقاظ حقيقي لجميع الهواتف عبر الخادم»** (`POST /api/fcm/test`) button in `SettingsFcmFamilyCard.kt`.
+  3. Made `PRIMARY` phone's **«مزامنة التسجيل»** button automatically push the Keystore family E2EE key (`POST /api/fcm/key`) over authenticated TLS alongside device token registration, and added a 1-tap **«اختبار إيقاظ حقيقي لجميع الهواتف عبر الخادم»** (`POST /api/fcm/test`) button in `SettingsFcmFamilyCard.kt`. Published at `https://github.com/khalilkorichi/SmartDoorCam/releases/tag/v3.37.1`.
+
+## Release `v3.38.0` (Build 50) — 100% Rust/PC-Independent Cloudflare Worker Zero-Knowledge FCM Relay
+- **Zero-Knowledge Cloudflare Worker (`cloudflare-fcm-relay/`):**
+  - Pure Web Crypto ES Module Worker (`src/worker.js`) running 24/7 on Cloudflare Workers Free Tier (`$0/mo`), 100% independent of Rust & PC:
+    - Mode A (`POST /api/fcm/wake`): PRIMARY phone encrypts `SDCM1:` locally inside Android Keystore and sends ONLY opaque `{"sdcm":"SDCM1:...","exclude_token":"..."}` — **even Cloudflare never sees names, photos, URLs, or event types**.
+    - Mode B (`scheduled` Cron fallback): Optional 1-min Tuya shadow check (official Tuya endpoint allowlist, isolate-memory OAuth token with `code=1010` refresh, zero media fetch) for 24/7 delivery even if PRIMARY phone & PC are off.
+    - Per-device KV keys (`fcm_dev_v1:<sha256>`), `SDCW1:` AES-256-GCM KV family-key sealing (CRLF-safe), cached RSA PKCS#8 service account, `redirect: "error"`, constant-time Bearer auth, `401` OAuth retry, `UNREGISTERED`-only pruning, rate limiting, and `7 / 7` automated Node tests (`node --test`).
+- **Standalone Android Relay Integration:**
+  - Keystore-sealed `fcmRelayToken` (`SecureCredentialsStore`), strict cross-host token isolation (`ServerConfig.usesDedicatedFcmRelay` + `DoorApiClient.resolveRelayTarget`), `instanceFollowRedirects = false`, `onNewToken` standalone rotation, bounded `ThreadPoolExecutor` + `PARTIAL_WAKE_LOCK` PRIMARY wake fan-out (`AlertMonitorService`), PIN-encrypted `SDCK1:` 1-paste family onboarding (key + Cloudflare URL + token), and automated PowerShell deploy script (`scripts/deploy_cloudflare_fcm_relay.ps1`).
+  - Independent Adversarial Review (`cbcca6b0`) resolved 100% (`5` Critical, `8` Important, `5` Minor).
 - **Included Commits since `v3.36.0` (`76296c5`):**
   - `2f07c80`: Android Zero-Knowledge E2EE FCM wake engine (`FcmPrivacyEngine`), Keystore family key manager (`FcmFamilyKeyManager`), non-exported Data-Only `SmartDoorCamMessagingService`, and 4-phone `MultiDeviceRolePolicy`.
   - `3752d79`: Pure-Rust FCM HTTP v1 broadcaster (`rust-app/src/fcm.rs`), `--fcm-relay-only` / `--no-default-features` headless 24/7 mode, authenticated `/api/fcm/*` endpoints, and `FCM_SETUP_GUIDE.md`.

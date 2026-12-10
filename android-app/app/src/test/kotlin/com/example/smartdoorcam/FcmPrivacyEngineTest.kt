@@ -212,7 +212,8 @@ class FcmPrivacyEngineTest {
         val bundle = FcmPrivacyEngine.exportFamilyKeyPinBundle(
             secretKey32 = secretKey,
             pin = "482910",
-            relayUrl = "https://192.168.1.50:8787"
+            relayUrl = "https://smartdoorcam-fcm-relay.example.workers.dev",
+            relayToken = "cf_relay_secret_token_0123456789abcdef"
         )
         assertTrue(bundle.startsWith("SDCK1:"))
 
@@ -221,11 +222,25 @@ class FcmPrivacyEngineTest {
         val decoded = FcmPrivacyEngine.importFamilyKeyPinBundle(wrapped, pin = "٤٨٢٩١٠")
         assertNotNull(decoded)
         assertArrayEquals(secretKey, decoded!!.keyBytes)
-        assertEquals("https://192.168.1.50:8787", decoded.relayUrl)
+        assertEquals("https://smartdoorcam-fcm-relay.example.workers.dev", decoded.relayUrl)
+        assertEquals("cf_relay_secret_token_0123456789abcdef", decoded.relayToken)
         decoded.wipe()
 
         // Wrong PIN must fail cleanly
         assertNull(FcmPrivacyEngine.importFamilyKeyPinBundle(bundle, pin = "000000"))
+
+        // Legacy bundle without optional `"t"` relayToken must remain 100% backwards-compatible
+        val legacyBundle = FcmPrivacyEngine.exportFamilyKeyPinBundle(
+            secretKey32 = secretKey,
+            pin = "482910",
+            relayUrl = "https://192.168.1.50:8787"
+        )
+        val decodedLegacy = FcmPrivacyEngine.importFamilyKeyPinBundle(legacyBundle, pin = "482910")
+        assertNotNull(decodedLegacy)
+        assertArrayEquals(secretKey, decodedLegacy!!.keyBytes)
+        assertEquals("https://192.168.1.50:8787", decodedLegacy.relayUrl)
+        assertEquals("", decodedLegacy.relayToken)
+        decodedLegacy.wipe()
 
         // Token masking never exposes raw token
         assertEquals("eK9x...8a2Q", FcmPrivacyEngine.maskTokenForUi("eK9xABCDEF12345678908a2Q"))
@@ -250,11 +265,18 @@ class FcmPrivacyEngineTest {
 
         val validRelay = ServerConfig(
             serverUrl = "https://192.168.100.2:8787",
-            apiToken = "tok",
+            apiToken = "home_pc_secret_token",
             safeHoldToOpen = true,
             alertsEnabled = true,
             fcmRelayUrl = "https://relay.example.com/"
         )
         assertEquals("https://relay.example.com", validRelay.effectiveFcmRelayUrl())
+        assertTrue(validRelay.usesDedicatedFcmRelay())
+        // Dedicated Cloudflare relay MUST NOT fall back to Home PC apiToken!
+        assertEquals("https://relay.example.com" to "", DoorApiClient.resolveRelayTarget(validRelay, ""))
+        assertEquals("https://relay.example.com" to "cf_secret", DoorApiClient.resolveRelayTarget(validRelay, "cf_secret"))
+        // Home PC server fallback MUST NOT send Cloudflare relay token to Home PC!
+        assertFalse(poisoned.usesDedicatedFcmRelay())
+        assertEquals("https://192.168.100.2:8787" to "tok", DoorApiClient.resolveRelayTarget(poisoned, "cf_secret"))
     }
 }

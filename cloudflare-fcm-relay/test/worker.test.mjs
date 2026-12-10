@@ -1,0 +1,427 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import {
+  encryptWakePayloadWithIv,
+  encryptWakePayload,
+  validateOpaqueSdcmWire,
+  buildFcmV1RequestBody,
+  classifyFcmError,
+  validateWakeRequestObject,
+  sealFamilyKeyForKv,
+  unsealFamilyKeyFromKv,
+  upsertDeviceInList,
+  extractLatestTuyaShadowTrigger,
+  runOptionalTuyaShadowCron,
+  handleRequest,
+  resetIsolateCachesForTests,
+  keyFingerprintShort,
+  bytesToBase64,
+} from "../src/worker.js";
+
+function createMemoryKv() {
+  const store = new Map();
+  return {
+    store,
+    async get(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    async put(k, v) {
+      store.set(k, String(v));
+    },
+    async delete(k) {
+      store.delete(k);
+    },
+    async list({ prefix = "" } = {}) {
+      const keys = [];
+      for (const k of store.keys()) {
+        if (k.startsWith(prefix)) keys.push({ name: k });
+      }
+      return { keys, list_complete: true };
+    },
+  };
+}
+
+function generateTestServiceAccountJson(projectId = "smartdoorcam-test-123") {
+  const { privateKey } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  return JSON.stringify({
+    type: "service_account",
+    project_id: projectId,
+    client_email: `firebase-adminsdk@${projectId}.iam.gserviceaccount.com`,
+    token_uri: "https://oauth2.googleapis.com/token",
+    private_key: privateKey,
+  });
+}
+
+test("Cross-platform SDCM1 AES-256-GCM vector matches OpenSSL, Kotlin, and Rust byte-for-byte", async () => {
+  const key = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  const iv = Uint8Array.from({ length: 12 }, (_, i) => 0xa0 + i);
+  const wire = await encryptWakePayloadWithIv(
+    "ring",
+    1765324800000,
+    "evt_cross_001",
+    "relay",
+    key,
+    iv
+  );
+  const expected =
+    "SDCM1:oKGio6SlpqeoqaqrwvNLRMeEdiYaeIBR0/dJ6jD1nDssG0K+FmzjyGF87A0B4an43/6SXUlU+rvDQDp4esQft7/EzuV5xq/SsURkSpZg0YHCSjXTp1C+Zmv95t7r6PiR8MXUkj4=";
+  assert.equal(wire, expected);
+  assert.equal(validateOpaqueSdcmWire(wire), true);
+});
+
+test("FCM HTTP v1 payload is strictly Data-Only with ZERO notification block or PII", () => {
+  const body = buildFcmV1RequestBody(
+    "fcm_device_token_12345678901234567890",
+    "SDCM1:AAAAAAAAAAAAAAAA"
+  );
+  const raw = JSON.stringify(body);
+  assert.equal(raw.includes('"notification"'), false);
+  assert.equal(raw.includes('"title"'), false);
+  assert.equal(raw.includes('"body"'), false);
+  assert.equal(body.message.android.priority, "HIGH");
+  assert.equal(body.message.android.ttl, "45s");
+  assert.deepEqual(Object.keys(body.message.data), ["sdcm"]);
+});
+
+test("Zero-Knowledge /api/fcm/wake validator rejects PII, URLs, >=2048B, and non-SDCM1 payloads", async () => {
+  const key = Uint8Array.from({ length: 32 }, (_, i) => i + 7);
+  const validWire = await encryptWakePayload("ring", Date.now(), "e1", "relay", key);
+
+  assert.equal(validateWakeRequestObject({ sdcm: validWire }).ok, true);
+  assert.equal(validateWakeRequestObject({ sdcm: "PLAIN:hello" }).ok, false);
+  assert.equal(validateWakeRequestObject({ sdcm: validWire, name: "Ali" }).ok, false);
+  assert.equal(validateWakeRequestObject({ sdcm: validWire, snapshot_url: "https://x" }).ok, false);
+  assert.equal(validateWakeRequestObject({ sdcm: validWire, notification: { title: "hi" } }).ok, false);
+  assert.equal(validateWakeRequestObject({ sdcm: `SDCM1:${"A".repeat(2042)}` }).ok, false); // exact 2048B rejected
+});
+
+test("KV family key sealing trims CRLF token differences and rejects tampered blobs or wrong token", async () => {
+  const key = Uint8Array.from({ length: 32 }, (_, i) => 0x20 + i);
+  const token = "super-secret-relay-token-0123456789abcdef";
+  const sealed = await sealFamilyKeyForKv(key, token);
+  assert.ok(sealed.startsWith("SDCW1:"));
+
+  // Must succeed even if env secret accidentally carried trailing CRLF
+  const unsealedCrlf = await unsealFamilyKeyFromKv(sealed, `${token}\r\n`);
+  assert.deepEqual(unsealedCrlf, key);
+  assert.equal(await unsealFamilyKeyFromKv(sealed, "wrong-token-0123456789abcdef"), null);
+});
+
+test("Device cap of 4 evicts oldest non-primary first and pruning only removes UNREGISTERED", () => {
+  let list = [];
+  list = upsertDeviceInList(list, "tok_primary_0000000000000000001", "primary", "Main", 100);
+  list = upsertDeviceInList(list, "tok_fam_a_000000000000000000002", "family_member", "Mom", 101);
+  list = upsertDeviceInList(list, "tok_fam_b_000000000000000000003", "family_member", "Dad", 102);
+  list = upsertDeviceInList(list, "tok_fam_c_000000000000000000004", "family_member", "Sis", 103);
+  list = upsertDeviceInList(list, "tok_fam_d_000000000000000000005", "family_member", "Bro", 104);
+  assert.equal(list.length, 4);
+  assert.ok(list.some((d) => d.token === "tok_primary_0000000000000000001"));
+  assert.ok(!list.some((d) => d.token === "tok_fam_a_000000000000000000002"));
+
+  assert.equal(
+    classifyFcmError(
+      404,
+      JSON.stringify({ error: { details: [{ errorCode: "UNREGISTERED" }] } })
+    ).shouldPrune,
+    true
+  );
+  assert.equal(
+    classifyFcmError(404, JSON.stringify({ error: { status: "NOT_FOUND" } })).shouldPrune,
+    false
+  );
+  assert.equal(classifyFcmError(503, "{}").shouldPrune, false);
+});
+
+test("End-to-end HTTP routes enforce auth, per-device KV, CRLF token safety, /test, /unregister, /wake, 401 retry & rate limits", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  const relayToken = "relay-auth-secret-256-bit-abcdef0123456789";
+  const saJson = generateTestServiceAccountJson("smartdoorcam-cf-test");
+  // Deliberately include trailing \r\n in env secret to prove C2 resilience!
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: `${relayToken}\r\n`,
+    FIREBASE_SERVICE_ACCOUNT_JSON: saJson,
+  };
+
+  // 0. Health probe requires no auth and leaks no secrets
+  const rHealth = await handleRequest(new Request("https://relay.example.workers.dev/health"), env);
+  assert.equal(rHealth.status, 200);
+  const healthJson = await rHealth.json();
+  assert.equal(healthJson.zero_knowledge, true);
+  assert.equal("project_id" in healthJson, false);
+
+  // 1. Unauthenticated request must fail with 401
+  const rUnauth = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/status"),
+    env
+  );
+  assert.equal(rUnauth.status, 401);
+
+  const authHeaders = {
+    authorization: `Bearer ${relayToken}`,
+    "content-type": "application/json",
+  };
+
+  // 2. Register 3 devices into separate per-device KV keys
+  const tokPrimary = "fcm_token_primary_device_1234567890";
+  const tokFamily = "fcm_token_family_device_1234567890";
+  const tokDead = "fcm_token_dead_device_1234567890123";
+  for (const [tok, role] of [
+    [tokPrimary, "primary"],
+    [tokFamily, "family_member"],
+    [tokDead, "family_member"],
+  ]) {
+    const res = await handleRequest(
+      new Request("https://relay.example.workers.dev/api/fcm/register", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ token: tok, role, label: role }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+  }
+  assert.equal(
+    Array.from(kv.store.keys()).filter((k) => k.startsWith("fcm_dev_v1:")).length,
+    3
+  );
+
+  // 3. Upload family key & verify fingerprint unseals cleanly even with CRLF RELAY_API_TOKEN
+  const famKey = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  const expectedFp = await keyFingerprintShort(famKey);
+  const rKey = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/key", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ key_b64: bytesToBase64(famKey) }),
+    }),
+    env
+  );
+  assert.equal(rKey.status, 200);
+  assert.equal((await rKey.json()).key_fingerprint, expectedFp);
+
+  const rStat = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/status", {
+      headers: authHeaders,
+    }),
+    env
+  );
+  const statJson = await rStat.json();
+  assert.equal(statJson.configured, true);
+  assert.equal(statJson.family_key_ready, true);
+  assert.equal(statJson.key_fingerprint, expectedFp);
+  assert.equal(statJson.device_count, 3);
+
+  // 4. Zero-Knowledge /api/fcm/wake excludes primary, retries once on 401, prunes UNREGISTERED dead token
+  let oauthCalls = 0;
+  let firstFcmAttempt = true;
+  const sentTargets = [];
+  const mockFetch = async (url, opts) => {
+    if (String(url).includes("oauth2.googleapis.com")) {
+      oauthCalls++;
+      return new Response(
+        JSON.stringify({ access_token: `ya29.mock_${oauthCalls}`, expires_in: 3600 }),
+        { status: 200 }
+      );
+    }
+    const payload = JSON.parse(opts.body);
+    assert.equal("notification" in payload.message, false);
+    assert.ok(payload.message.data.sdcm.startsWith("SDCM1:"));
+    const target = payload.message.token;
+    sentTargets.push(target);
+
+    if (target === tokFamily && firstFcmAttempt) {
+      firstFcmAttempt = false;
+      return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), {
+        status: 401,
+      });
+    }
+    if (target === tokDead) {
+      return new Response(
+        JSON.stringify({ error: { details: [{ errorCode: "UNREGISTERED" }] } }),
+        { status: 404 }
+      );
+    }
+    return new Response(JSON.stringify({ name: "projects/test/messages/1" }), { status: 200 });
+  };
+
+  const wire = await encryptWakePayload("ring", Date.now(), "evt_live_1", "relay", famKey);
+  const rWake = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/wake", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ sdcm: wire, exclude_token: tokPrimary }),
+    }),
+    env,
+    mockFetch
+  );
+  assert.equal(rWake.status, 200);
+  const wakeSummary = await rWake.json();
+  assert.equal(wakeSummary.attempted, 2);
+  assert.equal(wakeSummary.delivered, 1);
+  assert.equal(wakeSummary.pruned, 1);
+  assert.equal(oauthCalls, 2);
+  assert.ok(!sentTargets.includes(tokPrimary));
+
+  // 5. /api/fcm/test sends to all 2 remaining devices & rate-limits on 4th call within 60s
+  for (let i = 0; i < 3; i++) {
+    const rTest = await handleRequest(
+      new Request("https://relay.example.workers.dev/api/fcm/test", {
+        method: "POST",
+        headers: authHeaders,
+      }),
+      env,
+      mockFetch
+    );
+    assert.equal(rTest.status, 200);
+    assert.equal((await rTest.json()).delivered, 2);
+  }
+  const rTestLimited = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/test", {
+      method: "POST",
+      headers: authHeaders,
+    }),
+    env,
+    mockFetch
+  );
+  assert.equal(rTestLimited.status, 429);
+
+  // 6. /api/fcm/unregister removes family token; /wake with exclude_token=tokPrimary returns clean 200 skipped_self_only
+  const rUnreg = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/unregister", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ token: tokFamily }),
+    }),
+    env
+  );
+  assert.equal(rUnreg.status, 200);
+  assert.equal((await rUnreg.json()).removed, true);
+
+  const rWakeSelfOnly = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/wake", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ sdcm: wire, exclude_token: tokPrimary }),
+    }),
+    env,
+    mockFetch
+  );
+  assert.equal(rWakeSelfOnly.status, 200);
+  assert.equal((await rWakeSelfOnly.json()).skipped_self_only, true);
+});
+
+test("Optional Tuya shadow cron seeds watermark, handles HTTP 200 code=1010 token refresh, never stores token in KV, and broadcasts SDCM1", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  const famKey = Uint8Array.from({ length: 32 }, (_, i) => i + 3);
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: "cron-relay-token-0123456789abcdef",
+    FIREBASE_SERVICE_ACCOUNT_JSON: generateTestServiceAccountJson("smartdoorcam-cron"),
+    FAMILY_E2EE_KEY_B64: bytesToBase64(famKey),
+    TUYA_ENDPOINT: "https://openapi.tuyaeu.com",
+    TUYA_ACCESS_ID: "test_access_id",
+    TUYA_ACCESS_SECRET: "test_access_secret",
+    TUYA_DEVICE_ID: "dev123456",
+  };
+
+  // Register one family phone
+  await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/register", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${env.RELAY_API_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        token: "fcm_token_cron_target_1234567890",
+        role: "family_member",
+        label: "Phone",
+      }),
+    }),
+    env
+  );
+
+  const baseTs = Date.now() - 10_000;
+  let shadowTs = baseTs;
+  let tuyaTokenCalls = 0;
+  let simulateExpiredOnce = false;
+  let fcmPushes = 0;
+
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/v1.0/token")) {
+      tuyaTokenCalls++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: { access_token: `tuya_tok_${tuyaTokenCalls}`, expire_time: 7200 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("/shadow/properties")) {
+      if (simulateExpiredOnce) {
+        simulateExpiredOnce = false;
+        return new Response(JSON.stringify({ success: false, code: 1010, msg: "token invalid" }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: { properties: [{ code: "doorbell_pic", time: shadowTs }] },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("oauth2.googleapis.com")) {
+      return new Response(JSON.stringify({ access_token: "ya29.cron", expires_in: 3600 }), {
+        status: 200,
+      });
+    }
+    if (s.includes("fcm.googleapis.com")) {
+      fcmPushes++;
+      return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${s}`);
+  };
+
+  // Run 1: seeds watermark without firing historical ring
+  const run1 = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(run1.ran, true);
+  assert.equal(run1.triggered, false);
+  assert.equal(fcmPushes, 0);
+
+  // Confirm Tuya access_token is NEVER stored in KV
+  for (const val of kv.store.values()) {
+    assert.equal(val.includes("tuya_tok_"), false);
+  }
+
+  // Run 2: simulate Tuya code=1010 token expiration + fresh ring -> refreshes token & sends FCM wake!
+  simulateExpiredOnce = true;
+  shadowTs = Date.now() - 2_000;
+  const run2 = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(run2.ran, true);
+  assert.equal(run2.triggered, true);
+  assert.equal(tuyaTokenCalls, 2);
+  assert.equal(fcmPushes, 1);
+
+  // Official trigger helper check
+  const trigger = extractLatestTuyaShadowTrigger({
+    result: {
+      properties: [
+        { code: "motion_switch", time: 1765324000000 },
+        { code: "doorbell_pic", time: 1765324800000 },
+      ],
+    },
+  });
+  assert.deepEqual(trigger, { ev: "ring", tsMs: 1765324800000 });
+});

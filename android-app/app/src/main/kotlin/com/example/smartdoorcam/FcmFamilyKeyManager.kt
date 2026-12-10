@@ -2,6 +2,7 @@ package com.example.smartdoorcam
 
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.runtime.Immutable
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
@@ -10,7 +11,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
@@ -19,6 +23,7 @@ data class FcmKeyStatusSnapshot(
     val fcmConfiguredInBuild: Boolean = BuildConfig.FCM_CONFIGURED,
     val firebaseReady: Boolean = false,
     val hasFamilyKey: Boolean = false,
+    val hasRelayToken: Boolean = false,
     val keyFingerprint: String = "",
     val maskedToken: String = "",
     val lastSyncOk: Boolean? = null,
@@ -38,6 +43,18 @@ object FcmFamilyKeyManager {
     private val _status = MutableStateFlow(FcmKeyStatusSnapshot())
     val status: StateFlow<FcmKeyStatusSnapshot> = _status.asStateFlow()
 
+    private val fanoutExecutor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(
+            1,
+            2,
+            30L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(8),
+            { r -> Thread(r, "SmartDoorFcmFanout").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+
     fun isFirebaseReady(context: Context): Boolean = runCatching {
         FirebaseApp.getApps(context.applicationContext).isNotEmpty()
     }.getOrDefault(false)
@@ -51,17 +68,26 @@ object FcmFamilyKeyManager {
         val fp = FcmPrivacyEngine.keyFingerprintShort(rawKey)
         rawKey?.fill(0)
         val token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
+        val hasRelayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx).isNotBlank()
         val cur = _status.value
         val next = cur.copy(
             hydrated = true,
             fcmConfiguredInBuild = BuildConfig.FCM_CONFIGURED,
             firebaseReady = firebaseReady,
             hasFamilyKey = hasKey,
+            hasRelayToken = hasRelayTok,
             keyFingerprint = fp,
             maskedToken = FcmPrivacyEngine.maskTokenForUi(token)
         )
         _status.value = next
         next
+    }
+
+    /** Saves or clears the standalone Cloudflare Worker / relay Bearer token inside Android Keystore. */
+    suspend fun saveRelayToken(context: Context, token: String): FcmKeyStatusSnapshot = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        SecureCredentialsStore.saveFcmRelayToken(appCtx, token)
+        refreshStatus(appCtx)
     }
 
     /** Generates a fresh 256-bit family E2EE secret key and seals it inside Android Keystore. */
@@ -80,17 +106,21 @@ object FcmFamilyKeyManager {
     suspend fun exportFamilyKeyWithPin(
         context: Context,
         pin: String,
-        relayUrl: String = ""
+        relayUrl: String = "",
+        includeRelayToken: Boolean = false
     ): Result<String> = withContext(Dispatchers.Default) {
         runCatching {
             val appCtx = context.applicationContext
             val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
                 ?: error("لا يوجد مفتاح عائلي محفوظ بعد — أنشئ مفتاحاً أولاً")
+            // Only embed standalone relay token when exporting the dedicated standalone relay URL (never leak across hosts!)
+            val relayToken = if (includeRelayToken) SecureCredentialsStore.loadFcmRelayToken(appCtx) else ""
             try {
                 FcmPrivacyEngine.exportFamilyKeyPinBundle(
                     secretKey32 = rawKey,
                     pin = pin,
-                    relayUrl = relayUrl
+                    relayUrl = relayUrl,
+                    relayToken = relayToken
                 )
             } finally {
                 rawKey.fill(0)
@@ -98,7 +128,7 @@ object FcmFamilyKeyManager {
         }
     }
 
-    /** Imports a PIN-protected `SDCK1:` family key bundle, seals it in Keystore, and returns optional relay URL. */
+    /** Imports a PIN-protected `SDCK1:` family key bundle, seals key + optional relay token in Keystore, and returns optional relay URL. */
     suspend fun importFamilyKeyWithPin(
         context: Context,
         encodedBundle: String,
@@ -110,6 +140,9 @@ object FcmFamilyKeyManager {
                 ?: error("تعذر فك الحزمة — تحقق من رمز الحماية أو نص المفتاح")
             try {
                 SecureCredentialsStore.saveFcmE2eeSecret(appCtx, decoded.keyBytes)
+                if (decoded.relayToken.isNotBlank()) {
+                    SecureCredentialsStore.saveFcmRelayToken(appCtx, decoded.relayToken)
+                }
                 val relay = decoded.relayUrl
                 refreshStatus(appCtx)
                 relay
@@ -169,14 +202,19 @@ object FcmFamilyKeyManager {
         syncFamilyKeyIfPrimary: Boolean = false
     ): Pair<Boolean, String> {
         val appCtx = context.applicationContext
-        val targetUrl = cfg.effectiveFcmRelayUrl()
-        if (targetUrl.isBlank() || cfg.apiToken.isBlank()) {
-            val msg = "أضف عنوان خادم المنزل ورمز الوصول في تبويب «الربط» أولاً"
+        val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+        val (targetUrl, effectiveAuth) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+        if (targetUrl.isBlank() || effectiveAuth.isBlank()) {
+            val msg = if (cfg.usesDedicatedFcmRelay()) {
+                "أضف رمز وصول الوسيط السحابي أولاً"
+            } else {
+                "أضف رابط الوسيط السحابي ورمز الوصول أولاً"
+            }
             updateSyncStateSync(appCtx, ok = false, message = msg)
             return false to msg
         }
         if (ServerConfig.isLoopbackUrl(targetUrl)) {
-            val msg = "أدخل عنوان خادم المنزل على الشبكة في تبويب «الربط» (بدلاً من 127.0.0.1)"
+            val msg = "أدخل رابط الوسيط السحابي (بدلاً من العنوان المحلي)"
             updateSyncStateSync(appCtx, ok = false, message = msg)
             return false to msg
         }
@@ -206,15 +244,20 @@ object FcmFamilyKeyManager {
             cfg = cfg,
             token = token,
             role = role,
-            label = label
+            label = label,
+            relayTokenOverride = relayTok
         )
         // When the PRIMARY phone explicitly syncs registration, automatically push the Keystore
-        // family E2EE key over authenticated TLS so the home server/relay shares the exact same key!
+        // family E2EE key over authenticated TLS so the relay/server shares the exact same key!
         if (ok && syncFamilyKeyIfPrimary && role == DeviceRole.PRIMARY) {
             val rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
             if (rawKey != null) {
                 try {
-                    val (keyOk, keyMsg) = DoorApiClient.uploadFcmFamilyKeySync(cfg, rawKey)
+                    val (keyOk, keyMsg) = DoorApiClient.uploadFcmFamilyKeySync(
+                        cfg = cfg,
+                        keyBytes32 = rawKey,
+                        relayTokenOverride = relayTok
+                    )
                     if (keyOk) {
                         msg = keyMsg
                     } else {
@@ -230,6 +273,71 @@ object FcmFamilyKeyManager {
         return ok to msg
     }
 
+    /**
+     * Fire-and-forget Zero-Knowledge wake broadcast initiated from the PRIMARY phone when it receives
+     * a real doorway event directly from Tuya (100% independent of Rust & PC):
+     * - Encrypts ONLY `{v,ev,ts,id,src}` locally inside Keystore into `SDCM1:...` (ZERO PII/names/photos/URLs).
+     * - Posts ONLY `{"sdcm":"SDCM1:...","exclude_token":"<self>"}` to the standalone Cloudflare Worker `/api/fcm/wake`.
+     */
+    fun broadcastZeroKnowledgeWakeAsync(
+        context: Context,
+        cfg: ServerConfig,
+        eventKind: FcmWakeEventKind,
+        eventId: String,
+        timestampMs: Long
+    ) {
+        if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return
+        val appCtx = context.applicationContext
+        val wakeLock = runCatching {
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SmartDoorCam:FcmFanout")?.apply {
+                setReferenceCounted(false)
+                acquire(10_000L)
+            }
+        }.getOrNull()
+        try {
+            fanoutExecutor.execute {
+                var rawKey: ByteArray? = null
+                try {
+                    val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+                    val (_, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+                    if (authTok.isBlank()) return@execute
+                    rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx) ?: return@execute
+                    val nowMs = System.currentTimeMillis()
+                    val safeTs = if (timestampMs > 0L && kotlin.math.abs(nowMs - timestampMs) < 60_000L) timestampMs else nowMs
+                    val safeId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64)
+                        .ifBlank { "p_${eventKind.wireValue}_$safeTs" }
+                    val wire = FcmPrivacyEngine.encryptWakePayload(
+                        payload = FcmWakePayload(
+                            version = FcmPrivacyEngine.PROTOCOL_VERSION,
+                            eventKind = eventKind,
+                            timestampMs = safeTs,
+                            eventId = safeId,
+                            source = "relay"
+                        ),
+                        secretKey32 = rawKey
+                    )
+                    val selfTok = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
+                    DoorApiClient.relayEncryptedWakeSync(
+                        cfg = cfg,
+                        wireSdcm = wire,
+                        excludeToken = selfTok,
+                        relayTokenOverride = relayTok
+                    )
+                } catch (_: Throwable) {
+                    // Best-effort fan-out; never disrupt primary phone's own alert or ring
+                } finally {
+                    rawKey?.fill(0)
+                    runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+        }
+    }
+
     /** Requests the active Firebase token (when Firebase is configured) and registers it with the relay/home server. */
     suspend fun syncRegistrationWithServer(
         context: Context,
@@ -240,17 +348,19 @@ object FcmFamilyKeyManager {
         syncRegistrationBlocking(context, cfg, tokenOverride, syncFamilyKeyIfPrimary)
     }
 
-    /** Triggers a genuine encrypted E2EE wake broadcast from the home server / relay to all registered phones. */
+    /** Triggers a genuine encrypted E2EE wake broadcast from the standalone relay / server to all registered phones. */
     suspend fun sendRemoteServerTestWake(
         context: Context,
         cfg: ServerConfig
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val res = DoorApiClient.triggerServerFcmTestWakeSync(cfg)
-        updateSyncStateSync(context.applicationContext, ok = res.first, message = res.second)
+        val appCtx = context.applicationContext
+        val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+        val res = DoorApiClient.triggerServerFcmTestWakeSync(cfg, relayTokenOverride = relayTok)
+        updateSyncStateSync(appCtx, ok = res.first, message = res.second)
         res
     }
 
-    /** Unregisters the stored FCM device token from the relay/home server when user disables encrypted family push. */
+    /** Unregisters the stored FCM device token from the relay/server when user disables encrypted family push. */
     suspend fun unregisterFromServer(
         context: Context,
         cfg: ServerConfig
@@ -258,9 +368,10 @@ object FcmFamilyKeyManager {
         val appCtx = context.applicationContext
         val token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
         if (token.isBlank()) return@withContext false
-        val ok = DoorApiClient.unregisterFcmTokenSync(cfg, token)
+        val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+        val ok = DoorApiClient.unregisterFcmTokenSync(cfg, token, relayTokenOverride = relayTok)
         if (ok) {
-            updateSyncStateSync(appCtx, ok = true, message = "تم إيقاف تسجيل الجهاز على الخادم")
+            updateSyncStateSync(appCtx, ok = true, message = "تم إيقاف تسجيل الجهاز لدى الوسيط")
         }
         ok
     }
@@ -302,11 +413,13 @@ object FcmFamilyKeyManager {
         val fp = FcmPrivacyEngine.keyFingerprintShort(rawKey)
         rawKey?.fill(0)
         val token = SecureCredentialsStore.loadFcmDeviceToken(appCtx)
+        val hasRelayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx).isNotBlank()
         _status.value = FcmKeyStatusSnapshot(
             hydrated = true,
             fcmConfiguredInBuild = BuildConfig.FCM_CONFIGURED,
             firebaseReady = isFirebaseReady(appCtx),
             hasFamilyKey = hasKey,
+            hasRelayToken = hasRelayTok,
             keyFingerprint = fp,
             maskedToken = FcmPrivacyEngine.maskTokenForUi(token),
             lastSyncOk = ok,

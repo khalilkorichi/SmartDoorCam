@@ -27,6 +27,10 @@ fcm_e2ee_key*
 **/fcm_e2ee_key*
 fcm_devices.json
 **/fcm_devices.json
+cloudflare-fcm-relay/.dev.vars
+cloudflare-fcm-relay/wrangler.local.toml
+cloudflare-fcm-relay/.wrangler/
+cloudflare-fcm-relay/node_modules/
 secrets.properties
 **/secrets.properties
 

@@ -1,0 +1,14 @@
+name = "smartdoorcam-fcm-relay"
+main = "src/worker.js"
+compatibility_date = "2025-10-01"
+
+# Create your KV namespace once (`npx wrangler kv namespace create FCM_KV`)
+# or run `scripts/deploy_cloudflare_fcm_relay.ps1` which writes a gitignored wrangler.local.toml automatically.
+[[kv_namespaces]]
+binding = "FCM_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Optional 24/7 autonomous Tuya shadow fallback (only runs if TUYA_ACCESS_ID/SECRET/DEVICE_ID secrets are set;
+# otherwise exits in <1ms with zero external calls while PRIMARY phone relays wakes in 1-2s via POST /api/fcm/wake).
+[triggers]
+crons = ["* * * * *"]

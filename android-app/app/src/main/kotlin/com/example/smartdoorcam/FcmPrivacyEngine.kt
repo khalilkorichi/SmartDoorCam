@@ -77,7 +77,8 @@ sealed class FcmWakeValidationResult {
 /** Decoded contents of a local PIN-protected `SDCK1:` family key transfer bundle. */
 data class DecodedFamilyKeyBundle(
     val keyBytes: ByteArray,
-    val relayUrl: String = ""
+    val relayUrl: String = "",
+    val relayToken: String = ""
 ) {
     fun wipe() {
         keyBytes.fill(0)
@@ -86,12 +87,15 @@ data class DecodedFamilyKeyBundle(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is DecodedFamilyKeyBundle) return false
-        return keyBytes.contentEquals(other.keyBytes) && relayUrl == other.relayUrl
+        return keyBytes.contentEquals(other.keyBytes) &&
+            relayUrl == other.relayUrl &&
+            relayToken == other.relayToken
     }
 
     override fun hashCode(): Int {
         var result = keyBytes.contentHashCode()
         result = 31 * result + relayUrl.hashCode()
+        result = 31 * result + relayToken.hashCode()
         return result
     }
 }
@@ -379,12 +383,18 @@ object FcmPrivacyEngine {
     fun exportFamilyKeyPinBundle(
         secretKey32: ByteArray,
         pin: String,
-        relayUrl: String = ""
+        relayUrl: String = "",
+        relayToken: String = ""
     ): String {
         require(secretKey32.size == KEY_BYTES_LEN) { "Family key must be $KEY_BYTES_LEN bytes" }
         val keyB64 = encodeKeyBase64(secretKey32)
         val cleanRelay = escapeJsonString(relayUrl.trim().take(240))
-        val json = """{"v":1,"k":"$keyB64","r":"$cleanRelay"}"""
+        val cleanToken = escapeJsonString(relayToken.trim().take(256))
+        val json = if (cleanToken.isNotEmpty()) {
+            """{"v":1,"k":"$keyB64","r":"$cleanRelay","t":"$cleanToken"}"""
+        } else {
+            """{"v":1,"k":"$keyB64","r":"$cleanRelay"}"""
+        }
         val bytes = json.toByteArray(Charsets.UTF_8)
         return try {
             SecurityCrypto.encryptPinBundle(bytes, pin, KEY_BUNDLE_PREFIX)
@@ -412,7 +422,8 @@ object FcmPrivacyEngine {
             val keyB64 = (obj["k"] as? FlatJsonValue.Str)?.value ?: return null
             val keyBytes = decodeKeyBase64(keyB64) ?: return null
             val relay = (obj["r"] as? FlatJsonValue.Str)?.value?.trim().orEmpty()
-            DecodedFamilyKeyBundle(keyBytes = keyBytes, relayUrl = relay)
+            val relayTok = (obj["t"] as? FlatJsonValue.Str)?.value?.trim().orEmpty()
+            DecodedFamilyKeyBundle(keyBytes = keyBytes, relayUrl = relay, relayToken = relayTok)
         } catch (_: Exception) {
             null
         } finally {

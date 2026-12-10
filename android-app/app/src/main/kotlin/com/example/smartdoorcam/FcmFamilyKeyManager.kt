@@ -302,9 +302,147 @@ object FcmFamilyKeyManager {
     }
 
     /**
+     * Compresses/downscales a doorway snapshot into a crisp bounded JPEG (`<= 68 KB`, max 854px)
+     * suitable for fast `SDCP1:` AES-256-GCM ephemeral relay transfer to family phones.
+     */
+    internal fun prepareBoundedRelayJpeg(jpegBytes: ByteArray): ByteArray? {
+        if (jpegBytes.size < 128) return null
+        val isJpeg = (jpegBytes[0].toInt() and 0xFF) == 0xFF &&
+            (jpegBytes[1].toInt() and 0xFF) == 0xD8 &&
+            (jpegBytes[2].toInt() and 0xFF) == 0xFF
+        if (isJpeg && jpegBytes.size <= 68 * 1024) {
+            return jpegBytes
+        }
+        var decoded: android.graphics.Bitmap? = null
+        var scaled: android.graphics.Bitmap? = null
+        return try {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+            var sample = 1
+            while (maxOf(srcW / sample, srcH / sample) > 1280) sample *= 2
+            val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+            decoded = android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
+            val maxDim = 854
+            val curMax = maxOf(decoded.width, decoded.height)
+            val targetBmp = if (curMax > maxDim) {
+                val ratio = maxDim.toFloat() / curMax.toFloat()
+                val dstW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+                val dstH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+                scaled = android.graphics.Bitmap.createScaledBitmap(decoded, dstW, dstH, true)
+                scaled
+            } else {
+                decoded
+            }
+            for (q in intArrayOf(78, 66, 54)) {
+                val baos = java.io.ByteArrayOutputStream(40 * 1024)
+                targetBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, baos)
+                val out = baos.toByteArray()
+                if (out.size in 128..FcmPrivacyEngine.MAX_PHOTO_PLAIN_BYTES) return out
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (scaled != null && scaled !== decoded) runCatching { scaled.recycle() }
+            runCatching { decoded?.recycle() }
+        }
+    }
+
+    /** Uploads an E2EE `SDCP1:` doorway photo blob synchronously (for PRIMARY phone before wake or doorbell ring). */
+    fun uploadEncryptedRelayPhotoSync(
+        context: Context,
+        cfg: ServerConfig,
+        eventId: String,
+        jpegBytes: ByteArray
+    ): Boolean {
+        if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return false
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return false
+        val appCtx = context.applicationContext
+        val bounded = prepareBoundedRelayJpeg(jpegBytes) ?: return false
+        val safeId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64)
+        if (safeId.length < 4) return false
+        var rawKey: ByteArray? = null
+        return try {
+            val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+            val (_, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+            if (authTok.isBlank()) return false
+            rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx) ?: return false
+            val wireSdcp = FcmPrivacyEngine.encryptPhotoBlob(bounded, safeId, rawKey) ?: return false
+            DoorApiClient.uploadEncryptedRelayPhotoSync(
+                cfg = cfg,
+                eventId = safeId,
+                wireSdcp = wireSdcp,
+                relayTokenOverride = relayTok
+            )
+        } catch (_: Throwable) {
+            false
+        } finally {
+            rawKey?.fill(0)
+        }
+    }
+
+    /** Async fire-and-forget E2EE photo upload (used when PRIMARY captures a doorbell visitor photo). */
+    fun uploadEncryptedRelayPhotoAsync(
+        context: Context,
+        cfg: ServerConfig,
+        eventId: String,
+        jpegBytes: ByteArray
+    ) {
+        if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return
+        val appCtx = context.applicationContext
+        val copy = jpegBytes.copyOf()
+        runCatching {
+            fanoutExecutor.execute {
+                runCatching { uploadEncryptedRelayPhotoSync(appCtx, cfg, eventId, copy) }
+            }
+        }
+    }
+
+    /** Fetches and decrypts an opaque `SDCP1:` doorway photo from the standalone relay using the local Keystore Family Key. */
+    fun fetchDecryptedRelayPhotoSync(
+        context: Context,
+        cfg: ServerConfig,
+        eventId: String,
+        allowLatestFallback: Boolean = false
+    ): ByteArray? {
+        if (!cfg.fcmEnabled) return null
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return null
+        val appCtx = context.applicationContext
+        var rawKey: ByteArray? = null
+        return try {
+            val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+            val (_, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+            if (authTok.isBlank()) return null
+            val fetched = DoorApiClient.fetchEncryptedRelayPhotoSync(
+                cfg = cfg,
+                eventId = eventId,
+                allowLatestFallback = allowLatestFallback,
+                relayTokenOverride = relayTok
+            ) ?: return null
+            rawKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx) ?: return null
+            FcmPrivacyEngine.decryptPhotoBlob(
+                wireSdcp = fetched.second,
+                eventId = fetched.first,
+                secretKey32 = rawKey
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            rawKey?.fill(0)
+        }
+    }
+
+    /**
      * Fire-and-forget Zero-Knowledge wake broadcast initiated from the PRIMARY phone when it receives
      * a real doorway event directly from Tuya (100% independent of Rust & PC):
-     * - Encrypts ONLY `{v,ev,ts,id,src}` locally inside Keystore into `SDCM1:...` (ZERO PII/names/photos/URLs).
+     * - When [jpegBytes] is provided, first encrypts & uploads an opaque 120s-TTL `SDCP1:` blob to the
+     *   standalone relay (`/api/fcm/photo`) so family phones immediately show the real doorway photo!
+     * - Encrypts ONLY `{v,ev,ts,id,src}` locally inside Keystore into `SDCM1:...` (ZERO PII/names/photos/URLs in FCM!).
      * - Posts ONLY `{"sdcm":"SDCM1:...","exclude_token":"<self>"}` to the standalone Cloudflare Worker `/api/fcm/wake`.
      */
     fun broadcastZeroKnowledgeWakeAsync(
@@ -312,17 +450,19 @@ object FcmFamilyKeyManager {
         cfg: ServerConfig,
         eventKind: FcmWakeEventKind,
         eventId: String,
-        timestampMs: Long
+        timestampMs: Long,
+        jpegBytes: ByteArray? = null
     ) {
         if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return
         val targetUrl = cfg.effectiveFcmRelayUrl()
         if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return
         val appCtx = context.applicationContext
+        val photoCopy = jpegBytes?.copyOf()
         val wakeLock = runCatching {
             val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SmartDoorCam:FcmFanout")?.apply {
                 setReferenceCounted(false)
-                acquire(10_000L)
+                acquire(12_000L)
             }
         }.getOrNull()
         try {
@@ -337,6 +477,20 @@ object FcmFamilyKeyManager {
                     val safeTs = if (timestampMs > 0L && kotlin.math.abs(nowMs - timestampMs) < 60_000L) timestampMs else nowMs
                     val safeId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64)
                         .ifBlank { "p_${eventKind.wireValue}_$safeTs" }
+                    if (photoCopy != null && safeId.length >= 4) {
+                        val bounded = prepareBoundedRelayJpeg(photoCopy)
+                        val wireSdcp = bounded?.let { FcmPrivacyEngine.encryptPhotoBlob(it, safeId, rawKey) }
+                        if (wireSdcp != null) {
+                            runCatching {
+                                DoorApiClient.uploadEncryptedRelayPhotoSync(
+                                    cfg = cfg,
+                                    eventId = safeId,
+                                    wireSdcp = wireSdcp,
+                                    relayTokenOverride = relayTok
+                                )
+                            }
+                        }
+                    }
                     val wire = FcmPrivacyEngine.encryptWakePayload(
                         payload = FcmWakePayload(
                             version = FcmPrivacyEngine.PROTOCOL_VERSION,

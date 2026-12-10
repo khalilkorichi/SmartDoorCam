@@ -155,6 +155,8 @@ object HeadlessBurstCoordinator {
         val detectedFace: Boolean = false,
         val detectedKnownName: String? = null,
         val detectedVehicle: Boolean = false,
+        val alertDispatched: Boolean = false,
+        val capturedPhotoJpeg: ByteArray? = null,
         val durationMs: Long = 0L,
         val framesDecoded: Int = 0,
         val summaryLabel: String = ""
@@ -506,6 +508,7 @@ object HeadlessBurstCoordinator {
             val hadAnyFace = knownConfirmedFrames.get() > 0 || unknownConfirmedFlag.get()
             val hadSuspicious = suspiciousActiveFlag.get()
             val bestJpeg = bestFrameJpegRef.get()
+            var alertDispatched = hadAnyFace || hadSuspicious
 
             if (!hadAnyFace && !hadSuspicious && !preemptRequested.get()) {
                 if (trigger == BurstTriggerKind.DOORBELL && bestJpeg != null && doorbellNotifId != null) {
@@ -535,6 +538,7 @@ object HeadlessBurstCoordinator {
                     )
                     when (nonFaceDecision) {
                         NonFaceAlertDecision.ALERT_PERSON -> {
+                            alertDispatched = true
                             val (pTitle, pDetails) = NightIrVisionPolicy.formatPersonAlertTitleAndDetails(
                                 personCount = maxPersonCount.get().coerceAtLeast(1),
                                 isNight = nightWatchActive || nightIrObserved.get()
@@ -564,6 +568,7 @@ object HeadlessBurstCoordinator {
                             outcomeLabel = pTitle
                         }
                         NonFaceAlertDecision.ALERT_VEHICLE -> {
+                            alertDispatched = true
                             val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "vehicle").second }
                             val pushRes = LocalMediaStore.pushEventDetailed(
                                 appCtx, "vehicle", "info",
@@ -588,6 +593,7 @@ object HeadlessBurstCoordinator {
                             outcomeLabel = "تم رصد مركبة"
                         }
                         NonFaceAlertDecision.ALERT_MOTION -> {
+                            alertDispatched = true
                             val snapUrl = bestJpeg?.let { LocalMediaStore.saveSnapshotBytes(appCtx, it, "motion").second }
                             val pushRes = LocalMediaStore.pushEventDetailed(
                                 appCtx, "motion", "info",
@@ -601,7 +607,8 @@ object HeadlessBurstCoordinator {
                                     payload = NotificationEventPayload(
                                         kind = "motion",
                                         severity = "info",
-                                        details = "تم رصد حركة واضحة قرب الباب",
+                                        title = "حركة أمام الباب",
+                                        details = "حركة قرب الباب",
                                         snapshotUrl = snapUrl,
                                         inlineJpegBytes = bestJpeg
                                     ),
@@ -677,6 +684,8 @@ object HeadlessBurstCoordinator {
                 detectedFace = hadAnyFace,
                 detectedKnownName = knownPersonNameRef.get(),
                 detectedVehicle = vehicleConfirmedFlag.get(),
+                alertDispatched = alertDispatched,
+                capturedPhotoJpeg = bestJpeg,
                 durationMs = durMs,
                 framesDecoded = decodedTotal,
                 summaryLabel = outcomeLabel

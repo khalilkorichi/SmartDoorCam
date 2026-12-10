@@ -716,23 +716,12 @@ class AlertMonitorService : Service() {
         }
         if (!allowMotion) return
 
-        // Fan out an opaque Zero-Knowledge SDCM1 motion wake from PRIMARY phone to other family phones
-        // ONLY when motion alerts are enabled and people/vehicles-only filtering isn't suppressing raw shadows
-        // (when people/vehicles-only is on, fan-out fires below only after real person/vehicle confirmation).
-        if (cfg.notifyMotionAndSecurity && !cfg.backgroundHeadlessPeopleVehiclesOnly) {
-            FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
-                context = applicationContext,
-                cfg = cfg,
-                eventKind = FcmWakeEventKind.MOTION,
-                eventId = "mot_$normTs",
-                timestampMs = normTs
-            )
-        }
-
         // Respect foreground Live View: avoid duplicate alerts, redundant snapshots, and FaceAiEngine.lock contention!
         if (TuyaWebRtcMqttManager.hasActiveSession() || HeadlessBurstCoordinator.isForegroundLiveActive()) {
             return
         }
+
+        val wakeEventId = "mot_$normTs"
 
         // FAST PATH (~0.5–1.8s): Grab the camera's OWN exact-moment encrypted alarm snapshot (or Tuya Cloud Capture)
         // BEFORE the person leaves the doorway — ZERO 12s WebRTC startup delay and ZERO P2P slot contention!
@@ -751,18 +740,29 @@ class AlertMonitorService : Service() {
             val isCell = NetworkStateMonitor.currentKind(applicationContext) == NetworkKind.CELLULAR
             when (val instantRes = handleInstantMotionSnapshot(cfg, instantSnap, isCellular = isCell)) {
                 InstantMotionResult.HandledDone -> {
-                    if (cfg.notifyMotionAndSecurity && cfg.backgroundHeadlessPeopleVehiclesOnly) {
+                    if (cfg.notifyMotionAndSecurity) {
                         FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
                             context = applicationContext,
                             cfg = cfg,
                             eventKind = FcmWakeEventKind.MOTION,
-                            eventId = "mot_$normTs",
-                            timestampMs = normTs
+                            eventId = wakeEventId,
+                            timestampMs = normTs,
+                            jpegBytes = instantSnap.jpegBytes
                         )
                     }
                     return
                 }
                 is InstantMotionResult.SavedNeedsOptionalBurst -> {
+                    if (cfg.notifyMotionAndSecurity && !cfg.backgroundHeadlessPeopleVehiclesOnly) {
+                        FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                            context = applicationContext,
+                            cfg = cfg,
+                            eventKind = FcmWakeEventKind.MOTION,
+                            eventId = wakeEventId,
+                            timestampMs = normTs,
+                            jpegBytes = instantSnap.jpegBytes
+                        )
+                    }
                     // Exact-moment photo is already preserved in Events; on metered 4G/5G daytime motion skip expensive
                     // WebRTC follow-up burst to preserve mobile data budget, while allowing Wi-Fi & Night-IR follow-up checks!
                     val allowFollowUp = HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(
@@ -771,7 +771,7 @@ class AlertMonitorService : Service() {
                         isNight = instantRes.isNightIr
                     )
                     if (cfg.backgroundHeadlessAiEnabled && cfg.onDeviceAiEnabled && allowFollowUp) {
-                        HeadlessBurstCoordinator.runBurstSync(
+                        val followOutcome = HeadlessBurstCoordinator.runBurstSync(
                             ctx = applicationContext,
                             cfg = cfg,
                             creds = creds,
@@ -779,6 +779,16 @@ class AlertMonitorService : Service() {
                             suppressSilentMotionLog = true,
                             onServiceBannerChanged = { banner -> updateServiceBanner(cfg, banner) }
                         )
+                        if (cfg.notifyMotionAndSecurity && cfg.backgroundHeadlessPeopleVehiclesOnly && followOutcome.alertDispatched) {
+                            FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                                context = applicationContext,
+                                cfg = cfg,
+                                eventKind = FcmWakeEventKind.MOTION,
+                                eventId = wakeEventId,
+                                timestampMs = normTs,
+                                jpegBytes = followOutcome.capturedPhotoJpeg ?: instantSnap.jpegBytes
+                            )
+                        }
                     }
                     return
                 }
@@ -788,7 +798,8 @@ class AlertMonitorService : Service() {
             }
         }
 
-        // FALLBACK PATH: Only used if instant alarm snapshot was unavailable or blank.
+        // FALLBACK PATH: Capture crisp live doorway photo via bounded Headless WebRTC burst FIRST,
+        // upload E2EE SDCP1 photo to relay, THEN wake family phones so EVERY phone receives the real photo!
         if (cfg.backgroundHeadlessAiEnabled && cfg.onDeviceAiEnabled) {
             val outcome = HeadlessBurstCoordinator.runBurstSync(
                 ctx = applicationContext,
@@ -797,15 +808,48 @@ class AlertMonitorService : Service() {
                 trigger = BurstTriggerKind.MOTION,
                 onServiceBannerChanged = { banner -> updateServiceBanner(cfg, banner) }
             )
-            // Only emit legacy generic motion alert if burst skipped AND user didn't choose people+vehicles-only
-            if (!outcome.executed &&
-                outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
+            if (outcome.executed) {
+                if (outcome.alertDispatched) {
+                    if (cfg.notifyMotionAndSecurity) {
+                        FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                            context = applicationContext,
+                            cfg = cfg,
+                            eventKind = FcmWakeEventKind.MOTION,
+                            eventId = wakeEventId,
+                            timestampMs = normTs,
+                            jpegBytes = outcome.capturedPhotoJpeg
+                        )
+                    }
+                } else {
+                    // Intentionally filtered shadow/wind (People & Vehicles Only): record handled timestamp so
+                    // cloud history backfill NEVER resurrects this muted trigger later as a photoless motion card!
+                    TuyaAlarmSnapshotClient.markCloudTriggerHandledLocally(applicationContext, creds, normTs)
+                }
+            } else if (outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
                 !cfg.backgroundHeadlessPeopleVehiclesOnly
             ) {
                 dispatchLegacyMotionAlert(cfg)
+                if (cfg.notifyMotionAndSecurity) {
+                    FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                        context = applicationContext,
+                        cfg = cfg,
+                        eventKind = FcmWakeEventKind.MOTION,
+                        eventId = wakeEventId,
+                        timestampMs = normTs
+                    )
+                }
             }
         } else {
             dispatchLegacyMotionAlert(cfg)
+            if (cfg.notifyMotionAndSecurity) {
+                FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                    context = applicationContext,
+                    cfg = cfg,
+                    eventKind = FcmWakeEventKind.MOTION,
+                    eventId = wakeEventId,
+                    timestampMs = normTs
+                )
+            }
         }
     }
 

@@ -76,15 +76,22 @@ object EventsEngine {
     fun isSuspiciousEvent(e: DoorEventItem): Boolean = isSuspiciousEvent(e.kind, e.severity)
 
     /**
-     * Returns `true` when an event should render as a sleek, shorter Compact Alert Card
-     * (same width, ~56.dp height: colored icon badge with zero caption below + title + relative time only)
-     * instead of a full-height Photo Event Card.
-     * Any non-photo alert/notification (including manual/scheduled video alerts, night watch start/end,
-     * camera reconnect/restart, doorbell rings without photo, motion/door without photo) uses compact mode.
+     * Returns `true` ONLY for non-camera system/status/action alerts without a photo
+     * (night watch start/end, camera reconnect/restart, manual video alerts, door open/close or doorbell
+     * notices without photo). Doorway camera activity events (`motion`, `person_detected`, `vehicle`,
+     * `face_known`, `face_unknown`, `suspicious_*`) ALWAYS use the full Event Card layout (with photo
+     * thumbnail frame, title, 1-line summary, and relative time) so they stay visually consistent.
      */
     fun isCompactAlertCard(e: DoorEventItem, hasIdentityChip: Boolean = false): Boolean {
         if (hasIdentityChip) return false
-        return e.snapshotUrl.isNullOrBlank()
+        if (!e.snapshotUrl.isNullOrBlank()) return false
+        val isCameraActivityEvent = e.kind == "motion" ||
+            e.kind == "person_detected" ||
+            e.kind == "vehicle" ||
+            e.kind == "face_known" ||
+            e.kind == "face_unknown" ||
+            isSuspiciousEvent(e)
+        return !isCameraActivityEvent
     }
 
     fun classifyTimelineNodeTone(e: DoorEventItem): TimelineNodeTone = when {

@@ -66,10 +66,10 @@ class AlarmReliabilityAndVisionAccuracyTest {
         val entries = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(logsJson)
         assertEquals(4, entries.size)
 
-        // Suppose local EventsPage already captured mot1 around 1796905010s AND a generic motion right next to doorbell!
+        // Suppose local EventsPage already captured mot1 65s later via 1-min Cloudflare Cron AND a generic motion right next to doorbell!
         val toImport = TuyaAlarmSnapshotProtocol.collapseAndFilterBackfill(
             entries = entries,
-            existingVisitEpochSecs = listOf(1796905010L, 1796898420L),
+            existingVisitEpochSecs = listOf(1796905065L, 1796898420L),
             minTsExclusiveMs = 0L,
             nowMs = 1796915000000L,
             existingDoorbellEpochSecs = emptyList()
@@ -213,5 +213,38 @@ class AlarmReliabilityAndVisionAccuracyTest {
         assertTrue("Touching pedestrian pair in ground zone must be detected as people!", pairMetrics.isPersonCandidate)
         assertFalse("Touching pedestrian pair must NOT be misclassified as a vehicle!", pairMetrics.isVehicleCandidate)
         assertEquals(2, pairMetrics.personBlobCount)
+    }
+
+    @Test
+    fun ephemeralE2eePhotoEnvelopeRoundTripsAndRejectsWrongEventIdOrNonImageBytes() {
+        val key = FcmPrivacyEngine.generateFamilySecretKey()
+        val fakeJpeg = ByteArray(512) { idx ->
+            when (idx) {
+                0 -> 0xFF.toByte()
+                1 -> 0xD8.toByte()
+                2 -> 0xFF.toByte()
+                3 -> 0xE0.toByte()
+                else -> (idx and 0xFF).toByte()
+            }
+        }
+        val wire = FcmPrivacyEngine.encryptPhotoBlob(fakeJpeg, "mot_1796927789511", key)
+        assertNotNull(wire)
+        assertTrue(wire!!.startsWith(FcmPrivacyEngine.PHOTO_WIRE_PREFIX))
+
+        // Exact eventId + key decrypts byte-for-byte
+        val decrypted = FcmPrivacyEngine.decryptPhotoBlob(wire, "mot_1796927789511", key)
+        assertNotNull(decrypted)
+        assertTrue(fakeJpeg.contentEquals(decrypted!!))
+
+        // Swapped eventId fails GCM AAD authentication!
+        assertEquals(null, FcmPrivacyEngine.decryptPhotoBlob(wire, "mot_9999999999999", key))
+
+        // Wrong family key fails GCM authentication!
+        val wrongKey = FcmPrivacyEngine.generateFamilySecretKey()
+        assertEquals(null, FcmPrivacyEngine.decryptPhotoBlob(wire, "mot_1796927789511", wrongKey))
+
+        // Plaintext non-JPEG bytes refused at encryption boundary!
+        val notImage = "not a jpeg image at all — just text padding".repeat(10).toByteArray()
+        assertEquals(null, FcmPrivacyEngine.encryptPhotoBlob(notImage, "mot_1796927789511", key))
     }
 }

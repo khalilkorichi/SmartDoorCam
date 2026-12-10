@@ -1409,3 +1409,19 @@
   - Cloudflare Worker: `7 / 7` Node tests passing, live deployed (`tuya_cron_configured: true`, `key_fingerprint: "3DFCA430"`).
   - Android `subst S:`: `BUILD SUCCESSFUL`, `0` compiler warnings, **`135 / 135` JVM unit tests passing across `15` suites**, `PROTO_LOCK_DIFFS = 0`, `MERGED_AD_ID = 0`, `TRACKED_SECRETS = 0`.
   - Live Android 15 Emulator (`127.0.0.1:16416`): Verified automatic backfill of all missed Dec 10 events (`3:47`, `2:38`, `1:56`, `1:18`, `1:16`, `11:28`, **`11:26 رنين جرس الباب`**, `10:50`), live Cloudflare `/api/fcm/test` `2/2` delivery opening `DoorbellCallActivity` cleanly in foreground (`t360`) and dismissing back to `MainActivity` (`t359`), mandatory Top Bar `"إنهاء الجلسة"` tap, `WebViews = 0`, and `0` app errors.
+
+
+## Release `v3.39.1` (Build 52) — E2EE Photo Delivery for Motion & Doorbell Alerts + Unified Full Motion Event Card Design
+- **Live Tuya Platform & HLS Verification:**
+  - Verified on `SmartDoorCam` Tuya Developer Platform project (`p1796498544376ktkvns`): all 10 subscribed services are already authorized (`IoT Video Live Stream`, `Video Cloud Storage`, `Camera Service`, `Device Status Notification`, etc.), while `movement-configs` is not self-serve (requires Tuya support ticket) and camera HLS allocation returns a loading-spinner placeholder stream.
+- **Root Causes Resolved:**
+  1. **Ephemeral Zero-Knowledge E2EE Photo Relay (`SDCP1:`, 120s auto-expiring TTL):**
+     - Added pure-Kotlin `FcmPrivacyEngine.encryptPhotoBlob` / `decryptPhotoBlob` (`AES-256-GCM` with random 12B IV, AAD `"SDCP1:photo:v1:<eventId>"`, JPEG/PNG magic validation, `<= 96 KB` cap).
+     - Added authenticated, rate-limited `POST /api/fcm/photo` & `GET /api/fcm/photo` to `cloudflare-fcm-relay/src/worker.js` (`8 / 8` Node tests, deployed live `20811120`, strictly opaque `SDCP1:` ciphertext with `expirationTtl = 120s`, ZERO PII, ZERO Google FCM payload changes).
+     - Updated `PRIMARY` (`AlertMonitorService`, `HeadlessBurstCoordinator`, `DoorbellCallCoordinator`) to capture real doorway photos FIRST -> upload encrypted `SDCP1:` blob -> THEN broadcast the standard Zero-Knowledge `SDCM1:` wake (also fixed missing `title = "حركة أمام الباب"` in `HeadlessBurstCoordinator` and added `markCloudTriggerHandledLocally` so muted shadows aren't resurrected as photoless cards).
+     - Updated `FAMILY_MEMBER` & `HOME_SERVER_CLIENT` (`SmartDoorCamMessagingService`, `DoorbellCallCoordinator`) to fetch & decrypt the ephemeral `SDCP1:` photo (with 3.2s retry for Mode B `cf_` Cron wakes + Home Server fallback), run local On-Device Face AI, save encrypted photo, and fire rich `BigPictureStyle` photo notifications + full Photo Event Cards — with `0` competing WebRTC sessions!
+  2. **Unified Full Event Card Design for Motion Alerts (`EventsEngine.isCompactAlertCard`):**
+     - Doorway camera activity events (`motion`, `person_detected`, `vehicle`, `face_known`, `face_unknown`, `suspicious_*`) ALWAYS render using the full Event Card layout (`98.dp × 84.dp` thumbnail frame + title + 1-line description + relative time + delete button), while non-camera system notices (`night_watch_start/end`, `session_flush`, `device_restart`, photo-less manual/door/doorbell notices) stay sleek and compact.
+  3. **Zero Duplicate Backfill on 1-Min Cron Delay + Plaintext `v1.0/devices/{id}/logs`:**
+     - Preferred `/v1.0/devices/{id}/logs?type=7` (plaintext `[bucket, path, aesKey16]` tuples) in `TuyaAlarmSnapshotClient` and widened backfill/local visit dedup slack from `45s` to `90s` after catching a live `7:36` vs `7:37` 49-second Cron duplicate on the emulator screenshot.
+- **Verification:** `8 / 8` Cloudflare Worker Node tests + live `/api/fcm/photo` `200 OK`; Android `subst S:` `BUILD SUCCESSFUL` (`136 / 136` JVM tests, `0` warnings, `PROTO_LOCK_DIFFS = 0`, `MERGED_AD_ID = 0`); Android 15 emulator visual screenshot verification + Safe Standby (`WebViews = 0`, Top Bar `"إنهاء الجلسة"`, `0` logcat errors).

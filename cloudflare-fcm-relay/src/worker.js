@@ -18,16 +18,22 @@
 
 export const PROTOCOL_VERSION = 1;
 export const WIRE_PREFIX = "SDCM1:";
+export const PHOTO_WIRE_PREFIX = "SDCP1:";
 export const WAKE_AAD_STR = "SDCM1:wake:v1";
 export const IV_BYTES_LEN = 12;
 export const KEY_BYTES_LEN = 32;
 export const TAG_BYTES_LEN = 16;
 export const MAX_WIRE_BYTES = 2048;
+export const MAX_PHOTO_WIRE_BYTES = 144 * 1024;
+export const PHOTO_TTL_SEC = 120;
 export const MAX_REGISTERED_DEVICES = 4;
 
 const KV_DEVICE_PREFIX = "fcm_dev_v1:";
 const KV_SEALED_FAMILY_KEY = "fcm_family_key_sealed_v1";
 const KV_TUYA_WATERMARK_KEY = "tuya_cron_watermark_v1";
+const KV_PHOTO_PREFIX = "fcm_photo_v1:";
+const KV_PHOTO_LATEST_KEY = "fcm_photo_latest_v1";
+const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const MAX_RATE_BUCKETS = 1024;
 
 const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert"]);
@@ -1248,6 +1254,88 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       return jsonResponse(200, { ok: true, key_fingerprint: fp });
     } finally {
       keyBytes.fill(0);
+    }
+  }
+
+  if (method === "POST" && path === "/api/fcm/photo") {
+    if (!checkRateLimit(clientIp, "fcm_photo_up", 30, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "تم تجاوز حد رفع اللقطات المشفّرة مؤقتاً" });
+    }
+    const bodyRes = await readJsonBodyBounded(request, MAX_PHOTO_WIRE_BYTES + 2048);
+    if (!bodyRes.ok) {
+      return jsonResponse(bodyRes.status, { ok: false, error: bodyRes.error });
+    }
+    const data = bodyRes.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return jsonResponse(400, { ok: false, error: "صيغة الطلب غير صالحة" });
+    }
+    for (const k of Object.keys(data)) {
+      if (k !== "id" && k !== "sdcp") {
+        return jsonResponse(400, { ok: false, error: "يُسمح فقط بالمعرّف والبيانات المشفّرة" });
+      }
+    }
+    const id = typeof data.id === "string" ? data.id.trim() : "";
+    const sdcp = typeof data.sdcp === "string" ? data.sdcp.trim() : "";
+    if (!SAFE_PHOTO_ID_RE.test(id)) {
+      return jsonResponse(400, { ok: false, error: "معرّف الحدث غير صالح" });
+    }
+    if (
+      !sdcp.startsWith(PHOTO_WIRE_PREFIX) ||
+      sdcp.length > MAX_PHOTO_WIRE_BYTES ||
+      sdcp.length < PHOTO_WIRE_PREFIX.length + 48
+    ) {
+      return jsonResponse(400, { ok: false, error: "صيغة اللقطة المشفّرة غير صالحة" });
+    }
+    const b64Part = sdcp.slice(PHOTO_WIRE_PREFIX.length);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64Part) || b64Part.length % 4 !== 0) {
+      return jsonResponse(400, { ok: false, error: "ترميز اللقطة المشفّرة غير صالح" });
+    }
+    // Store ONLY opaque AES-256-GCM ciphertext with short 120s auto-expiration TTL (Worker NEVER decrypts!)
+    const entry = JSON.stringify({ id, sdcp, ts: Date.now() });
+    await env.FCM_KV.put(`${KV_PHOTO_PREFIX}${id}`, entry, { expirationTtl: PHOTO_TTL_SEC });
+    await env.FCM_KV.put(KV_PHOTO_LATEST_KEY, entry, { expirationTtl: PHOTO_TTL_SEC });
+    return jsonResponse(200, { ok: true, id, ttl_sec: PHOTO_TTL_SEC });
+  }
+
+  if (method === "GET" && path === "/api/fcm/photo") {
+    if (!checkRateLimit(clientIp, "fcm_photo_get", 60, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير — حاول بعد دقيقة" });
+    }
+    const rawId = (url.searchParams.get("id") || "").trim();
+    const allowLatest = url.searchParams.get("allow_latest") === "1";
+    let rawRecord = null;
+    if (rawId && rawId !== "latest") {
+      if (!SAFE_PHOTO_ID_RE.test(rawId)) {
+        return jsonResponse(400, { ok: false, error: "معرّف الحدث غير صالح" });
+      }
+      rawRecord = await env.FCM_KV.get(`${KV_PHOTO_PREFIX}${rawId}`);
+    }
+    if (!rawRecord && (allowLatest || rawId === "latest")) {
+      const latestRaw = await env.FCM_KV.get(KV_PHOTO_LATEST_KEY);
+      if (latestRaw) {
+        try {
+          const parsedLatest = JSON.parse(latestRaw);
+          if (parsedLatest?.ts && Date.now() - Number(parsedLatest.ts) <= 95_000) {
+            rawRecord = latestRaw;
+          }
+        } catch {
+          rawRecord = null;
+        }
+      }
+    }
+    if (!rawRecord) {
+      return jsonResponse(404, { ok: false, error: "not_found" });
+    }
+    try {
+      const parsed = JSON.parse(rawRecord);
+      return jsonResponse(200, {
+        ok: true,
+        id: String(parsed.id || rawId),
+        sdcp: String(parsed.sdcp || ""),
+        ts: Number(parsed.ts || 0),
+      });
+    } catch {
+      return jsonResponse(404, { ok: false, error: "not_found" });
     }
   }
 

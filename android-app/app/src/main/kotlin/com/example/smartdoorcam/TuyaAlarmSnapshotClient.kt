@@ -562,7 +562,7 @@ object TuyaAlarmSnapshotProtocol {
         minTsExclusiveMs: Long,
         nowMs: Long,
         collapseWindowMs: Long = 25_000L,
-        localMatchSlackSec: Long = 45L,
+        localMatchSlackSec: Long = 90L,
         existingDoorbellEpochSecs: List<Long>? = null
     ): List<TuyaAlarmHistoryEntry> {
         if (entries.isEmpty()) return emptyList()
@@ -624,6 +624,7 @@ object TuyaAlarmSnapshotClient {
     private const val CAP_PREFS_NAME = "sdc_tuya_cap_cache"
     private const val HISTORY_PREFS_NAME = "sdc_cloud_history_sync"
     private const val KEY_LAST_BACKFILL_CURSOR_MS = "last_backfill_cursor_ms"
+    private const val KEY_HANDLED_TRIGGER_SECS = "handled_trigger_secs"
     private const val BACKFILL_MIN_INTERVAL_MS = 30_000L
     private const val MAX_BACKFILL_SNAPSHOTS_PER_SYNC = 4
 
@@ -832,11 +833,39 @@ object TuyaAlarmSnapshotClient {
     }
 
     /**
+     * Records a cloud motion trigger timestamp that PRIMARY already inspected and intentionally filtered
+     * (e.g. empty wind/shadow muted by People & Vehicles Only), preventing cloud history backfill from
+     * resurrecting it later as a photoless `حركة أمام الباب` card.
+     */
+    fun markCloudTriggerHandledLocally(ctx: Context, creds: TuyaCredentials, triggerTsMs: Long) {
+        val devId = creds.deviceId.trim()
+        val normMs = DoorbellCallEngine.normalizeEpochMillis(triggerTsMs)
+        if (!TuyaAlarmSnapshotProtocol.isValidDeviceId(devId) || normMs <= 0L) return
+        val sec = normMs / 1_000L
+        val appCtx = ctx.applicationContext
+        synchronized(backfillLock) {
+            runCatching {
+                val sp = appCtx.getSharedPreferences(HISTORY_PREFS_NAME, Context.MODE_PRIVATE)
+                val key = "${KEY_HANDLED_TRIGGER_SECS}_$devId"
+                val cutoff = (System.currentTimeMillis() / 1_000L) - 86_400L
+                val existing = sp.getString(key, "").orEmpty()
+                    .split(',')
+                    .mapNotNull { it.trim().toLongOrNull() }
+                    .filter { it >= cutoff }
+                    .toMutableList()
+                if (existing.none { kotlin.math.abs(it - sec) <= 20L }) {
+                    existing.add(sec)
+                }
+                val trimmed = existing.takeLast(64).joinToString(",")
+                sp.edit().putString(key, trimmed).apply()
+            }
+        }
+    }
+
+    /**
      * Backfills any doorway motion/doorbell events missed during phone sleep, Doze, offline periods,
-     * or `family_member` role gaps by querying Tuya's subscribed `/v2.0/cloud/thing/{id}/report-logs`.
-     * - Rate-limited (30s cooldown unless [force] = true), tiny ~1–2 KB JSON payload.
-     * - Advances a persisted cursor (`last_backfill_cursor_ms`) so user-deleted events NEVER reappear.
-     * - When `movement_configs` is authorized, also downloads & analyzes up to 4 exact-moment hardware photos!
+     * or `family_member` role gaps by querying Tuya's subscribed `/v1.0/devices/{id}/logs?type=7`
+     * (which preserves plaintext `[bucket, path, aesKey16]` file tuples!) with `/v2.0/cloud/thing/{id}/report-logs` fallback.
      */
     fun syncMissedCloudEventsSync(
         ctx: Context,
@@ -866,17 +895,27 @@ object TuyaAlarmSnapshotClient {
                 nowMs - safeLookbackMs
             }
 
-            val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
-            val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
-            if (!resp.optBoolean("success", false)) return 0
-
-            val parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+            // Prefer /v1.0/devices/{id}/logs?type=7 (contains plaintext [bucket,path,aesKey] tuples), fallback to report-logs
+            val v1Path = "/v1.0/devices/$devId/logs?end_time=$nowMs&size=30&start_time=$startMs&type=7"
+            val v1Resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1Path) }.getOrNull()
+            var parsed = if (v1Resp?.optBoolean("success", false) == true) {
+                TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1Resp.toString())
+            } else emptyList()
+            if (parsed.isEmpty()) {
+                val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
+                val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
+                if (!resp.optBoolean("success", false)) return 0
+                parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+            }
             if (parsed.isEmpty()) return 0
 
             val existing = LocalMediaStore.getEvents(appCtx)
+            val handledMutedSecs = sp.getString("${KEY_HANDLED_TRIGGER_SECS}_$devId", "").orEmpty()
+                .split(',')
+                .mapNotNull { it.trim().toLongOrNull() }
             val existingVisitSecs = existing
                 .filter { VisitEventCoalescer.isVisitLifecycleKind(it.kind) }
-                .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } }
+                .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } } + handledMutedSecs
             val existingDoorbellSecs = existing
                 .filter { it.kind == "doorbell_ring" }
                 .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } }

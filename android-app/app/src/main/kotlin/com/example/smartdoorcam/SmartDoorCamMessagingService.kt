@@ -174,6 +174,7 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                         appCtx = appCtx,
                         cfg = cfg,
                         role = role,
+                        eventId = payload.eventId,
                         eventTimestampMs = payload.timestampMs,
                         handoffWakeLock = handoffWakeLock
                     )
@@ -254,17 +255,21 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
         /**
          * Rich Zero-Knowledge MOTION wake handler (works even when the app is completely closed!):
          * 1. Deduplicates against recent local Pulsar/burst visits (±55s) so Mode B Cron never duplicates Mode A.
-         * 2. Attempts fast-timeout exact-moment hardware snapshot (`fastDoorbellTimeout = true`, 0 WebRTC sessions,
-         *    safe for BOTH PRIMARY and FAMILY_MEMBER!) + local On-Device Face AI -> saves photo & person name.
-         * 3. If hardware snapshot API isn't subscribed yet and this is PRIMARY with Headless AI enabled,
-         *    hands off a bounded 28s WakeLock to a burst worker (zero Doze gap!) and persists fallback if skipped.
-         * 4. Otherwise persists the doorway event cleanly (respecting Night Watch severity & People-Only filter).
-         * Returns `true` ONLY if [handoffWakeLock] ownership was handed off to the async burst thread.
+         * 2. Photo Resolver Chain (0 WebRTC collisions on FAMILY_MEMBER!):
+         *    - Tier A: Fast exact-moment hardware snapshot (`TuyaAlarmSnapshotClient`).
+         *    - Tier B: Ephemeral 120s-TTL E2EE `SDCP1:` doorway photo uploaded by `PRIMARY` to the standalone relay
+         *      (decrypted locally inside Android Keystore; retries once after 3.2s when Mode B `cf_` beat PRIMARY's burst).
+         *    - Tier C: Home Server LAN snapshot (`/api/events` / `/api/live.jpg`) for `HOME_SERVER_CLIENT`.
+         * 3. Whenever a real JPEG arrives -> runs local On-Device Face AI -> saves encrypted photo into `LocalMediaStore`
+         *    -> renders full Photo Event Card + sends BigPicture photo notification!
+         * 4. On `PRIMARY` when no photo arrived yet -> hands off bounded 28s WakeLock to a burst worker, saves photo,
+         *    and uploads E2EE `SDCP1:` photo so `FAMILY_MEMBER` phones get it too!
          */
         private fun handleMotionWakeWithSnapshotOrSaveSync(
             appCtx: Context,
             cfg: ServerConfig,
             role: DeviceRole,
+            eventId: String,
             eventTimestampMs: Long,
             handoffWakeLock: PowerManager.WakeLock?
         ): Boolean {
@@ -274,147 +279,190 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 return false
             }
 
-            if (DoorRepository.usesDirectCloud(cfg)) {
-                val creds = runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()
-                if (creds != null && creds.isConfigured()) {
-                    TuyaAlarmSnapshotClient.init(appCtx)
-                    val snap = runCatching {
-                        TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
-                            creds = creds,
-                            alarmPayload = null,
-                            expectedEventTsMs = eventTimestampMs,
-                            preferDoorbellOnly = false,
-                            allowShadowLookup = true,
-                            allowCloudCaptureFallback = false,
-                            fastDoorbellTimeout = true
+            val creds = if (DoorRepository.usesDirectCloud(cfg)) {
+                runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
+            } else null
+
+            // Tier A: Direct Tuya hardware alarm snapshot (0.5s when movement-configs is authorized)
+            var resolvedJpeg: ByteArray? = if (creds != null) {
+                TuyaAlarmSnapshotClient.init(appCtx)
+                runCatching {
+                    TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
+                        creds = creds,
+                        alarmPayload = null,
+                        expectedEventTsMs = eventTimestampMs,
+                        preferDoorbellOnly = false,
+                        allowShadowLookup = true,
+                        allowCloudCaptureFallback = false,
+                        fastDoorbellTimeout = true
+                    )?.jpegBytes
+                }.getOrNull()
+            } else null
+
+            // Tier B: Ephemeral E2EE SDCP1 photo from PRIMARY phone via standalone relay (zero WebRTC conflict!)
+            if (resolvedJpeg == null && role != DeviceRole.PRIMARY && cfg.fcmEnabled) {
+                val isCronWake = eventId.startsWith("cf_")
+                resolvedJpeg = runCatching {
+                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                        context = appCtx,
+                        cfg = cfg,
+                        eventId = eventId,
+                        allowLatestFallback = isCronWake
+                    )
+                }.getOrNull()
+                if (resolvedJpeg == null && isCronWake) {
+                    runCatching { Thread.sleep(3_200L) }
+                    resolvedJpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = eventId,
+                            allowLatestFallback = true
                         )
                     }.getOrNull()
-                    if (snap != null) {
-                        val analysis = if (cfg.onDeviceAiEnabled) {
-                            runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, snap.jpegBytes) }.getOrNull()
-                        } else null
-                        if (analysis?.blankFrame != true) {
-                            val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
-                            if (knownName != null) {
-                                val knownRole = analysis.knownRole?.takeIf { it.isNotBlank() } ?: "عائلة"
-                                val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, snap.jpegBytes, "face")
-                                analysis.knownFaceId?.let { fid ->
-                                    LocalMediaStore.tagMediaWithPerson(appCtx, snapUrl, fid, knownName, knownRole)
-                                }
-                                val title = "تم التعرف على: $knownName ($knownRole)"
-                                val details = if (analysis.knownScorePct > 0) "تطابق ${analysis.knownScorePct}%" else "رصد أمام الباب"
-                                val pushRes = LocalMediaStore.pushEventDetailed(
-                                    appCtx, "face_known", "info", title, details,
-                                    snapshotUrl = snapUrl,
-                                    faceId = analysis.knownFaceId,
-                                    personName = knownName,
-                                    personRole = knownRole
-                                )
-                                if (!pushRes.suppressed) {
-                                    SmartNotificationCenter.dispatchSync(
-                                        ctx = appCtx,
-                                        payload = NotificationEventPayload(
-                                            kind = "face_known",
-                                            severity = "info",
-                                            title = title,
-                                            details = details,
-                                            personName = knownName,
-                                            personRole = knownRole,
-                                            matchConfidencePct = analysis.knownScorePct.takeIf { it > 0 },
-                                            snapshotUrl = snapUrl,
-                                            inlineJpegBytes = snap.jpegBytes,
-                                            epochSec = epochSec
-                                        ),
-                                        cfgOverride = cfg
-                                    )
-                                }
-                                return false
-                            }
-                            if (analysis?.unknownFaceDetected == true) {
-                                val isNight = analysis.isNightWatchActive
-                                val kind = if (isNight) "suspicious_night" else "face_unknown"
-                                val sev = if (isNight) "critical" else "warning"
-                                val title = if (isNight) "تنبيه ليلي: شخص مجهول أمام الباب" else "شخص مجهول أمام الباب"
-                                val details = if (isNight) "وجه غير مسجل خلال المراقبة الليلية" else "وجه غير مسجل أمام الباب"
-                                val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, snap.jpegBytes, if (isNight) "night" else "unknown")
-                                val pushRes = LocalMediaStore.pushEventDetailed(appCtx, kind, sev, title, details, snapshotUrl = snapUrl)
-                                if (!pushRes.suppressed) {
-                                    SmartNotificationCenter.dispatchSync(
-                                        ctx = appCtx,
-                                        payload = NotificationEventPayload(
-                                            kind = kind,
-                                            severity = sev,
-                                            title = title,
-                                            details = details,
-                                            snapshotUrl = snapUrl,
-                                            inlineJpegBytes = snap.jpegBytes,
-                                            epochSec = epochSec
-                                        ),
-                                        cfgOverride = cfg
-                                    )
-                                }
-                                return false
-                            }
-                            // Hardware snapshot saved without frontal face -> honor Night Watch severity & include crisp photo!
-                            val isNight = analysis?.isNightWatchActive ?: HeadlessBurstCoordinator.isNightWatchActiveNow(appCtx)
-                            val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, snap.jpegBytes, if (isNight) "night" else "motion")
-                            persistFallbackMotionEventAndNotify(
-                                appCtx = appCtx,
-                                cfg = cfg,
-                                epochSec = epochSec,
-                                isNightWatch = isNight,
-                                snapUrl = snapUrl,
-                                inlineJpeg = snap.jpegBytes
-                            )
-                            return false
-                        }
-                    }
+                }
+            }
 
-                    // Fallback on PRIMARY phone when woken by 24/7 Cloudflare Cron and hardware snapshot API isn't available:
-                    // extend/hand off WakeLock BEFORE spawning burst thread so Doze never suspends the burst!
-                    if (role == DeviceRole.PRIMARY &&
-                        cfg.backgroundHeadlessAiEnabled &&
-                        cfg.onDeviceAiEnabled &&
-                        !TuyaWebRtcMqttManager.hasActiveSession() &&
-                        !HeadlessBurstCoordinator.isForegroundLiveActive() &&
-                        !HeadlessBurstCoordinator.isBurstActive()
-                    ) {
-                        runCatching { handoffWakeLock?.acquire(BURST_WAKE_LOCK_TIMEOUT_MS) }
-                        val started = runCatching {
-                            Thread({
-                                try {
-                                    val outcome = HeadlessBurstCoordinator.runBurstSync(
-                                        ctx = appCtx,
-                                        cfg = cfg,
-                                        creds = creds,
-                                        trigger = BurstTriggerKind.MOTION
-                                    )
-                                    // If burst was skipped (e.g. battery/cooldown/cellular budget) rather than foreground-active,
-                                    // ensure the doorway event is still logged so EventsPage never drops it!
-                                    if (!outcome.executed &&
-                                        outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
-                                        !LocalMediaStore.hasRecentVisitEventWithin(appCtx, epochSec, windowSec = 55L)
-                                    ) {
-                                        persistFallbackMotionEventAndNotify(
-                                            appCtx = appCtx,
-                                            cfg = cfg,
-                                            epochSec = epochSec,
-                                            isNightWatch = HeadlessBurstCoordinator.isNightWatchActiveNow(appCtx)
-                                        )
-                                    }
-                                } catch (_: Exception) {
-                                } finally {
-                                    runCatching {
-                                        if (handoffWakeLock?.isHeld == true) handoffWakeLock.release()
-                                    }
-                                }
-                            }, "FcmWakeMotionBurst").apply { isDaemon = true; start() }
-                            true
-                        }.getOrDefault(false)
-                        if (started) {
-                            return handoffWakeLock != null
+            // Tier C: Home Server LAN snapshot fallback (for HOME_SERVER_CLIENT on Wi-Fi)
+            if (resolvedJpeg == null && (role == DeviceRole.HOME_SERVER_CLIENT || !DoorRepository.usesDirectCloud(cfg))) {
+                resolvedJpeg = runCatching { fetchHomeServerMotionSnapshotSync(appCtx, cfg) }.getOrNull()
+            }
+
+            if (resolvedJpeg != null) {
+                val analysis = if (cfg.onDeviceAiEnabled) {
+                    runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, resolvedJpeg) }.getOrNull()
+                } else null
+                if (analysis?.blankFrame != true) {
+                    val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
+                    if (knownName != null) {
+                        val knownRole = analysis.knownRole?.takeIf { it.isNotBlank() } ?: "عائلة"
+                        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, resolvedJpeg, "face")
+                        analysis.knownFaceId?.let { fid ->
+                            LocalMediaStore.tagMediaWithPerson(appCtx, snapUrl, fid, knownName, knownRole)
                         }
+                        val title = "تم التعرف على: $knownName ($knownRole)"
+                        val details = if (analysis.knownScorePct > 0) "تطابق ${analysis.knownScorePct}%" else "رصد أمام الباب"
+                        val pushRes = LocalMediaStore.pushEventDetailed(
+                            appCtx, "face_known", "info", title, details,
+                            snapshotUrl = snapUrl,
+                            faceId = analysis.knownFaceId,
+                            personName = knownName,
+                            personRole = knownRole
+                        )
+                        if (!pushRes.suppressed) {
+                            SmartNotificationCenter.dispatchSync(
+                                ctx = appCtx,
+                                payload = NotificationEventPayload(
+                                    kind = "face_known",
+                                    severity = "info",
+                                    title = title,
+                                    details = details,
+                                    personName = knownName,
+                                    personRole = knownRole,
+                                    matchConfidencePct = analysis.knownScorePct.takeIf { it > 0 },
+                                    snapshotUrl = snapUrl,
+                                    inlineJpegBytes = resolvedJpeg,
+                                    epochSec = epochSec
+                                ),
+                                cfgOverride = cfg
+                            )
+                        }
+                        return false
                     }
+                    if (analysis?.unknownFaceDetected == true) {
+                        val isNight = analysis.isNightWatchActive
+                        val kind = if (isNight) "suspicious_night" else "face_unknown"
+                        val sev = if (isNight) "critical" else "warning"
+                        val title = if (isNight) "تنبيه ليلي: شخص مجهول أمام الباب" else "شخص مجهول أمام الباب"
+                        val details = if (isNight) "وجه غير مسجل خلال المراقبة الليلية" else "وجه غير مسجل أمام الباب"
+                        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, resolvedJpeg, if (isNight) "night" else "unknown")
+                        val pushRes = LocalMediaStore.pushEventDetailed(appCtx, kind, sev, title, details, snapshotUrl = snapUrl)
+                        if (!pushRes.suppressed) {
+                            SmartNotificationCenter.dispatchSync(
+                                ctx = appCtx,
+                                payload = NotificationEventPayload(
+                                    kind = kind,
+                                    severity = sev,
+                                    title = title,
+                                    details = details,
+                                    snapshotUrl = snapUrl,
+                                    inlineJpegBytes = resolvedJpeg,
+                                    epochSec = epochSec
+                                ),
+                                cfgOverride = cfg
+                            )
+                        }
+                        return false
+                    }
+                    // Real doorway photo saved without frontal face -> full Photo Event Card + BigPicture photo notification!
+                    val isNight = analysis?.isNightWatchActive ?: HeadlessBurstCoordinator.isNightWatchActiveNow(appCtx)
+                    val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(appCtx, resolvedJpeg, if (isNight) "night" else "motion")
+                    persistFallbackMotionEventAndNotify(
+                        appCtx = appCtx,
+                        cfg = cfg,
+                        epochSec = epochSec,
+                        isNightWatch = isNight,
+                        snapUrl = snapUrl,
+                        inlineJpeg = resolvedJpeg
+                    )
+                    return false
+                }
+            }
+
+            // Fallback on PRIMARY phone when woken by 24/7 Cloudflare Cron and hardware snapshot API isn't available:
+            // extend/hand off WakeLock BEFORE spawning burst thread so Doze never suspends the burst,
+            // capture real doorway photo, and upload E2EE SDCP1 blob so FAMILY_MEMBER phones receive it too!
+            if (creds != null &&
+                role == DeviceRole.PRIMARY &&
+                cfg.backgroundHeadlessAiEnabled &&
+                cfg.onDeviceAiEnabled &&
+                !TuyaWebRtcMqttManager.hasActiveSession() &&
+                !HeadlessBurstCoordinator.isForegroundLiveActive() &&
+                !HeadlessBurstCoordinator.isBurstActive()
+            ) {
+                runCatching { handoffWakeLock?.acquire(BURST_WAKE_LOCK_TIMEOUT_MS) }
+                val started = runCatching {
+                    Thread({
+                        try {
+                            val outcome = HeadlessBurstCoordinator.runBurstSync(
+                                ctx = appCtx,
+                                cfg = cfg,
+                                creds = creds,
+                                trigger = BurstTriggerKind.MOTION
+                            )
+                            val capJpeg = outcome.capturedPhotoJpeg
+                            if (outcome.executed && capJpeg != null && outcome.alertDispatched) {
+                                FcmFamilyKeyManager.uploadEncryptedRelayPhotoSync(
+                                    context = appCtx,
+                                    cfg = cfg,
+                                    eventId = eventId.ifBlank { "mot_$eventTimestampMs" },
+                                    jpegBytes = capJpeg
+                                )
+                            } else if (outcome.executed && !outcome.alertDispatched) {
+                                TuyaAlarmSnapshotClient.markCloudTriggerHandledLocally(appCtx, creds, eventTimestampMs)
+                            }
+                            if (!outcome.executed &&
+                                outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
+                                !LocalMediaStore.hasRecentVisitEventWithin(appCtx, epochSec, windowSec = 55L)
+                            ) {
+                                persistFallbackMotionEventAndNotify(
+                                    appCtx = appCtx,
+                                    cfg = cfg,
+                                    epochSec = epochSec,
+                                    isNightWatch = HeadlessBurstCoordinator.isNightWatchActiveNow(appCtx)
+                                )
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching {
+                                if (handoffWakeLock?.isHeld == true) handoffWakeLock.release()
+                            }
+                        }
+                    }, "FcmWakeMotionBurst").apply { isDaemon = true; start() }
+                    true
+                }.getOrDefault(false)
+                if (started) {
+                    return handoffWakeLock != null
                 }
             }
 
@@ -426,6 +474,36 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 isNightWatch = HeadlessBurstCoordinator.isNightWatchActiveNow(appCtx)
             )
             return false
+        }
+
+        private fun fetchHomeServerMotionSnapshotSync(appCtx: Context, cfg: ServerConfig): ByteArray? {
+            val targetUrl = cfg.serverUrl.trim().trimEnd('/')
+            if (targetUrl.isBlank() || cfg.apiToken.isBlank()) return null
+            val host = LanTlsTrust.extractHost(targetUrl)
+            val netKind = NetworkStateMonitor.currentKind(appCtx)
+            if (netKind == NetworkKind.NONE || (SecurityCrypto.isLoopbackOrPrivateLanHost(host) && netKind == NetworkKind.CELLULAR)) {
+                return null
+            }
+            val serverCfg = cfg.copy(serverUrl = targetUrl)
+            var mediaPath = "/api/live.jpg"
+            val evResp = runCatching { DoorApiClient.requestJsonSync(serverCfg, "/api/events", "GET") }.getOrNull()
+            val arr = evResp?.optJSONArray("events")
+            val nowSec = System.currentTimeMillis() / 1_000L
+            if (arr != null) {
+                for (i in 0 until minOf(arr.length(), 5)) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val ts = item.optLong("unix_ts", 0L)
+                    if (ts <= 0L || (nowSec - ts) > 90L) continue
+                    val snap = item.optString("snapshot_url", "").takeIf { it.isNotBlank() && it != "null" }
+                    if (snap != null) {
+                        mediaPath = snap
+                        break
+                    }
+                }
+            }
+            return runCatching { DoorApiClient.fetchMediaBytesSync(serverCfg, mediaPath) }
+                .getOrNull()
+                ?.takeIf { it.size > 512 }
         }
     }
 }

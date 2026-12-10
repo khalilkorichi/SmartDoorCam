@@ -219,6 +219,7 @@ class EventsTimelineEngineTest {
         val nightStart = ev("c3", "2026-12-09 00:00:00", "night_watch_start", "info").copy(snapshotUrl = null)
         val camFlush = ev("c4", "2026-12-09 10:59:00", "session_flush", "info").copy(snapshotUrl = null)
         val photoMotion = ev("p1", "2026-12-09 19:49:00", "motion", "info", details = "حركة")
+        val noPhotoMotion = ev("m1", "2026-12-10 19:37:00", "motion", "info", title = "حركة أمام الباب", details = "حركة قرب الباب").copy(snapshotUrl = null)
         val knownNoPhoto = ev("k1", "2026-12-09 18:47:00", "face_known", "info", personName = "خليل").copy(snapshotUrl = null)
 
         assertTrue(EventsEngine.isCompactAlertCard(noPhotoRing))
@@ -226,6 +227,8 @@ class EventsTimelineEngineTest {
         assertTrue(EventsEngine.isCompactAlertCard(nightStart))
         assertTrue(EventsEngine.isCompactAlertCard(camFlush))
         assertFalse(EventsEngine.isCompactAlertCard(photoMotion))
+        // Doorway motion cards ALWAYS render with the full Event Card layout (never compact grey strip!)
+        assertFalse(EventsEngine.isCompactAlertCard(noPhotoMotion))
         assertFalse(EventsEngine.isCompactAlertCard(knownNoPhoto, hasIdentityChip = true))
     }
 

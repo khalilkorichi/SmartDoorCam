@@ -126,6 +126,7 @@ data class DeviceRoleCapabilities(
 object FcmPrivacyEngine {
     const val PROTOCOL_VERSION = 1
     const val WIRE_PREFIX = "SDCM1:"
+    const val PHOTO_WIRE_PREFIX = "SDCP1:"
     const val KEY_BUNDLE_PREFIX = "SDCK1:"
     const val KEY_BYTES_LEN = 32
     const val IV_BYTES_LEN = 12
@@ -133,6 +134,8 @@ object FcmPrivacyEngine {
     const val GCM_TAG_BITS = 128
     const val MAX_WIRE_BYTES = 2048
     const val MAX_PLAINTEXT_BYTES = 1024
+    const val MAX_PHOTO_PLAIN_BYTES = 96 * 1024
+    const val MAX_PHOTO_WIRE_BYTES = 144 * 1024
     const val MAX_WAKE_AGE_MS = 90_000L
     const val MAX_FUTURE_SKEW_MS = 30_000L
 
@@ -152,7 +155,92 @@ object FcmPrivacyEngine {
     )
     private val ALLOWED_SOURCES = setOf("relay", "home_server", "test")
     private val SAFE_EVENT_ID_RE = Regex("^[A-Za-z0-9_.:-]{1,96}$")
+    private val SAFE_PHOTO_ID_RE = Regex("^[A-Za-z0-9._-]{4,64}$")
     private val rng = SecureRandom()
+
+    private fun isValidPhotoMagic(bytes: ByteArray): Boolean {
+        if (bytes.size < 12) return false
+        val isJpeg = (bytes[0].toInt() and 0xFF) == 0xFF &&
+            (bytes[1].toInt() and 0xFF) == 0xD8 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF
+        val isPng = (bytes[0].toInt() and 0xFF) == 0x89 &&
+            bytes[1].toInt() == 0x50 &&
+            bytes[2].toInt() == 0x4E &&
+            bytes[3].toInt() == 0x47
+        return isJpeg || isPng
+    }
+
+    /**
+     * Encrypts a bounded JPEG/PNG doorway snapshot into an opaque `SDCP1:` AES-256-GCM envelope
+     * bound cryptographically to [eventId] via AAD (`SDCP1:photo:v1:<eventId>`).
+     * Never sent through Google FCM — used exclusively for 120s ephemeral E2EE relay transfer to family phones.
+     */
+    fun encryptPhotoBlob(
+        imageBytes: ByteArray,
+        eventId: String,
+        secretKey32: ByteArray
+    ): String? {
+        val cleanId = eventId.trim()
+        if (secretKey32.size != KEY_BYTES_LEN) return null
+        if (!SAFE_PHOTO_ID_RE.matches(cleanId)) return null
+        if (imageBytes.size !in 128..MAX_PHOTO_PLAIN_BYTES) return null
+        if (!isValidPhotoMagic(imageBytes)) return null
+        return try {
+            val iv = ByteArray(IV_BYTES_LEN).also { rng.nextBytes(it) }
+            val aad = "SDCP1:photo:v1:$cleanId".toByteArray(Charsets.UTF_8)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(secretKey32, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(aad)
+            val ctAndTag = cipher.doFinal(imageBytes)
+            val combined = ByteArray(IV_BYTES_LEN + ctAndTag.size)
+            System.arraycopy(iv, 0, combined, 0, IV_BYTES_LEN)
+            System.arraycopy(ctAndTag, 0, combined, IV_BYTES_LEN, ctAndTag.size)
+            val wire = PHOTO_WIRE_PREFIX + Base64.getEncoder().encodeToString(combined)
+            if (wire.length <= MAX_PHOTO_WIRE_BYTES) wire else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Decrypts an opaque `SDCP1:` AES-256-GCM photo blob using the 32-byte Keystore Family Key
+     * and verifies AAD (`eventId`), size cap, and real JPEG/PNG magic bytes.
+     */
+    fun decryptPhotoBlob(
+        wireSdcp: String?,
+        eventId: String,
+        secretKey32: ByteArray?
+    ): ByteArray? {
+        val cleanId = eventId.trim()
+        val trimmed = wireSdcp?.trim().orEmpty()
+        if (secretKey32 == null || secretKey32.size != KEY_BYTES_LEN) return null
+        if (!SAFE_PHOTO_ID_RE.matches(cleanId)) return null
+        if (!trimmed.startsWith(PHOTO_WIRE_PREFIX) || trimmed.length > MAX_PHOTO_WIRE_BYTES) return null
+        val b64 = trimmed.substring(PHOTO_WIRE_PREFIX.length)
+        val raw = try {
+            Base64.getDecoder().decode(b64)
+        } catch (_: Exception) {
+            return null
+        }
+        if (raw.size < IV_BYTES_LEN + GCM_TAG_BYTES_LEN + 12) return null
+        return try {
+            val iv = raw.copyOfRange(0, IV_BYTES_LEN)
+            val ctAndTag = raw.copyOfRange(IV_BYTES_LEN, raw.size)
+            val aad = "SDCP1:photo:v1:$cleanId".toByteArray(Charsets.UTF_8)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(secretKey32, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(aad)
+            val plain = cipher.doFinal(ctAndTag)
+            if (plain.size in 128..MAX_PHOTO_PLAIN_BYTES && isValidPhotoMagic(plain)) {
+                plain
+            } else {
+                plain.fill(0)
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun generateFamilySecretKey(): ByteArray = ByteArray(KEY_BYTES_LEN).also { rng.nextBytes(it) }
 

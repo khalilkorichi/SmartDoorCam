@@ -60,6 +60,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     private var activeAllowFullScreen: Boolean = true
     private var activeSnapshotSavedUrl: String? = null
     private var activeSnapshotSaveInFlight: Boolean = false
+    private var activeRelayPhotoUploadedCallId: String = ""
+    private var activeRelayEventId: String = ""
+    private var activeCallConfig: ServerConfig? = null
     private var lastLaunchedCallActivityId: String = ""
 
     /** Atomically claims single-launch ownership for [DoorbellCallActivity] per unique [callId]. */
@@ -164,18 +167,26 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             activeAllowFullScreen = cfg.doorbellFullScreenEnabled
             activeSnapshotSavedUrl = null
             activeSnapshotSaveInFlight = false
+            activeRelayPhotoUploadedCallId = ""
+            activeRelayEventId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64).ifBlank { callId }
+            activeCallConfig = cfg
             previewRef.set(null)
             activeBurstJobRef.getAndSet(null)?.cancel()
+
+            val canFetchFamilyRelayPhoto = isCleanFamilyMemberRing &&
+                cfg.fcmEnabled &&
+                cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
 
             var initial = DoorbellCallEngine.startRinging(
                 callId = callId,
                 startedAtMs = nowMs,
                 timeoutSeconds = cfg.doorbellRingTimeoutSec,
                 source = source,
-                initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is decoded (false on clean FAMILY_MEMBER ring!)
+                initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is decoded
                 isSimulated = false
             )
-            if (isCleanFamilyMemberRing) {
+            if (isCleanFamilyMemberRing && !canFetchFamilyRelayPhoto) {
                 initial = initial.copy(photoLoading = false)
             }
             if (!initialVisitorName.isNullOrBlank()) {
@@ -185,7 +196,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     visitorName = initialVisitorName,
                     visitorRole = initialVisitorRole,
                     isKnown = true,
-                    photoLoading = !isCleanFamilyMemberRing
+                    photoLoading = !isCleanFamilyMemberRing || canFetchFamilyRelayPhoto
                 )
                 if (enriched is DoorbellCallState.Ringing) initial = enriched
             }
@@ -195,9 +206,13 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
 
         scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
 
+        val canFetchFamilyRelayPhotoNow = isCleanFamilyMemberRing &&
+            cfg.fcmEnabled &&
+            cfg.effectiveFcmRelayUrl().isNotBlank() &&
+            !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+
         // Start visitor photo fetch FIRST on Frame 0 so HTTPS/burst never waits for notification or disk event log!
-        // For clean FAMILY_MEMBER rings, skip launching any coroutine (photoLoading is already false -> 0 overwrite race!).
-        if (!isCleanFamilyMemberRing) {
+        if (!isCleanFamilyMemberRing || canFetchFamilyRelayPhotoNow) {
             val job = scope.launch {
                 when {
                     shouldFetchFromServer -> {
@@ -213,6 +228,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     }
                     shouldRunDirectBurst -> {
                         enrichDoorbellVisitorFastThenBurst(appCtx, cfg, creds, callId, eventTimestampMs, alarmPayload, onServiceBannerChanged)
+                    }
+                    canFetchFamilyRelayPhotoNow -> {
+                        fetchEncryptedDoorbellPhotoFromRelay(appCtx, cfg, callId, eventId)
                     }
                     else -> {
                         val fresh = LocalMediaStore.latestFrameJpeg?.takeIf {
@@ -330,6 +348,70 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     isKnown = !resolvedName.isNullOrBlank(),
                     saveToMediaStore = false
                 )
+            }
+        } finally {
+            if (previewRef.get()?.callId != callId) {
+                markPhotoLoadingFinished(appCtx, callId)
+            }
+        }
+    }
+
+    /**
+     * Zero-WebRTC encrypted visitor photo pull for `FAMILY_MEMBER` doorbell calls:
+     * Fetches the ephemeral 120s-TTL `SDCP1:` photo uploaded by `PRIMARY`, decrypts locally inside
+     * Android Keystore, renders immediately on `DoorbellCallActivity`, and runs local Face AI.
+     */
+    private suspend fun fetchEncryptedDoorbellPhotoFromRelay(
+        appCtx: Context,
+        cfg: ServerConfig,
+        callId: String,
+        eventId: String
+    ) {
+        try {
+            var jpeg: ByteArray? = null
+            for (attempt in 0..3) {
+                if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) return
+                jpeg = runCatching {
+                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                        context = appCtx,
+                        cfg = cfg,
+                        eventId = eventId,
+                        allowLatestFallback = true
+                    )
+                }.getOrNull()
+                if (jpeg != null) break
+                if (attempt < 3) delay(2_200L)
+            }
+            if (jpeg != null && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
+                val bmp = decodeBoundedPreviewBitmap(jpeg, MAX_PREVIEW_DIM_PX)
+                if (bmp != null && !LocalMediaStore.isBlankBlackBitmap(bmp)) {
+                    publishDecodedPreviewImmediately(
+                        appCtx = appCtx,
+                        callId = callId,
+                        jpegBytes = jpeg,
+                        decodedBmp = bmp,
+                        knownName = null,
+                        knownRole = null,
+                        knownScorePct = null,
+                        isKnown = false,
+                        saveToMediaStore = true
+                    )
+                    if (cfg.onDeviceAiEnabled && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
+                        val analysis = runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, jpeg) }.getOrNull()
+                        val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
+                        if (knownName != null) {
+                            applyVisitorIdentityOnly(
+                                appCtx = appCtx,
+                                callId = callId,
+                                knownName = knownName,
+                                knownRole = analysis.knownRole,
+                                knownScorePct = analysis.knownScorePct.takeIf { it > 0 }
+                            )
+                        }
+                    }
+                } else {
+                    runCatching { bmp?.recycle() }
+                }
             }
         } finally {
             if (previewRef.get()?.callId != callId) {
@@ -736,6 +818,20 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         }
 
         if (shouldLaunchDiskSave) {
+            // Upload E2EE SDCP1 visitor photo from PRIMARY so FAMILY_MEMBER doorbell screens show the live photo too!
+            val uploadCfg = activeCallConfig
+            val uploadEventId = activeRelayEventId
+            val shouldUploadRelay = synchronized(callLock) {
+                if (uploadCfg != null && uploadCfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+                    uploadCfg.fcmEnabled && activeRelayPhotoUploadedCallId != callId && uploadEventId.length >= 4
+                ) {
+                    activeRelayPhotoUploadedCallId = callId
+                    true
+                } else false
+            }
+            if (shouldUploadRelay && uploadCfg != null) {
+                FcmFamilyKeyManager.uploadEncryptedRelayPhotoAsync(appCtx, uploadCfg, uploadEventId, jpegBytes)
+            }
             scope.launch {
                 val savedUrl = try {
                     runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, jpegBytes, "doorbell").second }.getOrNull()

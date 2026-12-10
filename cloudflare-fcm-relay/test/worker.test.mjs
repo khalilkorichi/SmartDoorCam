@@ -483,3 +483,91 @@ test("Optional Tuya shadow cron seeds watermark, handles HTTP 200 code=1010 toke
   assert.equal(stBody.tuya_cron_configured, true);
   assert.equal(stBody.key_fingerprint, await keyFingerprintShort(famKey));
 });
+
+
+test("Ephemeral E2EE /api/fcm/photo route accepts only opaque SDCP1 blobs with strict auth, rejects PII, and supports latest fallback", async () => {
+  const kv = createMemoryKv();
+  const env = {
+    RELAY_API_TOKEN: "test-relay-token-1234567890abcdef",
+    FCM_KV: kv,
+  };
+  const authHeaders = {
+    authorization: `Bearer ${env.RELAY_API_TOKEN}`,
+    "content-type": "application/json",
+  };
+  const opaqueBlob = "SDCP1:" + Buffer.alloc(64, 0x5a).toString("base64");
+
+  // Reject unauthenticated photo upload
+  const rUnauth = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "mot_1796927789511", sdcp: opaqueBlob }),
+    }),
+    env
+  );
+  assert.equal(rUnauth.status, 401);
+
+  // Reject extra PII keys (name/title/url)
+  const rPii = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: "mot_1796927789511", sdcp: opaqueBlob, name: "Khalil" }),
+    }),
+    env
+  );
+  assert.equal(rPii.status, 400);
+
+  // Reject non-SDCP1 plaintext data
+  const rPlain = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: "mot_1796927789511", sdcp: "data:image/jpeg;base64,/9j/4AAQ" }),
+    }),
+    env
+  );
+  assert.equal(rPlain.status, 400);
+
+  // Upload valid opaque SDCP1 blob
+  const rUp = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: "mot_1796927789511", sdcp: opaqueBlob }),
+    }),
+    env
+  );
+  assert.equal(rUp.status, 200);
+  const upJson = await rUp.json();
+  assert.equal(upJson.ok, true);
+  assert.equal(upJson.ttl_sec, 120);
+
+  // Exact fetch by event ID
+  const rGet = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo?id=mot_1796927789511", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rGet.status, 200);
+  const getJson = await rGet.json();
+  assert.equal(getJson.ok, true);
+  assert.equal(getJson.id, "mot_1796927789511");
+  assert.equal(getJson.sdcp, opaqueBlob);
+
+  // Cross-lookup from Mode B Cron event ID (`cf_...`) with allow_latest=1 returns exact latest ID for AAD match
+  const rLatest = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/photo?id=cf_1796927791000&allow_latest=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rLatest.status, 200);
+  const latestJson = await rLatest.json();
+  assert.equal(latestJson.id, "mot_1796927789511");
+  assert.equal(latestJson.sdcp, opaqueBlob);
+});

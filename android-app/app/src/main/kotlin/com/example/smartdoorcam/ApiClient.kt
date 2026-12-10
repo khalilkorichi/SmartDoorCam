@@ -554,6 +554,57 @@ object DoorApiClient {
         return requestJsonSync(targetCfg, "/api/fcm/wake", "POST", body).optBoolean("ok", false)
     }
 
+    /** Uploads an already-encrypted ephemeral `SDCP1:` doorway photo blob (120s TTL) to the standalone relay. */
+    fun uploadEncryptedRelayPhotoSync(
+        cfg: ServerConfig,
+        eventId: String,
+        wireSdcp: String,
+        relayTokenOverride: String = ""
+    ): Boolean {
+        val cleanId = eventId.trim()
+        if (cleanId.length < 4 || !wireSdcp.startsWith(FcmPrivacyEngine.PHOTO_WIRE_PREFIX) ||
+            wireSdcp.length > FcmPrivacyEngine.MAX_PHOTO_WIRE_BYTES
+        ) {
+            return false
+        }
+        val (targetUrl, authToken) = resolveRelayTarget(cfg, relayTokenOverride)
+        if (targetUrl.isBlank() || authToken.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return false
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl, apiToken = authToken)
+        val body = JSONObject()
+            .put("id", cleanId)
+            .put("sdcp", wireSdcp)
+        return requestJsonSync(targetCfg, "/api/fcm/photo", "POST", body).optBoolean("ok", false)
+    }
+
+    /** Fetches an opaque ephemeral `SDCP1:` encrypted photo blob from the standalone relay; returns `(actualEventId, wireSdcp)`. */
+    fun fetchEncryptedRelayPhotoSync(
+        cfg: ServerConfig,
+        eventId: String,
+        allowLatestFallback: Boolean = false,
+        relayTokenOverride: String = ""
+    ): Pair<String, String>? {
+        val (targetUrl, authToken) = resolveRelayTarget(cfg, relayTokenOverride)
+        if (targetUrl.isBlank() || authToken.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return null
+        }
+        val cleanId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64).ifBlank { "latest" }
+        val encodedId = java.net.URLEncoder.encode(cleanId, "UTF-8")
+        val path = buildString {
+            append("/api/fcm/photo?id=")
+            append(encodedId)
+            if (allowLatestFallback) append("&allow_latest=1")
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl, apiToken = authToken)
+        val res = requestJsonSync(targetCfg, path, "GET")
+        if (!res.optBoolean("ok", false)) return null
+        val actualId = res.optString("id", "").trim()
+        val sdcp = res.optString("sdcp", "").trim()
+        if (actualId.isEmpty() || !sdcp.startsWith(FcmPrivacyEngine.PHOTO_WIRE_PREFIX)) return null
+        return actualId to sdcp
+    }
+
     fun triggerServerFcmTestWakeSync(
         cfg: ServerConfig,
         relayTokenOverride: String = ""

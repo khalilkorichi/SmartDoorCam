@@ -1486,7 +1486,7 @@ object LocalMediaStore {
     ).event
 
     /** Fast local check whether a visit-lifecycle event already exists within ±[windowSec] of [targetEpochSec]. */
-    fun hasRecentVisitEventWithin(ctx: Context, targetEpochSec: Long, windowSec: Long = 55L): Boolean {
+    fun hasRecentVisitEventWithin(ctx: Context, targetEpochSec: Long, windowSec: Long = 85L): Boolean {
         if (targetEpochSec <= 0L) return false
         return getEvents(ctx).any { ev ->
             if (!VisitEventCoalescer.isVisitLifecycleKind(ev.kind)) return@any false
@@ -1526,9 +1526,9 @@ object LocalMediaStore {
                 val sec = tsMs / 1_000L
                 val isDoorbell = item.kind == "doorbell_ring"
                 val alreadyCovered = (item.id in existingIds) || if (isDoorbell) {
-                    preExistingDoorbellSecs.any { kotlin.math.abs(it - sec) <= 45L }
+                    preExistingDoorbellSecs.any { kotlin.math.abs(it - sec) <= 90L }
                 } else {
-                    preExistingVisitSecs.any { kotlin.math.abs(it - sec) <= 45L }
+                    preExistingVisitSecs.any { kotlin.math.abs(it - sec) <= 90L }
                 }
                 if (alreadyCovered) {
                     val snap = item.snapshotUrl?.substringBefore('?')?.trim().orEmpty()

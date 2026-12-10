@@ -178,6 +178,23 @@ object HeadlessBurstCoordinator {
         onServiceBannerChanged: (String?) -> Unit = {}
     ): BurstOutcome {
         val appCtx = ctx.applicationContext
+        val role = cfg.resolvedDeviceRole()
+        val roleAllowed = manualTest || if (fastDoorbellCallCapture) {
+            MultiDeviceRolePolicy.shouldRunDoorbellBackgroundBurst(role, cfg.operationMode)
+        } else {
+            MultiDeviceRolePolicy.shouldRunBackgroundHeadlessBurst(role, cfg.operationMode)
+        }
+        if (!roleAllowed) {
+            val skipAr = "متوقف تلقائياً لدور الجهاز (${role.labelAr})"
+            Log.d(TAG, "Skipped headless burst due to DeviceRole=$role trigger=$trigger")
+            _status.update {
+                it.copy(
+                    lastSkipReason = BurstSkipReason.DISABLED,
+                    lastOutcomeLabel = "خامل • $skipAr"
+                )
+            }
+            return BurstOutcome(executed = false, skipReason = BurstSkipReason.DISABLED, summaryLabel = skipAr)
+        }
         runCatching { TuyaWebRtcMqttManager.init(appCtx) }
         runCatching { NetworkStateMonitor.start(appCtx) }
         val now = System.currentTimeMillis()

@@ -19,6 +19,8 @@ val safeUpdateRepo = if (
   "khalilkorichi/SmartDoorCam"
 }
 
+val hasGoogleServicesConfig = file("google-services.json").exists()
+
 android {
   namespace = "com.example.smartdoorcam"
   compileSdk {
@@ -30,12 +32,13 @@ android {
     applicationId = "com.example.smartdoorcam"
     minSdk = 26
     targetSdk = 36
-    versionCode = 47
-    versionName = "3.36.0"
+    versionCode = 48
+    versionName = "3.37.0"
     // Public GitHub Releases endpoint only — ZERO GitHub tokens or secrets in BuildConfig!
     buildConfigField("String", "GITHUB_UPDATE_REPO", "\"$safeUpdateRepo\"")
     buildConfigField("String", "GITHUB_REPO_URL", "\"https://github.com/$safeUpdateRepo\"")
     buildConfigField("String", "GITHUB_LATEST_RELEASE_API", "\"https://api.github.com/repos/$safeUpdateRepo/releases/latest\"")
+    buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
     // ZERO hardcoded secrets or credentials in BuildConfig!
     // All Tuya secrets and API tokens are entered at runtime or imported via PIN-encrypted SDC2 bundles
     // and sealed exclusively inside hardware-backed Android Keystore (AES-256-GCM).
@@ -85,5 +88,12 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.onnxruntime.android)
   implementation(libs.stream.webrtc.android)
+  // Firebase Cloud Messaging ONLY (Zero-Knowledge Data-Only Wake) — NEVER add analytics/crashlytics/storage/firestore!
+  implementation(libs.firebase.messaging)
   testImplementation("junit:junit:4.13.2")
+}
+
+// Conditional Google Services plugin: builds & tests cleanly both WITH and WITHOUT app/google-services.json!
+if (hasGoogleServicesConfig) {
+  apply(plugin = "com.google.gms.google-services")
 }

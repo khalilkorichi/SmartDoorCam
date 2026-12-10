@@ -1,5 +1,6 @@
 use crate::config::{AppSettings, EnvConfig};
 use crate::dpapi;
+use crate::fcm::FcmDispatcher;
 use crate::tls_cert::{load_or_create_lan_tls, LanTlsIdentity};
 use crate::tuya::{DeviceSummary, TuyaClient};
 use crate::video_crypto;
@@ -159,10 +160,17 @@ pub struct AppState {
     pub recordings_dir: PathBuf,
     pub snapshots_dir: PathBuf,
     pub faces_dir: PathBuf,
+    pub fcm: Arc<FcmDispatcher>,
+    pub relay_only: bool,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn init(env: EnvConfig) -> Result<Arc<Self>> {
+        Self::init_with_options(env, false)
+    }
+
+    pub fn init_with_options(env: EnvConfig, relay_only: bool) -> Result<Arc<Self>> {
         let data_dir = env.root_dir.join("data");
         let recordings_dir = env.root_dir.join("recordings");
         let snapshots_dir = env.root_dir.join("snapshots");
@@ -212,6 +220,8 @@ impl AppState {
             &tls.cert_sha256_hex[..16.min(tls.cert_sha256_hex.len())]
         );
 
+        let fcm = FcmDispatcher::init(&env.root_dir, &data_dir, relay_only);
+
         Ok(Arc::new(Self {
             env,
             tuya,
@@ -234,6 +244,8 @@ impl AppState {
             recordings_dir,
             snapshots_dir,
             faces_dir,
+            fcm,
+            relay_only,
         }))
     }
 
@@ -242,13 +254,15 @@ impl AppState {
         let s_clone = new_settings.clone();
         tokio::task::spawn_blocking(move || s_clone.save(&p)).await??;
         *self.settings.write().await = new_settings.clone();
-        // Notify AI worker of updated settings
-        let _ = self
-            .ai_http
-            .post("http://127.0.0.1:8788/config")
-            .json(&new_settings)
-            .send()
-            .await;
+        // Notify AI worker of updated settings (skip in lightweight --fcm-relay-only mode!)
+        if !self.relay_only {
+            let _ = self
+                .ai_http
+                .post("http://127.0.0.1:8788/config")
+                .json(&new_settings)
+                .send()
+                .await;
+        }
         self.broadcast_sse("config_updated", json!({"ok": true}));
         Ok(())
     }
@@ -274,6 +288,8 @@ impl AppState {
         let p = self.data_dir.join("events.json");
         let _ = tokio::task::spawn_blocking(move || save_json_vec(&p, &snapshot_to_save)).await;
         self.broadcast_sse("event", serde_json::to_value(&evt).unwrap_or_default());
+        // Zero-Knowledge E2EE FCM wake fan-out (strictly kind + event_id + unix_ts — ZERO PII/photos/names!)
+        self.fcm.spawn_event_wake(&evt.kind, &evt.id, evt.unix_ts);
         evt
     }
 
@@ -473,8 +489,10 @@ fn detect_lan_ip() -> Option<String> {
 
 /// Spawns background warm-token refresher & Tuya doorbell/motion shadow poller
 pub fn start_background_tasks(state: Arc<AppState>) {
-    // 0. Seal any legacy plaintext recordings into SDCV1 asynchronously at startup
-    state.encrypt_unsealed_recordings_bg();
+    // 0. Seal any legacy plaintext recordings into SDCV1 asynchronously at startup (skip in lightweight relay-only mode)
+    if !state.relay_only {
+        state.encrypt_unsealed_recordings_bg();
+    }
 
     // 1. Warm token refresher (keeps Tuya OpenAPI token hot so Door Open is sub-second!)
     let s1 = state.clone();
@@ -497,7 +515,13 @@ pub fn start_background_tasks(state: Arc<AppState>) {
         let mut last_motion_ts: i64 = 0;
         let mut first_run = true;
         loop {
-            let poll_sec = s2.settings.read().await.tuya_poll_seconds;
+            let configured_poll = s2.settings.read().await.tuya_poll_seconds;
+            // In lightweight relay-only mode, default to quota-safe 30s single-call shadow polling (~86k calls/mo < 100k free tier!)
+            let poll_sec = if s2.relay_only && configured_poll == 0 {
+                30
+            } else {
+                configured_poll
+            };
             if !first_run && poll_sec == 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 continue;
@@ -506,7 +530,51 @@ pub fn start_background_tasks(state: Arc<AppState>) {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 continue;
             }
-            if let Ok(summary) = s2.tuya.get_device_summary().await {
+            if s2.relay_only {
+                // Quota-safe 1-API-call trigger shadow check (never calls /v1.0/devices/{id}!)
+                if let Ok((db_ts, mot_ts)) = s2.tuya.poll_trigger_shadow_only().await {
+                    if first_run {
+                        last_doorbell_ts = db_ts;
+                        last_motion_ts = mot_ts;
+                        first_run = false;
+                    } else {
+                        if db_ts > last_doorbell_ts {
+                            last_doorbell_ts = db_ts;
+                            s2.push_event(SecurityEvent {
+                                id: format!("db_{}", db_ts),
+                                timestamp: String::new(),
+                                unix_ts: 0,
+                                kind: "doorbell_ring".to_string(),
+                                severity: "info".to_string(),
+                                title: "رنين جرس الباب".to_string(),
+                                details: "ضغط على جرس الباب".to_string(),
+                                person_name: None,
+                                snapshot_url: None,
+                                video_url: None,
+                                latency_ms: None,
+                            })
+                            .await;
+                        }
+                        if mot_ts > last_motion_ts {
+                            last_motion_ts = mot_ts;
+                            s2.push_event(SecurityEvent {
+                                id: format!("mot_{}", mot_ts),
+                                timestamp: String::new(),
+                                unix_ts: 0,
+                                kind: "motion".to_string(),
+                                severity: "info".to_string(),
+                                title: "حركة أمام الباب".to_string(),
+                                details: "تم رصد حركة قرب الباب".to_string(),
+                                person_name: None,
+                                snapshot_url: None,
+                                video_url: None,
+                                latency_ms: None,
+                            })
+                            .await;
+                        }
+                    }
+                }
+            } else if let Ok(summary) = s2.tuya.get_device_summary().await {
                 if first_run {
                     last_doorbell_ts = summary.last_doorbell_ts;
                     last_motion_ts = summary.last_motion_ts;

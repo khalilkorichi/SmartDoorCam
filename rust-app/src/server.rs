@@ -305,6 +305,59 @@ fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
+fn is_configured_extra_host(host_part: &str) -> bool {
+    if let Ok(extra) = std::env::var("SDC_ALLOWED_HOSTS") {
+        for allowed in extra
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if host_part == allowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_loopback_host_header(host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return true;
+    };
+    let h = raw.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    let Some((host_part, _)) = split_host_and_port(&h) else {
+        return false;
+    };
+    host_part == "127.0.0.1" || host_part == "localhost" || host_part == "::1"
+}
+
+fn is_trusted_local_desktop_bootstrap(
+    req: &HttpRequest,
+    peer: SocketAddr,
+    relay_only: bool,
+) -> bool {
+    if relay_only || !peer.ip().is_loopback() {
+        return false;
+    }
+    // Never treat reverse-proxied internet traffic arriving via 127.0.0.1 as a trusted local desktop WebView!
+    for hdr in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "cf-connecting-ip",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    ] {
+        if req.headers.contains_key(hdr) {
+            return false;
+        }
+    }
+    is_loopback_host_header(req.headers.get("host").map(|s| s.as_str()))
+}
+
 fn is_allowed_host(host_header: Option<&str>, lan_ip: &str, port: u16) -> bool {
     let Some(raw) = host_header else {
         return true;
@@ -316,6 +369,14 @@ fn is_allowed_host(host_header: Option<&str>, lan_ip: &str, port: u16) -> bool {
     let Some((host_part, opt_port)) = split_host_and_port(&h) else {
         return false;
     };
+    // Reverse-proxy / VPS deployments (e.g. Nginx/Caddy forwarding Host: relay.yourdomain.com -> 127.0.0.1:8787)
+    // omit the internal port or pass 443/80; check explicit SDC_ALLOWED_HOSTS before the local port gate.
+    if is_configured_extra_host(host_part) {
+        return match opt_port {
+            None => true,
+            Some(p) => p == port || p == 443 || p == 80,
+        };
+    }
     let port_ok = match opt_port {
         Some(p) => p == port,
         None => port == 80 || port == 443,
@@ -355,6 +416,16 @@ fn resolve_allowed_origin(origin_header: Option<&str>, lan_ip: &str, port: u16) 
     let Some((host_part, opt_port)) = split_host_and_port(authority) else {
         return Err(());
     };
+    if is_https && is_configured_extra_host(host_part) {
+        let proxy_port_ok = match opt_port {
+            None => true,
+            Some(p) => p == port || p == 443,
+        };
+        if proxy_port_ok {
+            return Ok(Some(o.to_string()));
+        }
+        return Err(());
+    }
     let port_ok = match opt_port {
         Some(p) => p == port,
         None => (is_https && port == 443) || (!is_https && port == 80),
@@ -573,6 +644,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        if state.relay_only {
+            return resp
+                .json(404, json!({ "ok": false, "error": "وضع وسيط الإشعارات لا يشغّل واجهة الويب" }))
+                .await;
+        }
         let nonce = generate_csp_nonce();
         let sec_hdrs = build_html_security_headers(&nonce);
         let is_doc = req
@@ -581,7 +657,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .map(|d| d.eq_ignore_ascii_case("document") || d.eq_ignore_ascii_case("empty"))
             .unwrap_or(true);
         let html_base = INDEX_HTML.replace("{{CSP_NONCE}}", &nonce);
-        if peer.ip().is_loopback() && is_doc {
+        if is_trusted_local_desktop_bootstrap(&req, peer, state.relay_only) && is_doc {
             let tok_js = serde_json::to_string(&state.env.server_api_token)
                 .unwrap_or_else(|_| "\"\"".to_string())
                 .replace('<', "\\u003c");
@@ -612,6 +688,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     if req.method == "GET" && req.path == "/player" {
+        if state.relay_only {
+            return resp
+                .json(404, json!({ "ok": false, "error": "وضع وسيط الإشعارات لا يشغّل واجهة الويب" }))
+                .await;
+        }
         let nonce = generate_csp_nonce();
         let sec_hdrs = build_html_security_headers(&nonce);
         let is_doc = req
@@ -620,7 +701,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .map(|d| d.eq_ignore_ascii_case("document") || d.eq_ignore_ascii_case("empty"))
             .unwrap_or(true);
         let html_base = PLAYER_HTML.replace("{{CSP_NONCE}}", &nonce);
-        if peer.ip().is_loopback() && is_doc {
+        if is_trusted_local_desktop_bootstrap(&req, peer, state.relay_only) && is_doc {
             let tok_js = serde_json::to_string(&state.env.server_api_token)
                 .unwrap_or_else(|_| "\"\"".to_string())
                 .replace('<', "\\u003c");
@@ -744,13 +825,49 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    // 4b) FCM endpoints Rate Limiting (prevent test push floods and disk write spam)
+    if req.method == "POST" && req.path == "/api/fcm/test" {
+        let allowed = state
+            .rate_limiter
+            .lock()
+            .map(|mut rl| rl.check_and_record(peer.ip(), "fcm_test", 3, Duration::from_secs(60)))
+            .unwrap_or(true);
+        if !allowed {
+            return resp
+                .json(
+                    429,
+                    json!({ "ok": false, "error": "تم تجاوز الحد الأقصى لاختبارات الإشعارات — انتظر دقيقة" }),
+                )
+                .await;
+        }
+    }
+    if req.method == "POST"
+        && (req.path == "/api/fcm/register"
+            || req.path == "/api/fcm/unregister"
+            || req.path == "/api/fcm/key")
+    {
+        let allowed = state
+            .rate_limiter
+            .lock()
+            .map(|mut rl| rl.check_and_record(peer.ip(), "fcm_admin", 10, Duration::from_secs(60)))
+            .unwrap_or(true);
+        if !allowed {
+            return resp
+                .json(
+                    429,
+                    json!({ "ok": false, "error": "تم تجاوز حد طلبات إدارة الإشعارات — حاول لاحقاً" }),
+                )
+                .await;
+        }
+    }
+
     // --- HEALTH (NEVER leaks api_token & never stalls 600ms waiting on Python AI!) ---
     if req.method == "GET" && req.path == "/api/health" {
         let summary = state.device_summary.read().await.clone();
         let mut overlay = state.latest_overlay.read().await.clone();
         let now_ms = Local::now().timestamp_millis();
         let overlay_fresh = overlay.updated_at > 0 && (now_ms - overlay.updated_at) < 3000;
-        if !overlay_fresh {
+        if !state.relay_only && !overlay_fresh {
             if let Ok(r) = state
                 .ai_http
                 .get("http://127.0.0.1:8788/health")
@@ -1437,6 +1554,83 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 200,
                 json!({ "ok": true, "filename": fname, "url": url, "size_bytes": size_bytes }),
             )
+            .await;
+    }
+
+    // --- ZERO-KNOWLEDGE E2EE FCM WAKE MANAGEMENT (Protected by Bearer API Token + Rate Limit) ---
+    if req.method == "GET" && req.path == "/api/fcm/status" {
+        let st = state.fcm.status().await;
+        return resp.json(200, serde_json::to_value(&st).unwrap_or(json!({ "ok": true }))).await;
+    }
+    if req.method == "POST" && req.path == "/api/fcm/register" {
+        let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+            return resp.json(400, json!({ "ok": false, "error": "صيغة JSON غير صالحة" })).await;
+        };
+        let token = v["token"].as_str().unwrap_or("");
+        let role = v["role"].as_str().unwrap_or("family_member");
+        let label = v["label"].as_str().unwrap_or("");
+        return match state.fcm.register_device(token, role, label).await {
+            Ok(count) => resp.json(200, json!({ "ok": true, "device_count": count })).await,
+            Err(e) => {
+                let raw = e.to_string();
+                let is_bad_req = raw.contains("invalid FCM");
+                eprintln!("[fcm] /api/fcm/register failed: {}", raw);
+                let (status, user_msg) = if is_bad_req {
+                    (400, "رمز الإشعارات المرسل غير صالح")
+                } else {
+                    (500, "تعذر حفظ تسجيل الجهاز على الخادم")
+                };
+                resp.json(status, json!({ "ok": false, "error": user_msg })).await
+            }
+        };
+    }
+    if req.method == "POST" && req.path == "/api/fcm/unregister" {
+        let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+            return resp.json(400, json!({ "ok": false, "error": "صيغة JSON غير صالحة" })).await;
+        };
+        let token = v["token"].as_str().unwrap_or("");
+        if token.trim().is_empty() {
+            return resp.json(400, json!({ "ok": false, "error": "رمز الجهاز مفقود" })).await;
+        }
+        return match state.fcm.unregister_device(token).await {
+            Ok(removed) => resp.json(200, json!({ "ok": true, "removed": removed })).await,
+            Err(e) => {
+                eprintln!("[fcm] /api/fcm/unregister failed: {}", e);
+                resp.json(500, json!({ "ok": false, "error": "تعذر إلغاء تسجيل الجهاز على الخادم" })).await
+            }
+        };
+    }
+    if req.method == "POST" && req.path == "/api/fcm/key" {
+        let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+            return resp.json(400, json!({ "ok": false, "error": "صيغة JSON غير صالحة" })).await;
+        };
+        let key_b64 = v["key_b64"].as_str().unwrap_or("");
+        return match state.fcm.set_family_key_b64(key_b64).await {
+            Ok(fp) => resp.json(200, json!({ "ok": true, "key_fingerprint": fp })).await,
+            Err(e) => {
+                let raw = e.to_string();
+                let is_bad_req = raw.contains("empty") || raw.contains("32 bytes") || raw.contains("Invalid");
+                eprintln!("[fcm] /api/fcm/key failed: {}", raw);
+                let (status, user_msg) = if is_bad_req {
+                    (400, "صيغة المفتاح العائلي غير صالحة")
+                } else {
+                    (500, "تعذر حفظ المفتاح العائلي على الخادم")
+                };
+                resp.json(status, json!({ "ok": false, "error": user_msg })).await
+            }
+        };
+    }
+    if req.method == "POST" && req.path == "/api/fcm/test" {
+        let summary = state.fcm.send_test_wake().await;
+        let code = if summary.ok {
+            200
+        } else if summary.upstream_error {
+            502
+        } else {
+            400
+        };
+        return resp
+            .json(code, serde_json::to_value(&summary).unwrap_or(json!({ "ok": false })))
             .await;
     }
 
@@ -2141,5 +2335,45 @@ mod security_tests {
 
         // Plaintext payload (missing enc_v) must be rejected
         assert!(decrypt_lan_sync_envelope(tok, &json!({"faces": []}), now).is_err());
+    }
+
+    #[test]
+    fn reverse_proxy_host_allowlist_and_bootstrap_hardening() {
+        std::env::set_var("SDC_ALLOWED_HOSTS", "relay.example.com, cam2.example.org");
+        // Reverse-proxied portless Host header targeting internal port 8787 must be accepted
+        assert!(is_allowed_host(Some("relay.example.com"), "192.168.1.10", 8787));
+        assert!(is_allowed_host(Some("relay.example.com:443"), "192.168.1.10", 8787));
+        assert!(is_allowed_host(Some("cam2.example.org:8787"), "192.168.1.10", 8787));
+        assert!(!is_allowed_host(Some("evil.example.com"), "192.168.1.10", 8787));
+        assert!(resolve_allowed_origin(Some("https://relay.example.com"), "192.168.1.10", 8787).is_ok());
+        assert!(resolve_allowed_origin(Some("http://relay.example.com"), "192.168.1.10", 8787).is_err());
+
+        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let make_req = |hdrs: &[(&str, &str)]| {
+            let mut headers = HashMap::new();
+            for (k, v) in hdrs {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            HttpRequest {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                query: String::new(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+
+        // Direct desktop WebView on loopback with loopback Host is trusted when NOT relay_only
+        let direct_local = make_req(&[("host", "127.0.0.1:8787")]);
+        assert!(is_trusted_local_desktop_bootstrap(&direct_local, loopback_peer, false));
+        // relay_only mode NEVER injects desktop bootstrap token
+        assert!(!is_trusted_local_desktop_bootstrap(&direct_local, loopback_peer, true));
+        // Reverse proxy forwarding to 127.0.0.1 with external Host or X-Forwarded-For is NEVER trusted
+        let proxied_host = make_req(&[("host", "relay.example.com")]);
+        assert!(!is_trusted_local_desktop_bootstrap(&proxied_host, loopback_peer, false));
+        let proxied_xff = make_req(&[("host", "127.0.0.1:8787"), ("x-forwarded-for", "203.0.113.5")]);
+        assert!(!is_trusted_local_desktop_bootstrap(&proxied_xff, loopback_peer, false));
+
+        std::env::remove_var("SDC_ALLOWED_HOSTS");
     }
 }

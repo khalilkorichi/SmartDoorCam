@@ -8521,6 +8521,9 @@ internal fun SettingsPage(
     var pulsarInstant by remember(cfg.pulsarInstantEnabled) { mutableStateOf(cfg.pulsarInstantEnabled) }
     var doorbellFullScreen by remember(cfg.doorbellFullScreenEnabled) { mutableStateOf(cfg.doorbellFullScreenEnabled) }
     var doorbellTimeoutSec by remember(cfg.doorbellRingTimeoutSec) { mutableStateOf(cfg.doorbellRingTimeoutSec) }
+    var deviceRole by remember(cfg.deviceRole) { mutableStateOf(cfg.resolvedDeviceRole()) }
+    var fcmEnabled by remember(cfg.fcmEnabled) { mutableStateOf(cfg.fcmEnabled) }
+    var fcmRelayUrl by remember(cfg.fcmRelayUrl) { mutableStateOf(cfg.fcmRelayUrl) }
 
     // Hardware-encrypted Tuya Direct Cloud credentials (loaded via O(1) RAM cache or off main thread!)
     var credsLoaded by remember { mutableStateOf(SecureCredentialsStore.peekCachedCredentials() != null) }
@@ -8625,7 +8628,10 @@ internal fun SettingsPage(
         autoCheckUpdates = autoCheckUpdates,
         pulsarInstantEnabled = pulsarInstant,
         doorbellFullScreenEnabled = doorbellFullScreen,
-        doorbellRingTimeoutSec = doorbellTimeoutSec
+        doorbellRingTimeoutSec = doorbellTimeoutSec,
+        deviceRole = deviceRole.wireValue,
+        fcmEnabled = fcmEnabled,
+        fcmRelayUrl = fcmRelayUrl
     )
 
     Column(
@@ -8847,6 +8853,43 @@ internal fun SettingsPage(
                                 val clamped = DoorbellCallEngine.clampTimeoutSeconds(sec)
                                 doorbellTimeoutSec = clamped
                                 onSaveLocal(buildCurrentCfg().copy(doorbellRingTimeoutSec = clamped), true)
+                            },
+                            onToast = onToast
+                        )
+                        }
+
+                        // Zero-Knowledge Encrypted Family Push & Multi-Device Role Policy Card
+                        item(key = "set_conn_fcm_family", contentType = "card") {
+                        SettingsFcmFamilyCard(
+                            cfg = buildCurrentCfg(),
+                            deviceRole = deviceRole,
+                            fcmEnabled = fcmEnabled,
+                            fcmRelayUrl = fcmRelayUrl,
+                            onSelectDeviceRole = { role ->
+                                deviceRole = role
+                                val nextCfg = buildCurrentCfg().copy(deviceRole = role.wireValue)
+                                onSaveLocal(nextCfg, true)
+                                if (nextCfg.fcmEnabled && nextCfg.effectiveFcmRelayUrl().isNotBlank() && nextCfg.apiToken.isNotBlank()) {
+                                    scope.launch { FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg) }
+                                }
+                            },
+                            onToggleFcmEnabled = { enabled ->
+                                fcmEnabled = enabled
+                                val nextCfg = buildCurrentCfg().copy(fcmEnabled = enabled)
+                                onSaveLocal(nextCfg, true)
+                                if (nextCfg.effectiveFcmRelayUrl().isNotBlank() && nextCfg.apiToken.isNotBlank()) {
+                                    scope.launch {
+                                        if (enabled) {
+                                            FcmFamilyKeyManager.syncRegistrationWithServer(ctx, nextCfg)
+                                        } else {
+                                            FcmFamilyKeyManager.unregisterFromServer(ctx, nextCfg)
+                                        }
+                                    }
+                                }
+                            },
+                            onSaveRelayUrl = { relay ->
+                                fcmRelayUrl = relay
+                                onSaveLocal(buildCurrentCfg().copy(fcmRelayUrl = relay), false)
                             },
                             onToast = onToast
                         )

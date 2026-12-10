@@ -17,6 +17,16 @@ keystore.properties
 *.p8
 google-services.json
 **/google-services.json
+!**/google-services.json.example
+firebase-service-account*.json
+**/firebase-service-account*.json
+*firebase-adminsdk*.json
+**/*firebase-adminsdk*.json
+!**/firebase-service-account.example.json
+fcm_e2ee_key*
+**/fcm_e2ee_key*
+fcm_devices.json
+**/fcm_devices.json
 secrets.properties
 **/secrets.properties
 

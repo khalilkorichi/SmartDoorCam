@@ -1004,6 +1004,38 @@ fun SettingsCardRowsSkeleton(rowCount: Int = 4, modifier: Modifier = Modifier) {
 }
 
 @Composable
+fun SettingsFcmStatusSkeleton(modifier: Modifier = Modifier) {
+    val p = LocalAppPalette.current
+    SkeletonContainer(announcementAr = "جاري فحص حالة التشفير العائلي", modifier = modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = p.surface2,
+            border = BorderStroke(1.dp, p.border),
+            shadowElevation = 0.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                repeat(2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SkeletonTextLine(width = 118.dp, height = 14.dp)
+                        SkeletonTextLine(width = 96.dp, height = 14.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun SettingsFieldsSkeleton(fieldCount: Int = 5, modifier: Modifier = Modifier) {
     val p = LocalAppPalette.current
     SkeletonContainer(announcementAr = "جاري تحميل بيانات الربط", modifier = modifier.fillMaxWidth()) {

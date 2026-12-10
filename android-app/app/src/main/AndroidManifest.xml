@@ -28,6 +28,32 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SmartDoorCam">
 
+        <!-- Strict Zero-Telemetry Firebase Metadata: Analytics & Ad ID permanently disabled; Messaging controlled cleanly -->
+        <meta-data
+            android:name="firebase_analytics_collection_deactivated"
+            android:value="true" />
+        <meta-data
+            android:name="firebase_analytics_collection_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="google_analytics_adid_collection_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="google_analytics_default_allow_analytics_storage"
+            android:value="false" />
+        <meta-data
+            android:name="google_analytics_default_allow_ad_storage"
+            android:value="false" />
+        <meta-data
+            android:name="google_analytics_default_allow_ad_user_data"
+            android:value="false" />
+        <meta-data
+            android:name="google_analytics_default_allow_ad_personalization_signals"
+            android:value="false" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="true" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
@@ -113,6 +139,15 @@
             android:name=".AlertMonitorService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Non-exported Zero-Knowledge E2EE FCM Wake Receiver (Data-Only SDCM1:) -->
+        <service
+            android:name=".SmartDoorCamMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
 
         <!-- Strictly scoped FileProvider exposing ONLY temporary share_tmp/, sdcf_export/, and updates/ cache subdirs -->
         <provider

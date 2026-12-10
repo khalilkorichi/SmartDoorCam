@@ -11,6 +11,7 @@ enum class DoorbellTriggerSource {
     PULSAR_INSTANT,
     CLOUD_POLL,
     PC_SERVER_SSE,
+    FCM_WAKE,
     SIMULATED_TEST
 }
 
@@ -203,6 +204,7 @@ object DoorbellCallEngine {
         DoorbellTriggerSource.PULSAR_INSTANT -> "استقبال فوري"
         DoorbellTriggerSource.CLOUD_POLL -> "سحابة"
         DoorbellTriggerSource.PC_SERVER_SSE -> "خادم محلي"
+        DoorbellTriggerSource.FCM_WAKE -> "إشعار عائلي مشفّر"
         DoorbellTriggerSource.SIMULATED_TEST -> "معاينة تجريبية"
     }
 

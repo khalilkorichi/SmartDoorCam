@@ -35,11 +35,16 @@ class BackgroundPollReceiver : BroadcastReceiver() {
         if (intent.action != AlertMonitorService.ACTION_ALARM_WAKE_POLL) return
         val appCtx = context.applicationContext
         val cfgFast = runCatching { AppPrefs.loadFastUiOnly(appCtx) }.getOrNull() ?: return
-        val effectivePollSec = TuyaPulsarProtocol.effectiveFallbackPollSeconds(
-            configuredPollSeconds = cfgFast.cloudPollSeconds,
-            pulsarInstantEnabled = cfgFast.pulsarInstantEnabled,
-            pulsarState = TuyaPulsarClient.status.value.state
-        )
+        val roleCaps = MultiDeviceRolePolicy.capabilitiesFor(cfgFast.resolvedDeviceRole(), cfgFast.operationMode, cfgFast.fcmEnabled)
+        val effectivePollSec = if (roleCaps.allowFallbackCloudPoll) {
+            TuyaPulsarProtocol.effectiveFallbackPollSeconds(
+                configuredPollSeconds = cfgFast.cloudPollSeconds,
+                pulsarInstantEnabled = cfgFast.pulsarInstantEnabled && roleCaps.allowTuyaPulsar,
+                pulsarState = TuyaPulsarClient.status.value.state
+            )
+        } else {
+            0
+        }
         if (!cfgFast.alertsEnabled || effectivePollSec <= 0) {
             AlertMonitorService.cancelWakeAlarm(appCtx)
             return
@@ -77,6 +82,10 @@ class AlertMonitorService : Service() {
 
         @Volatile
         var isActive: Boolean = false
+            private set
+
+        @Volatile
+        var isLanSseActive: Boolean = false
             private set
 
         private val pollWakeSignal = Semaphore(0)
@@ -335,45 +344,61 @@ class AlertMonitorService : Service() {
                         // Always monitor automatic Night Watch start & end schedule transitions
                         NightWatchTransitionTracker.checkAndNotify(applicationContext)
 
-                        if (DoorRepository.usesDirectCloud(cfg)) {
+                        val role = cfg.resolvedDeviceRole()
+                        val useDirectCloudMonitor = DoorRepository.usesDirectCloud(cfg) && role != DeviceRole.HOME_SERVER_CLIENT
+                        if (useDirectCloudMonitor) {
+                            isLanSseActive = false
+                            val roleCaps = MultiDeviceRolePolicy.capabilitiesFor(role, cfg.operationMode, cfg.fcmEnabled)
+                            val allowPulsar = MultiDeviceRolePolicy.shouldRunTuyaPulsar(
+                                role = role,
+                                operationMode = cfg.operationMode,
+                                alertsEnabled = cfg.alertsEnabled,
+                                pulsarInstantEnabled = cfg.pulsarInstantEnabled
+                            )
                             val creds = SecureCredentialsStore.load(applicationContext)
-                            // Start or keep 1–2s Tuya Pulsar WSS consumer synchronized with user setting & credentials
-                            TuyaPulsarClient.startOrUpdate(
-                                creds = creds,
-                                enabled = cfg.alertsEnabled && cfg.pulsarInstantEnabled,
-                                isOnline = { NetworkStateMonitor.currentKind(applicationContext) != NetworkKind.NONE },
-                                onStateFallbackNeeded = { signalImmediatePoll() },
-                                onEvent = { parsedEvent ->
-                                    val isDoorbell = parsedEvent.kind == PulsarEventKind.DOORBELL
-                                    // Acquire bounded WakeLock BEFORE returning from WSS read loop so Doze cannot freeze dispatch!
-                                    acquirePulsarEventWakeLock(applicationContext, 15_000L)
-                                    val queued = submitInstantEvent(isDoorbell = isDoorbell) {
-                                        try {
-                                            handleInstantPulsarEvent(parsedEvent)
-                                        } finally {
-                                            releasePulsarEventWakeLock()
+                            // Enforce MultiDeviceRolePolicy: ONLY PRIMARY connects to Tuya Pulsar WSS;
+                            // FAMILY_MEMBER & HOME_SERVER_CLIENT rely on encrypted FCM wake (0 Failover stealing!).
+                            if (allowPulsar) {
+                                TuyaPulsarClient.startOrUpdate(
+                                    creds = creds,
+                                    enabled = true,
+                                    isOnline = { NetworkStateMonitor.currentKind(applicationContext) != NetworkKind.NONE },
+                                    onStateFallbackNeeded = { signalImmediatePoll() },
+                                    onEvent = { parsedEvent ->
+                                        val isDoorbell = parsedEvent.kind == PulsarEventKind.DOORBELL
+                                        // Acquire bounded WakeLock BEFORE returning from WSS read loop so Doze cannot freeze dispatch!
+                                        acquirePulsarEventWakeLock(applicationContext, 15_000L)
+                                        val queued = submitInstantEvent(isDoorbell = isDoorbell) {
+                                            try {
+                                                handleInstantPulsarEvent(parsedEvent)
+                                            } finally {
+                                                releasePulsarEventWakeLock()
+                                            }
                                         }
+                                        if (!queued) releasePulsarEventWakeLock()
                                     }
-                                    if (!queued) releasePulsarEventWakeLock()
-                                }
-                            )
+                                )
+                            } else {
+                                TuyaPulsarClient.stop("مُدار عبر الإشعارات العائلية (${role.labelAr})")
+                            }
 
-                            val pollSec = TuyaPulsarProtocol.effectiveFallbackPollSeconds(
-                                configuredPollSeconds = cfg.cloudPollSeconds,
-                                pulsarInstantEnabled = cfg.pulsarInstantEnabled,
-                                pulsarState = TuyaPulsarClient.status.value.state
-                            )
+                            val pollSec = if (roleCaps.allowFallbackCloudPoll) {
+                                TuyaPulsarProtocol.effectiveFallbackPollSeconds(
+                                    configuredPollSeconds = cfg.cloudPollSeconds,
+                                    pulsarInstantEnabled = allowPulsar,
+                                    pulsarState = TuyaPulsarClient.status.value.state
+                                )
+                            } else {
+                                0
+                            }
                             if (pollSec <= 0) {
                                 cancelWakeAlarm(applicationContext)
                                 releaseShortPollWakeLock()
-                                // Keep Tuya OAuth token warm in RAM (~0ms when valid; refreshes every ~118m) so instant
-                                // Pulsar motion/doorbell bursts skip the OAuth round-trip (~500ms faster first frame).
-                                // Stagger by 3.5s after service start to avoid racing MainActivity's initial health OAuth call!
-                                // Applies 10-minute backoff on auth/network failure so invalid creds or captive portals never spam quota!
+                                // Keep Tuya OAuth token warm ONLY on PRIMARY (0 idle cloud quota on FAMILY_MEMBER!).
                                 val netNow = NetworkStateMonitor.currentKind(applicationContext)
                                 val nowMs = System.currentTimeMillis()
                                 val pastStartupStagger = (nowMs - loopStartedAtMs) >= 3_500L
-                                if (pastStartupStagger && creds.isConfigured() && cfg.pulsarInstantEnabled && netNow != NetworkKind.NONE) {
+                                if (pastStartupStagger && allowPulsar && creds.isConfigured() && netNow != NetworkKind.NONE) {
                                     val credsSig = "${creds.endpoint}|${creds.accessId}|${creds.deviceId}".hashCode()
                                     val backoffExpired = (nowMs - lastOAuthPrewarmFailMs) >= 600_000L ||
                                         lastOAuthPrewarmNetKind != netNow ||
@@ -465,14 +490,17 @@ class AlertMonitorService : Service() {
                             pollWakeSignal.drainPermits()
                             pollWakeSignal.tryAcquire(waitMs + 5_000L, TimeUnit.MILLISECONDS)
                         } else {
-                            TuyaPulsarClient.stop("وضع خادم الكمبيوتر المحلي نشط")
+                            TuyaPulsarClient.stop("وضع خادم المنزل المحلي نشط")
                             cancelWakeAlarm(applicationContext)
                             releaseShortPollWakeLock()
+                            val sseTargetUrl = cfg.serverUrl.trim().trimEnd('/').ifBlank { cfg.fcmRelayUrl.trim().trimEnd('/') }
+                            val sseCfg = if (sseTargetUrl.isNotBlank()) cfg.copy(serverUrl = sseTargetUrl) else cfg
                             val netKind = NetworkStateMonitor.currentKind(applicationContext)
-                            val targetHost = LanTlsTrust.extractHost(cfg.serverUrl)
+                            val targetHost = LanTlsTrust.extractHost(sseCfg.serverUrl)
                             val isPrivateLanTarget = SecurityCrypto.isLoopbackOrPrivateLanHost(targetHost)
                             val lanReachable = !isPrivateLanTarget || netKind == NetworkKind.WIFI || netKind == NetworkKind.OTHER
-                            if (netKind == NetworkKind.NONE || !lanReachable) {
+                            if (sseTargetUrl.isBlank() || netKind == NetworkKind.NONE || !lanReachable) {
+                                isLanSseActive = false
                                 sseFailureStreak = 0
                                 pollWakeSignal.tryAcquire(
                                     DataBudgetDecisions.computeSseBackoffMs(0, isLanReachableNetwork = false),
@@ -482,17 +510,21 @@ class AlertMonitorService : Service() {
                             }
                             var receivedAnyEvent = false
                             DoorApiClient.listenSseBlocking(
-                                cfg = cfg,
+                                cfg = sseCfg,
                                 isRunning = { running.get() && !Thread.currentThread().isInterrupted },
-                                onConnOpened = { conn -> activeSseConn.set(conn) }
+                                onConnOpened = { conn ->
+                                    activeSseConn.set(conn)
+                                    isLanSseActive = true
+                                }
                             ) { msg ->
                                 receivedAnyEvent = true
                                 sseFailureStreak = 0
                                 if (msg.optString("type") == "event") {
                                     val data = msg.optJSONObject("data") ?: return@listenSseBlocking
-                                    handleIncomingSseEvent(data, cfg)
+                                    handleIncomingSseEvent(data, sseCfg)
                                 }
                             }
+                            isLanSseActive = false
                             activeSseConn.set(null)
                             if (!running.get()) break
                             if (!receivedAnyEvent) sseFailureStreak++
@@ -509,10 +541,13 @@ class AlertMonitorService : Service() {
                         if (!running.get()) break
                         val retryMs = 15_000L
                         val cfgFallback = runCatching { AppPrefs.loadFastUiOnly(applicationContext) }.getOrNull()
-                        val effectiveFallbackPoll = if (cfgFallback != null && DoorRepository.usesDirectCloud(cfgFallback)) {
+                        val fbCaps = cfgFallback?.let {
+                            MultiDeviceRolePolicy.capabilitiesFor(it.resolvedDeviceRole(), it.operationMode, it.fcmEnabled)
+                        }
+                        val effectiveFallbackPoll = if (cfgFallback != null && DoorRepository.usesDirectCloud(cfgFallback) && fbCaps?.allowFallbackCloudPoll == true) {
                             TuyaPulsarProtocol.effectiveFallbackPollSeconds(
                                 configuredPollSeconds = cfgFallback.cloudPollSeconds,
-                                pulsarInstantEnabled = cfgFallback.pulsarInstantEnabled,
+                                pulsarInstantEnabled = cfgFallback.pulsarInstantEnabled && fbCaps.allowTuyaPulsar,
                                 pulsarState = TuyaPulsarClient.status.value.state
                             )
                         } else {
@@ -535,9 +570,22 @@ class AlertMonitorService : Service() {
             }
             workerThread.set(worker)
         } else {
-            // Worker already active: immediately refresh banner & wake sleeping loop when settings/alarm updated!
+            // Worker already active: immediately refresh banner, abort any blocked LAN SSE socket off Main Thread
+            // (so role/URL switches like HOME_SERVER_CLIENT -> PRIMARY/FAMILY_MEMBER take effect immediately!),
+            // and wake sleeping loop when settings/alarm updated.
             updateServiceBanner(cfgFast, null)
-            if (intent?.action == ACTION_WAKE_IMMEDIATE || intent?.action == ACTION_ALARM_WAKE_POLL) {
+            if (intent?.action == ACTION_WAKE_IMMEDIATE) {
+                val sseConn = activeSseConn.getAndSet(null)
+                if (sseConn != null) {
+                    isLanSseActive = false
+                    Thread({
+                        runCatching { sseConn.disconnect() }
+                        signalImmediatePoll()
+                    }, "SmartDoorSseAbort").apply { isDaemon = true; start() }
+                } else {
+                    signalImmediatePoll()
+                }
+            } else if (intent?.action == ACTION_ALARM_WAKE_POLL) {
                 signalImmediatePoll()
             }
         }
@@ -548,6 +596,8 @@ class AlertMonitorService : Service() {
         if (!running.get()) return
         val cfg = runCatching { AppPrefs.load(applicationContext) }.getOrNull() ?: return
         if (!cfg.alertsEnabled || !DoorRepository.usesDirectCloud(cfg)) return
+        if (!MultiDeviceRolePolicy.shouldRunTuyaPulsar(cfg.resolvedDeviceRole(), cfg.operationMode, cfg.alertsEnabled, cfg.pulsarInstantEnabled)) return
+        if (event.eventId.isNotBlank() && !FcmWakeDedupRegistry.recordIfFresh(event.eventId)) return
         val creds = runCatching { SecureCredentialsStore.load(applicationContext) }.getOrNull() ?: return
         if (!creds.isConfigured()) return
 
@@ -856,22 +906,25 @@ class AlertMonitorService : Service() {
     }
 
     private fun buildIdleBannerText(cfg: ServerConfig): String {
-        return if (DoorRepository.usesDirectCloud(cfg)) {
-            when {
-                cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
-                    "استقبال فوري للجرس ومراقبة ذكية نشطة"
-                cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 ->
-                    "استقبال فوري للجرس ومراقبة احتياطية"
-                cfg.pulsarInstantEnabled ->
-                    "استقبال فوري لجرس الباب نشط"
-                cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
-                    "مراقبة ذكية في الخلفية نشطة"
-                cfg.cloudPollSeconds > 0 ->
-                    "مراقبة الجرس والحماية الليلية نشطة"
-                else -> "المراقبة والتنبيهات جاهزة"
-            }
-        } else {
-            "استقبال تنبيهات الجرس والوجوه فورياً"
+        val role = cfg.resolvedDeviceRole()
+        if (role == DeviceRole.FAMILY_MEMBER) {
+            return "وضع فرد العائلة • استقبال الإشعارات الفورية بدون تعارض"
+        }
+        if (role == DeviceRole.HOME_SERVER_CLIENT || !DoorRepository.usesDirectCloud(cfg)) {
+            return "متصل بخادم المنزل • استقبال التنبيهات فورياً"
+        }
+        return when {
+            cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
+                "استقبال فوري للجرس ومراقبة ذكية نشطة"
+            cfg.pulsarInstantEnabled && cfg.cloudPollSeconds > 0 ->
+                "استقبال فوري للجرس ومراقبة احتياطية"
+            cfg.pulsarInstantEnabled ->
+                "استقبال فوري لجرس الباب نشط"
+            cfg.cloudPollSeconds > 0 && cfg.backgroundHeadlessAiEnabled ->
+                "مراقبة ذكية في الخلفية نشطة"
+            cfg.cloudPollSeconds > 0 ->
+                "مراقبة الجرس والحماية الليلية نشطة"
+            else -> "المراقبة والتنبيهات جاهزة"
         }
     }
 
@@ -935,7 +988,13 @@ class AlertMonitorService : Service() {
         val personName = evt.optString("person_name", "").takeIf { it.isNotBlank() && it != "null" }
         val personRole = evt.optString("person_role", "").takeIf { it.isNotBlank() && it != "null" }
         val scheduleName = evt.optString("schedule_name", "").takeIf { it.isNotBlank() && it != "null" }
+        // Only deduplicate doorbell_ring via shared registry (DoorbellCallCoordinator also deduplicates by eventId);
+        // always allow rich LAN SSE non-ring events (carrying personName + snapshotUrl) to render/enrich!
         if (kind.equals("doorbell_ring", ignoreCase = true) || kind.equals("doorbell", ignoreCase = true)) {
+            val sseEvtId = evt.optString("id", "").trim()
+            if (sseEvtId.isNotEmpty() && !FcmWakeDedupRegistry.recordIfFresh(sseEvtId)) {
+                return
+            }
             DoorbellCallCoordinator.startRealDoorbellCall(
                 ctx = applicationContext,
                 cfg = cfg,
@@ -997,6 +1056,7 @@ class AlertMonitorService : Service() {
     private fun stopWorkerSafely() {
         running.set(false)
         isActive = false
+        isLanSseActive = false
         runCatching { TuyaPulsarClient.stop("توقفت خدمة المراقبة الخلفية") }
         cancelWakeAlarm(applicationContext)
         releaseShortPollWakeLock()

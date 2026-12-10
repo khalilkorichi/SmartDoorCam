@@ -115,13 +115,38 @@ pub fn write_encrypted_file(path: &Path, plain: &[u8]) -> Result<()> {
     }
     let sealed = protect_bytes(plain)?;
     let tmp = path.with_file_name(format!(
-        ".tmp_{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+        ".tmp_{}_{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        uuid::Uuid::new_v4().simple()
     ));
-    fs::write(&tmp, &sealed)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&sealed)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, &sealed)?;
+    }
     if fs::rename(&tmp, path).is_err() {
-        fs::write(path, &sealed)?;
-        let _ = fs::remove_file(&tmp);
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow!("atomic rename failed for {}", path.display()));
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, &sealed)?;
+            let _ = fs::remove_file(&tmp);
+        }
     }
     Ok(())
 }
@@ -137,6 +162,7 @@ pub fn read_decrypted_string(path: &Path) -> Result<String> {
 }
 
 /// One-time migration sealing any pre-existing plaintext file with DPAPI `SDCD1` in place.
+#[cfg(windows)]
 pub fn migrate_file_if_plaintext(path: &Path) {
     if !path.is_file() {
         return;
@@ -148,11 +174,17 @@ pub fn migrate_file_if_plaintext(path: &Path) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn migrate_file_if_plaintext(_path: &Path) {
+    // On Unix/Linux, files are protected by strict 0600 permissions instead of Windows DPAPI.
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn dpapi_roundtrip_and_tamper_detection() {
         let secret = b"SmartDoorCam-Biometric-128D-Secret-Payload";
         let sealed = protect_bytes(secret).expect("DPAPI protect");
@@ -172,5 +204,13 @@ mod tests {
         let legacy = b"{\"plain\":true}";
         assert!(!is_dpapi_envelope(legacy));
         assert_eq!(unprotect_bytes(legacy).unwrap(), legacy);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn unix_storage_roundtrip() {
+        let secret = b"SmartDoorCam-Unix-Payload";
+        let sealed = protect_bytes(secret).expect("protect");
+        assert_eq!(unprotect_bytes(&sealed).unwrap(), secret);
     }
 }

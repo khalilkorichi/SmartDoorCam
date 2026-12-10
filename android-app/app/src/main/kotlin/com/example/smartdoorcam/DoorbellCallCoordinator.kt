@@ -125,6 +125,16 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         val appCtx = ctx.applicationContext
         val nowMs = System.currentTimeMillis()
         val callId = mintCallId("call", nowMs)
+        val role = cfg.resolvedDeviceRole()
+        val roleCaps = MultiDeviceRolePolicy.capabilitiesFor(role, cfg.operationMode, cfg.fcmEnabled)
+        val shouldFetchFromServer = roleCaps.fetchVisitorFromHomeServer ||
+            (!initialSnapshotUrl.isNullOrBlank() && !DoorRepository.usesDirectCloud(cfg))
+        val shouldRunDirectBurst = !shouldFetchFromServer &&
+            roleCaps.allowDoorbellBackgroundBurst &&
+            creds != null &&
+            creds.isConfigured() &&
+            DoorRepository.usesDirectCloud(cfg)
+        val isCleanFamilyMemberRing = !shouldFetchFromServer && !shouldRunDirectBurst && role == DeviceRole.FAMILY_MEMBER
 
         val ringing: DoorbellCallState.Ringing
         synchronized(callLock) {
@@ -154,9 +164,12 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 startedAtMs = nowMs,
                 timeoutSeconds = cfg.doorbellRingTimeoutSec,
                 source = source,
-                initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is actually decoded!
+                initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is decoded (false on clean FAMILY_MEMBER ring!)
                 isSimulated = false
             )
+            if (isCleanFamilyMemberRing) {
+                initial = initial.copy(photoLoading = false)
+            }
             if (!initialVisitorName.isNullOrBlank()) {
                 val enriched = DoorbellCallEngine.enrichRinging(
                     current = initial,
@@ -164,7 +177,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     visitorName = initialVisitorName,
                     visitorRole = initialVisitorRole,
                     isKnown = true,
-                    photoLoading = true
+                    photoLoading = !isCleanFamilyMemberRing
                 )
                 if (enriched is DoorbellCallState.Ringing) initial = enriched
             }
@@ -175,43 +188,40 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
 
         // Start visitor photo fetch FIRST on Frame 0 so HTTPS/burst never waits for notification or disk event log!
-        val job = scope.launch {
-            when {
-                creds != null && creds.isConfigured() && DoorRepository.usesDirectCloud(cfg) -> {
-                    enrichDoorbellVisitorFastThenBurst(appCtx, cfg, creds, callId, eventTimestampMs, alarmPayload, onServiceBannerChanged)
-                }
-                !initialSnapshotUrl.isNullOrBlank() && !DoorRepository.usesDirectCloud(cfg) -> {
-                    val bytes = runCatching { DoorApiClient.fetchMediaBytesSync(cfg, initialSnapshotUrl) }.getOrNull()
-                    if (bytes != null) {
-                        applyCapturedVisitorFrame(
+        // For clean FAMILY_MEMBER rings, skip launching any coroutine (photoLoading is already false -> 0 overwrite race!).
+        if (!isCleanFamilyMemberRing) {
+            val job = scope.launch {
+                when {
+                    shouldFetchFromServer -> {
+                        fetchVisitorFromHomeServer(
                             appCtx = appCtx,
+                            cfg = cfg,
                             callId = callId,
-                            jpegBytes = bytes,
-                            knownName = initialVisitorName,
-                            knownRole = initialVisitorRole,
-                            knownScorePct = null,
-                            isKnown = !initialVisitorName.isNullOrBlank(),
-                            saveToMediaStore = false
+                            eventId = eventId,
+                            initialSnapshotUrl = initialSnapshotUrl,
+                            initialVisitorName = initialVisitorName,
+                            initialVisitorRole = initialVisitorRole
                         )
-                    } else {
-                        markPhotoLoadingFinished(appCtx, callId)
                     }
-                }
-                else -> {
-                    val fresh = LocalMediaStore.latestFrameJpeg?.takeIf {
-                        System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
+                    shouldRunDirectBurst -> {
+                        enrichDoorbellVisitorFastThenBurst(appCtx, cfg, creds, callId, eventTimestampMs, alarmPayload, onServiceBannerChanged)
                     }
-                    if (fresh != null) {
-                        applyCapturedVisitorFrame(appCtx, callId, fresh, null, null, null, false)
-                    } else {
-                        markPhotoLoadingFinished(appCtx, callId)
+                    else -> {
+                        val fresh = LocalMediaStore.latestFrameJpeg?.takeIf {
+                            System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
+                        }
+                        if (fresh != null) {
+                            applyCapturedVisitorFrame(appCtx, callId, fresh, null, null, null, false)
+                        } else {
+                            markPhotoLoadingFinished(appCtx, callId)
+                        }
                     }
                 }
             }
-        }
-        activeBurstJobRef.set(job)
-        if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) {
-            job.cancel()
+            activeBurstJobRef.set(job)
+            if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) {
+                job.cancel()
+            }
         }
 
         SmartNotificationCenter.postIncomingDoorbellCallNotification(
@@ -238,11 +248,96 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     }
 
     /**
+     * Fetches the latest visitor photo & identity locally from the user's Home Server (`rust-app`)
+     * without opening any competing direct Tuya WebRTC session (used by `HOME_SERVER_CLIENT` & PC SSE).
+     * - Prefers `cfg.serverUrl` (falling back to `fcmRelayUrl` only if `serverUrl` is blank).
+     * - Fast-fails private LAN IPs on metered cellular to avoid a 12.5s TCP timeout stall.
+     * - Matches a single coherent event (`eventId` first, then newest recent doorbell/face event with valid `unix_ts`)
+     *   so name, role, and snapshot never mix across different visitors.
+     * - Guarantees `markPhotoLoadingFinished` in `finally` if decode fails or bytes are corrupt.
+     */
+    private fun fetchVisitorFromHomeServer(
+        appCtx: Context,
+        cfg: ServerConfig,
+        callId: String,
+        eventId: String,
+        initialSnapshotUrl: String?,
+        initialVisitorName: String?,
+        initialVisitorRole: String?
+    ) {
+        try {
+            val targetUrl = cfg.serverUrl.trim().trimEnd('/').ifBlank { cfg.fcmRelayUrl.trim().trimEnd('/') }
+            if (targetUrl.isBlank() || cfg.apiToken.isBlank()) return
+            val targetHost = LanTlsTrust.extractHost(targetUrl)
+            val netKind = NetworkStateMonitor.currentKind(appCtx)
+            if (netKind == NetworkKind.NONE || (SecurityCrypto.isLoopbackOrPrivateLanHost(targetHost) && netKind == NetworkKind.CELLULAR)) {
+                return
+            }
+
+            val serverCfg = cfg.copy(serverUrl = targetUrl)
+            var resolvedSnapUrl = initialSnapshotUrl?.takeIf { it.isNotBlank() }
+            var resolvedName = initialVisitorName?.takeIf { it.isNotBlank() }
+            var resolvedRole = initialVisitorRole?.takeIf { it.isNotBlank() }
+
+            if (resolvedSnapUrl == null) {
+                val evResp = runCatching { DoorApiClient.requestJsonSync(serverCfg, "/api/events", "GET") }.getOrNull()
+                val arr = evResp?.optJSONArray("events")
+                val nowSec = System.currentTimeMillis() / 1000L
+                if (arr != null && arr.length() > 0) {
+                    val cleanTargetId = eventId.trim()
+                    var matchedItem: org.json.JSONObject? = null
+                    for (i in 0 until minOf(arr.length(), 6)) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val unixTs = item.optLong("unix_ts", 0L)
+                        if (unixTs <= 0L || (nowSec - unixTs) > 90L) continue
+                        val itemId = item.optString("id", "").trim()
+                        if (cleanTargetId.isNotEmpty() && itemId == cleanTargetId) {
+                            matchedItem = item
+                            break
+                        }
+                        val kind = item.optString("kind", "").lowercase()
+                        val hasSnap = item.optString("snapshot_url", "").let { it.isNotBlank() && it != "null" }
+                        if (matchedItem == null && hasSnap && (kind == "doorbell_ring" || kind == "face_known" || kind == "face_unknown")) {
+                            matchedItem = item
+                        }
+                    }
+                    if (matchedItem != null) {
+                        resolvedSnapUrl = matchedItem.optString("snapshot_url", "").takeIf { it.isNotBlank() && it != "null" }
+                        resolvedName = resolvedName ?: matchedItem.optString("person_name", "").takeIf { it.isNotBlank() && it != "null" }
+                        resolvedRole = resolvedRole ?: matchedItem.optString("person_role", "").takeIf { it.isNotBlank() && it != "null" }
+                    }
+                }
+            }
+
+            val mediaPath = resolvedSnapUrl ?: "/api/live.jpg"
+            val bytes = runCatching { DoorApiClient.fetchMediaBytesSync(serverCfg, mediaPath) }.getOrNull()
+            if (bytes != null && bytes.size > 512) {
+                applyCapturedVisitorFrame(
+                    appCtx = appCtx,
+                    callId = callId,
+                    jpegBytes = bytes,
+                    knownName = resolvedName,
+                    knownRole = resolvedRole,
+                    knownScorePct = null,
+                    isKnown = !resolvedName.isNullOrBlank(),
+                    saveToMediaStore = false
+                )
+            }
+        } finally {
+            if (previewRef.get()?.callId != callId) {
+                markPhotoLoadingFinished(appCtx, callId)
+            }
+        }
+    }
+
+    /**
      * 100% Camera-Free Local Incoming Call Simulator (ZERO WebRTC, ZERO Tuya API, ZERO WebView):
      * Immediately loads and publishes the local visitor photo off Main Thread (~15–30ms, ZERO artificial delay)
      * so `DoorbellCallActivity` displays the crisp visitor photo immediately upon opening.
+     * When [fromBackgroundService] is true (e.g., remote FCM `src="test"` wake), posts the `CallStyle`
+     * full-screen notification synchronously and skips direct `startActivity()` to comply with Android 10–15 BAL.
      */
-    fun startSimulatedCall(ctx: Context, cfg: ServerConfig): Boolean {
+    fun startSimulatedCall(ctx: Context, cfg: ServerConfig, fromBackgroundService: Boolean = false): Boolean {
         val appCtx = ctx.applicationContext
         val nowMs = System.currentTimeMillis()
         val callId = mintCallId("sim", nowMs)
@@ -272,6 +367,54 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         }
 
         scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
+
+        if (fromBackgroundService) {
+            val localFace = runCatching {
+                LocalMediaStore.loadAllFaceRecords(appCtx).firstOrNull { !it.deleted && it.imageFile.isNotBlank() }
+            }.getOrNull()
+            val sampleBytes = localFace?.imageFile?.let { imgFile ->
+                runCatching { LocalMediaStore.readFaceImageBytes(appCtx, imgFile) }.getOrNull()
+            } ?: SmartNotificationCenter.buildSyntheticPreviewJpegBytes()
+            val sampleName = localFace?.name?.takeIf { it.isNotBlank() } ?: "زائر تجريبي"
+            val sampleRole = localFace?.role?.takeIf { it.isNotBlank() } ?: "عائلة"
+            val decodedBmp = decodeBoundedPreviewBitmap(sampleBytes, MAX_PREVIEW_DIM_PX)
+            val publishedRinging: DoorbellCallState.Ringing?
+            synchronized(callLock) {
+                val cur = _state.value
+                if (cur !is DoorbellCallState.Ringing || cur.callId != callId) {
+                    runCatching { decodedBmp?.recycle() }
+                    return false
+                }
+                val next = DoorbellCallEngine.enrichRinging(
+                    current = cur,
+                    callId = callId,
+                    visitorName = sampleName,
+                    visitorRole = sampleRole,
+                    isKnown = true,
+                    matchConfidencePct = 96,
+                    photoLoading = false,
+                    incrementPhotoVersion = decodedBmp != null
+                ) as? DoorbellCallState.Ringing
+                if (next != null) {
+                    if (decodedBmp != null) {
+                        previewRef.set(CachedPreview(callId, next.photoVersion, sampleBytes, decodedBmp))
+                    }
+                    _state.value = next
+                }
+                publishedRinging = next
+            }
+            if (publishedRinging != null) {
+                SmartNotificationCenter.postIncomingDoorbellCallNotification(
+                    ctx = appCtx,
+                    ringing = publishedRinging,
+                    allowFullScreen = cfg.doorbellFullScreenEnabled,
+                    callerAvatar = decodedBmp,
+                    silentUpdate = false,
+                    nowMs = nowMs
+                )
+            }
+            return true
+        }
 
         // Launch photo decode FIRST on Dispatchers.IO (zero artificial delay!) so photo is ready by Frame 0–1
         val job = scope.launch {

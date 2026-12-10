@@ -49,8 +49,15 @@ data class ServerConfig(
     val autoCheckUpdates: Boolean = true,                  // 24h WorkManager + optional silent launch GitHub Releases check
     val pulsarInstantEnabled: Boolean = true,              // 1-2s Tuya Message Service (Pulsar WSS) instant doorbell push
     val doorbellFullScreenEnabled: Boolean = true,         // Full-screen incoming call UI over lockscreen + CallStyle banner
-    val doorbellRingTimeoutSec: Int = DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS // 35..45s ring auto-timeout
-)
+    val doorbellRingTimeoutSec: Int = DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS, // 35..45s ring auto-timeout
+    val deviceRole: String = DeviceRole.PRIMARY.wireValue, // "primary" | "family_member" | "home_server_client"
+    val fcmEnabled: Boolean = true,                        // Zero-Knowledge E2EE FCM high-priority wake channel
+    val fcmRelayUrl: String = ""                           // Optional 24/7 lightweight relay URL (defaults to serverUrl)
+) {
+    fun resolvedDeviceRole(): DeviceRole = DeviceRole.fromWire(deviceRole)
+
+    fun effectiveFcmRelayUrl(): String = fcmRelayUrl.trim().trimEnd('/').ifBlank { serverUrl.trim().trimEnd('/') }
+}
 
 @Immutable
 data class DoorEventItem(
@@ -175,6 +182,9 @@ object AppPrefs {
     private const val KEY_PULSAR_INSTANT = "pulsar_instant_enabled"
     private const val KEY_DOORBELL_FULLSCREEN = "doorbell_fullscreen_enabled"
     private const val KEY_DOORBELL_RING_TIMEOUT = "doorbell_ring_timeout_sec"
+    private const val KEY_DEVICE_ROLE = "device_role"
+    private const val KEY_FCM_ENABLED = "fcm_wake_enabled"
+    private const val KEY_FCM_RELAY_URL = "fcm_relay_url"
 
     private val prefsLock = Any()
 
@@ -227,7 +237,10 @@ object AppPrefs {
             doorbellFullScreenEnabled = sp.getBoolean(KEY_DOORBELL_FULLSCREEN, true),
             doorbellRingTimeoutSec = DoorbellCallEngine.clampTimeoutSeconds(
                 sp.getInt(KEY_DOORBELL_RING_TIMEOUT, DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS)
-            )
+            ),
+            deviceRole = DeviceRole.fromWire(sp.getString(KEY_DEVICE_ROLE, DeviceRole.PRIMARY.wireValue)).wireValue,
+            fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
+            fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: ""
         )
     }
 
@@ -291,7 +304,10 @@ object AppPrefs {
                 doorbellFullScreenEnabled = sp.getBoolean(KEY_DOORBELL_FULLSCREEN, true),
                 doorbellRingTimeoutSec = DoorbellCallEngine.clampTimeoutSeconds(
                     sp.getInt(KEY_DOORBELL_RING_TIMEOUT, DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS)
-                )
+                ),
+                deviceRole = DeviceRole.fromWire(sp.getString(KEY_DEVICE_ROLE, DeviceRole.PRIMARY.wireValue)).wireValue,
+                fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
+                fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: ""
             ).also { cachedConfig = it }
         }
     }
@@ -302,7 +318,9 @@ object AppPrefs {
                 serverUrl = cfg.serverUrl.trim().trimEnd('/'),
                 apiToken = cfg.apiToken.trim(),
                 connectionMode = if (cfg.connectionMode == "shared_pc") "shared_pc" else "webrtc",
-                navBarPosition = if (cfg.navBarPosition == "top") "top" else "bottom"
+                navBarPosition = if (cfg.navBarPosition == "top") "top" else "bottom",
+                deviceRole = DeviceRole.fromWire(cfg.deviceRole).wireValue,
+                fcmRelayUrl = cfg.fcmRelayUrl.trim().trimEnd('/')
             )
             cachedConfig = cleanCfg
             val appCtx = context.applicationContext
@@ -341,6 +359,9 @@ object AppPrefs {
                     KEY_DOORBELL_RING_TIMEOUT,
                     DoorbellCallEngine.clampTimeoutSeconds(cleanCfg.doorbellRingTimeoutSec)
                 )
+                .putString(KEY_DEVICE_ROLE, cleanCfg.deviceRole)
+                .putBoolean(KEY_FCM_ENABLED, cleanCfg.fcmEnabled)
+                .putString(KEY_FCM_RELAY_URL, cleanCfg.fcmRelayUrl)
                 .apply()
         }
     }
@@ -385,6 +406,42 @@ object DoorApiClient {
             }
         }
         return out.toByteArray().takeIf { it.isNotEmpty() }
+    }
+
+    fun registerFcmTokenSync(
+        cfg: ServerConfig,
+        token: String,
+        role: DeviceRole,
+        label: String
+    ): Pair<Boolean, String> {
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || cfg.apiToken.isBlank()) {
+            return false to "أضف عنوان الخادم ورمز الوصول أولاً"
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl)
+        val body = JSONObject()
+            .put("token", token.trim())
+            .put("role", role.wireValue)
+            .put("label", stripEmojis(label).take(48))
+        val res = requestJsonSync(targetCfg, "/api/fcm/register", "POST", body)
+        val ok = res.optBoolean("ok", false)
+        val rawErr = res.optString("error", "").trim()
+        val msg = if (ok) {
+            "تم ربط الجهاز بالإشعارات الفورية بنجاح"
+        } else if (rawErr.any { it in '\u0600'..'\u06FF' } && rawErr.length <= 90) {
+            rawErr
+        } else {
+            "تعذر الاتصال بالخادم — تحقق من العنوان والشبكة"
+        }
+        return ok to msg
+    }
+
+    fun unregisterFcmTokenSync(cfg: ServerConfig, token: String): Boolean {
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || cfg.apiToken.isBlank() || token.isBlank()) return false
+        val targetCfg = cfg.copy(serverUrl = targetUrl)
+        val body = JSONObject().put("token", token.trim())
+        return requestJsonSync(targetCfg, "/api/fcm/unregister", "POST", body).optBoolean("ok", false)
     }
 
     fun requestJsonSync(cfg: ServerConfig, path: String, method: String = "GET", body: JSONObject? = null): JSONObject {

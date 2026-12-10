@@ -91,6 +91,27 @@ These permanent copywriting rules apply to ALL existing and future cards, event 
 - **Zero Technical Jargon & Internal Implementation Leaks:** Never expose protocol names, internal mechanics, raw hostnames, crypto ciphers, HTTP status codes, or raw byte units (`WebRTC`, `MQTT`, `Pulsar`, `TURN`, `Relay`, `CGNAT`, `ONNX`, `SDCV1`, `AES-256-GCM`, `SHA-256`, `HTTP 403`, `mqe.tuyaeu.com`, `Message Service`, `Tuya IoT Platform`, `4016 KB`, `~1.5 MB`, `0 جلسات خاملة`, `تفريغ جلسات`, `النوابض الفيزيائية`, `Android 12–15`, `بدون كمبيوتر`) in user-facing Arabic text. Use natural everyday Arabic instead (`"تحسين الاتصال"`, `"تحديث اتصال الكاميرا"`, `"ملف موثّق"`, `"مشفّرة برمز الحماية"`, `"فحص سريع عند الجرس أو الحركة"`).
 - **Display-Time Condensation for Legacy Persisted Events:** Keep `EventsEngine.formatCleanEventTitle` and `EventsEngine.formatCleanEventDetails` normalizing both new AND older persisted events on disk so users never see legacy verbose/jargon strings after upgrading.
 
+## 9. Mandatory Firebase FCM Zero-Knowledge Privacy, E2EE & Multi-Device Safety Rules
+These permanent security, privacy, and multi-device rules govern ALL future push-wake, notification, relay, and multi-phone work across both `android-app/` and `rust-app/`:
+- **9.1 Zero-Knowledge Wake-Only FCM (`SDCM1:` AES-256-GCM E2EE, `< 2 KB`, Data-Only):**
+  - Strictly FORBID sending visitor names, roles/relationships, face embeddings, images, snapshot URLs, or plaintext FCM `notification` blocks through Google/Firebase servers.
+  - Every FCM message MUST be a High-Priority `data`-only wake envelope carrying ONLY `{"sdcm": "SDCM1:<base64(iv12 || ciphertext || tag16)>"}` encrypted with AES-256-GCM (random 12-byte IV, AAD `"SDCM1:wake:v1"`, 128-bit tag) using the shared 32-byte family key sealed in Android Keystore (`SecureCredentialsStore`) and OS-protected relay storage (`dpapi.rs`, `0600` on Unix).
+  - Enforce `FcmPrivacyEngine.decryptAndValidateWake` strictly: `< 2048 B` wire size cap, exact lowercase 5-key flat-JSON allowlist (`v`, `ev`, `ts`, `id`, `src`), explicit rejection of PII/URL keys (`name`, `person`, `face`, `image`, `photo`, `snapshot`, `url`, `role`), `90s` anti-replay window, and cross-channel event deduplication (`FcmWakeDedupRegistry`) without letting generic wakes suppress rich LAN SSE events.
+- **9.2 Zero Google Telemetry & Zero Cloud Media Storage:**
+  - Strictly FORBID adding `firebase-analytics`, `firebase-crashlytics`, `firebase-perf`, `firebase-storage`, `firebase-firestore`, `firebase-database`, or Google Ads/`AD_ID` dependencies to `android-app/` or `rust-app/` (allow ONLY `com.google.firebase:firebase-messaging`).
+  - Keep `firebase_analytics_collection_deactivated = true` and `google_analytics_adid_collection_enabled = false` pinned in `AndroidManifest.xml`, keep `SmartDoorCamMessagingService` non-exported (`android:exported="false"`), and verify merged manifests always contain `0` `AD_ID` permissions.
+- **9.3 Strict Secret Isolation, Memory Hygiene & Conditional Public Build:**
+  - NEVER commit `google-services.json`, `firebase-service-account*.json`, `*firebase-adminsdk*.json`, `fcm_e2ee_key*`, or `fcm_devices.json` into Git (only sanitized `.example` templates with placeholder values are allowed).
+  - NEVER embed `firebase-service-account.json` or any FCM HTTP v1 sending credential inside `android-app/` — Android acts strictly as an encrypted FCM receiver; authenticated FCM HTTP v1 broadcasting runs exclusively on the trusted home server / headless relay (`rust-app/src/fcm.rs`) using hardened HTTPS-only, no-redirect clients, RS256 PKCS#8 OAuth2 with 401 cache invalidation, strict `UNREGISTERED`-only token pruning, rate-limited `/api/fcm/*` endpoints, and volatile memory zeroization (`.fill(0)` / `write_volatile`).
+  - Keep `com.google.gms.google-services` applied conditionally in `android-app/app/build.gradle.kts` (`BuildConfig.FCM_CONFIGURED`) so builds and JVM tests always succeed cleanly both WITH and WITHOUT `google-services.json`.
+  - NEVER log raw FCM tokens, raw E2EE keys, PINs, or decrypted wake payloads via `Log.*`; gate local PIN-protected family key sharing (`SDCK1:`, PBKDF2 600k) behind `ReAuthGateDialog` (when App Lock is enabled) and Android `EXTRA_IS_SENSITIVE` clipboard flags.
+- **9.4 Multi-Device Conflict Prevention (`MultiDeviceRolePolicy`):**
+  - Prevent Tuya Pulsar `Failover` subscription stealing and camera P2P `close_reason=100` collisions across multi-phone households (up to 4 phones) via explicit device roles:
+    - `PRIMARY`: Sole direct-cloud owner of `TuyaPulsarClient` WSS, cloud polling, and headless background WebRTC AI bursts.
+    - `FAMILY_MEMBER`: Receives instant encrypted `SDCM1:` FCM wakes and safe notifications without opening competing Pulsar subscriptions, cloud polls, or headless camera bursts.
+    - `HOME_SERVER_CLIENT`: Syncs via home-server LAN SSE + encrypted FCM wakes without direct camera contention.
+  - Headless relay mode (`--fcm-relay-only` / `SDC_FCM_RELAY_ONLY=1`, `--no-default-features` on Linux/RPi) MUST use quota-safe single-call trigger shadow polling (`30s` default) and keep `rust-app/src/webrtc_mqtt.rs` untouched (`0` diffs).
+
 ---
 
 ## Curated Agent Skills Directory & Usage Guide (from skills.sh)
@@ -99,7 +120,7 @@ These permanent copywriting rules apply to ALL existing and future cards, event 
 
 ### Mandatory Skill Check Rule (Before Starting Any Task)
 1. **Check the Quick Trigger Matrix First:** Before planning, editing code, debugging, profiling, or committing any change in SmartDoorCam, every agent MUST match the task type against the **Quick Trigger Matrix** below and apply the corresponding skill checklist(s) automatically.
-2. **Project Guardrails Always Take Precedence:** Whenever an upstream `skills.sh` guideline conflicts with SmartDoorCam Rules §1–§7 above, **Rules §1–§7 win unconditionally**:
+2. **Project Guardrails Always Take Precedence:** Whenever an upstream `skills.sh` guideline conflicts with SmartDoorCam Rules §1–§9 above, **Rules §1–§9 win unconditionally**:
    - Preserve `WindowsLightPalette` & `ObsidianDarkPalette` (never replace them with Android Dynamic Color).
    - Preserve Frame-0 RTL, `SkeletonSystem` RTL shimmer, `.rtlButtonShimmer(busy)`, `SmartActionDialog` (zero raw `AlertDialog` / `CircularProgressIndicator`), zero emojis, and concentric dock radii (`26/8/18` & `20/8/12`).
    - Preserve **Camera Hardware Safety** (`الكاميرا متوقفة بأمان` on launch, no auto-start, tap Top Bar **"إنهاء الجلسة"** before exiting every emulator test).
@@ -121,6 +142,7 @@ These permanent copywriting rules apply to ALL existing and future cards, event 
 | Diagnosing UI freezes, main-thread disk/crypto stalls, or ANR traces | `anr-audit-and-fix`, `android-profiler` | `MainActivity.kt`, `LocalMediaStore.kt`, `AlertMonitorService.kt`, `SubPages.kt` |
 | Modifying `AndroidManifest.xml`, Intents, `PendingIntent`, BroadcastReceivers, FileProvider | `android-intent-security`, `android-permissions-security` | `AndroidManifest.xml`, `SmartNotificationCenter.kt`, `BackgroundSurvivalWorker.kt`, `DoorRepository.kt` |
 | Touching App Lock, Biometrics, PIN/Keystore encryption, LAN TLS, or privacy storage | `mobile-security-coder` | `SecurityCrypto.kt`, `LocalMediaStore.kt`, `MainActivity.kt`, `LocalTuyaBridgeServer.kt` |
+| Working on Firebase FCM Zero-Knowledge E2EE (`SDCM1:`/`SDCK1:`), multi-device roles, or Rust relay (§9) | `mobile-security-coder`, `android-intent-security`, `android-permissions-security`, `android-clean-architecture`, `kotlin-testing` | `FcmPrivacyEngine.kt`, `FcmFamilyKeyManager.kt`, `SmartDoorCamMessagingService.kt`, `SettingsFcmFamilyCard.kt`, `AlertMonitorService.kt`, `rust-app/src/fcm.rs` |
 | Auditing or updating WebView `@JavascriptInterface` or local bridge calls | `auditing-mobile-webview-bridge-exposure`, `webview-footguns` | `MainActivity.kt`, `LocalTuyaBridgeServer.kt`, `assets/mobile_player.html` |
 | Modifying ONNX models, YuNet/SFace/YOLOv8 preprocessing, or inference parity | `onnx-vision-deploy` | `FaceAiEngine.kt`, `OnDeviceVisionEngine.kt` |
 | Investigating any bug, crash, recognition mismatch, or screen-off failure | `systematic-debugging` | Entire repository |

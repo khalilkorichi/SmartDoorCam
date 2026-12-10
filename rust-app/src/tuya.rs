@@ -412,6 +412,37 @@ impl TuyaClient {
         Ok((true, true))
     }
 
+    /// Single-API-call quota-safe trigger shadow check (1 call instead of 2; ~86k/mo at 30s < 100k free quota).
+    /// Returns `(last_doorbell_ts, last_motion_ts)`.
+    pub async fn poll_trigger_shadow_only(&self) -> Result<(i64, i64)> {
+        let dev_id = &self.env.tuya_door_device_id;
+        let shadow = self
+            .signed_request(
+                "GET",
+                &format!("/v2.0/cloud/thing/{}/shadow/properties", dev_id),
+                None,
+            )
+            .await?;
+        let mut last_doorbell_ts: i64 = 0;
+        let mut last_motion_ts: i64 = 0;
+        if let Some(props) = shadow["result"]["properties"].as_array() {
+            for p in props {
+                let code = p["code"].as_str().unwrap_or("");
+                let t = p["time"].as_i64().unwrap_or(0);
+                if code == "doorbell_pic" || code == "doorbell_ring_exist" || code == "alarm_message" {
+                    if t > last_doorbell_ts {
+                        last_doorbell_ts = t;
+                    }
+                } else if code == "movement_detect_pic" || code == "motion_switch" {
+                    if code == "movement_detect_pic" && t > last_motion_ts {
+                        last_motion_ts = t;
+                    }
+                }
+            }
+        }
+        Ok((last_doorbell_ts, last_motion_ts))
+    }
+
     pub async fn get_device_summary(&self) -> Result<DeviceSummary> {
         let dev_id = &self.env.tuya_door_device_id;
         let info = self

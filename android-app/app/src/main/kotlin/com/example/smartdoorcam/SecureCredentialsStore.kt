@@ -71,14 +71,19 @@ object SecureCredentialsStore {
     private const val KEY_API_TOKEN = "enc_pc_api_token_v1"
     private const val KEY_WRAPPED_DEK = "enc_local_data_dek_v1"
     private const val KEY_LAN_TLS_PINS = "enc_lan_tls_pins_v1"
+    private const val KEY_FCM_E2EE_SECRET = "enc_fcm_e2ee_secret_v1"
+    private const val KEY_FCM_DEVICE_TOKEN = "enc_fcm_device_token_v1"
 
     private const val PREFIX_V2 = "SDC2:"
     private const val PREFIX_V1 = "SDC1:"
 
+    private val masterKeyLock = Any()
     private val dekLock = Any()
     private val credsLock = Any()
     private val tokenLock = Any()
     private val pinsLock = Any()
+    private val fcmKeyLock = Any()
+    private val fcmTokenLock = Any()
 
     @Volatile
     private var cachedDek: SecretKeySpec? = null
@@ -92,12 +97,18 @@ object SecureCredentialsStore {
     @Volatile
     private var cachedLanPins: Map<String, String>? = null
 
+    @Volatile
+    private var cachedFcmKey: ByteArray? = null
+
+    @Volatile
+    private var cachedFcmToken: String? = null
+
     fun peekCachedCredentials(): TuyaCredentials? = cachedCreds
 
-    private fun getOrCreateMasterKey(): SecretKey {
+    private fun getOrCreateMasterKey(): SecretKey = synchronized(masterKeyLock) {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) return@synchronized existing
 
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -109,7 +120,7 @@ object SecureCredentialsStore {
             .setKeySize(256)
             .build()
         kg.init(spec)
-        return kg.generateKey()
+        kg.generateKey()
     }
 
     private fun encryptBytesWithKeystore(plain: ByteArray): String {
@@ -279,6 +290,88 @@ object SecureCredentialsStore {
                 .edit()
                 .remove(KEY_LAN_TLS_PINS)
                 .apply()
+        }
+    }
+
+    fun saveFcmE2eeSecret(context: Context, rawKey32: ByteArray) {
+        require(rawKey32.size == FcmPrivacyEngine.KEY_BYTES_LEN) { "FCM family secret must be 32 bytes" }
+        synchronized(fcmKeyLock) {
+            val copy = rawKey32.copyOf()
+            val enc = try {
+                encryptBytesWithKeystore(copy)
+            } catch (e: Throwable) {
+                copy.fill(0)
+                throw e
+            }
+            val old = cachedFcmKey
+            cachedFcmKey = copy
+            old?.fill(0)
+            context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_FCM_E2EE_SECRET, enc)
+                .apply()
+        }
+    }
+
+    /** Returns a defensive copy of the 32-byte FCM family E2EE secret (caller should call `.fill(0)` after use). */
+    fun loadFcmE2eeSecret(context: Context): ByteArray? = synchronized(fcmKeyLock) {
+        cachedFcmKey?.let { cached ->
+            if (cached.size == FcmPrivacyEngine.KEY_BYTES_LEN) return@synchronized cached.copyOf()
+        }
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val enc = sp.getString(KEY_FCM_E2EE_SECRET, null)
+        if (enc.isNullOrBlank()) return@synchronized null
+        val dec = decryptBytesWithKeystore(enc) ?: return@synchronized null
+        if (dec.size != FcmPrivacyEngine.KEY_BYTES_LEN) {
+            dec.fill(0)
+            return@synchronized null
+        }
+        cachedFcmKey = dec.copyOf()
+        dec
+    }
+
+    fun hasFcmE2eeSecret(context: Context): Boolean = synchronized(fcmKeyLock) {
+        cachedFcmKey?.let { if (it.size == FcmPrivacyEngine.KEY_BYTES_LEN) return@synchronized true }
+        val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        !sp.getString(KEY_FCM_E2EE_SECRET, null).isNullOrBlank()
+    }
+
+    fun clearFcmE2eeSecret(context: Context) {
+        synchronized(fcmKeyLock) {
+            val old = cachedFcmKey
+            cachedFcmKey = null
+            old?.fill(0)
+            context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_FCM_E2EE_SECRET)
+                .apply()
+        }
+    }
+
+    fun saveFcmDeviceToken(context: Context, token: String) {
+        synchronized(fcmTokenLock) {
+            val clean = token.trim()
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            if (clean.isEmpty()) {
+                cachedFcmToken = ""
+                sp.edit().remove(KEY_FCM_DEVICE_TOKEN).apply()
+            } else {
+                val enc = encryptWithKeystore(clean)
+                cachedFcmToken = clean
+                sp.edit().putString(KEY_FCM_DEVICE_TOKEN, enc).apply()
+            }
+        }
+    }
+
+    fun loadFcmDeviceToken(context: Context): String {
+        cachedFcmToken?.let { return it }
+        synchronized(fcmTokenLock) {
+            cachedFcmToken?.let { return it }
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            val enc = sp.getString(KEY_FCM_DEVICE_TOKEN, null)
+            val dec = if (!enc.isNullOrBlank()) decryptWithKeystore(enc).orEmpty() else ""
+            cachedFcmToken = dec
+            return dec
         }
     }
 

@@ -4342,7 +4342,7 @@ fun SmartDoorCamRoot(
                                     onUpdateConfig(newCfg)
                                     if (!onlyLocalUiOrUpdatePrefChanged) {
                                         credsCheckTick++
-                                        val shouldRunSvc = newCfg.alertsEnabled && (newCfg.operationMode == "pc_server" || newCfg.cloudPollSeconds > 0 || newCfg.backgroundHeadlessAiEnabled || newCfg.pulsarInstantEnabled)
+                                        val shouldRunSvc = newCfg.alertsEnabled && (newCfg.operationMode == "pc_server" || newCfg.resolvedDeviceRole() == DeviceRole.HOME_SERVER_CLIENT || newCfg.cloudPollSeconds > 0 || newCfg.backgroundHeadlessAiEnabled || newCfg.pulsarInstantEnabled)
                                         onToggleAlertsService(shouldRunSvc)
                                         // Avoid double refreshAll(): endpointKeysChanged already re-triggers the LaunchedEffect!
                                         if (!endpointKeysChanged) {

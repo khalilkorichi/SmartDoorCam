@@ -1,5 +1,6 @@
 mod config;
 mod dpapi;
+mod fcm;
 mod server;
 mod state;
 mod tls_cert;
@@ -9,23 +10,33 @@ mod webrtc_mqtt;
 
 use crate::config::load_env_config;
 use crate::state::{start_background_tasks, AppState};
-use std::io::Write;
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
+use std::io::Write;
+#[cfg(feature = "gui")]
+use std::time::Instant;
+use std::time::Duration;
+#[cfg(feature = "gui")]
 use tao::dpi::LogicalSize;
+#[cfg(feature = "gui")]
 use tao::event::{Event, WindowEvent};
+#[cfg(feature = "gui")]
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(feature = "gui")]
 use tao::window::WindowBuilder;
+#[cfg(feature = "gui")]
 use wry::{WebContext, WebViewBuilder};
 
+#[cfg(feature = "gui")]
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     RevealWindow,
     ServerReady,
 }
 
+#[cfg(feature = "gui")]
 fn persistent_webview_data_dir() -> std::path::PathBuf {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         if !local_app.trim().is_empty() {
@@ -37,6 +48,7 @@ fn persistent_webview_data_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("SmartDoorCamWebView2")
 }
 
+#[cfg(feature = "gui")]
 fn read_saved_theme_dark(root_dir: &std::path::Path) -> bool {
     std::fs::read_to_string(root_dir.join("data").join("ui_theme.txt"))
         .map(|s| s.trim().eq_ignore_ascii_case("dark"))
@@ -77,6 +89,7 @@ fn spawn_ai_worker(root_dir: &std::path::Path, internal_token: &str) -> Option<C
 
 /// Spawns `smart-door-cam.exe --headless` as an independent detached background daemon so that
 /// closing the Windows GUI window NEVER stops the Rust server, AI worker, or Android live stream!
+#[cfg(feature = "gui")]
 fn ensure_background_server_running(port: u16, root_dir: &std::path::Path) -> bool {
     if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(250)).is_ok() {
         return true;
@@ -112,6 +125,7 @@ fn ensure_background_server_running(port: u16, root_dir: &std::path::Path) -> bo
 
 /// Synchronously notifies the local server that the Windows GUI client closed its session
 /// (authenticated with Bearer token — loopback no longer bypasses auth!).
+#[cfg(feature = "gui")]
 fn notify_windows_session_closed(port: u16, api_token: &str) {
     let body = r#"{"client_id":"windows"}"#;
     let req = format!(
@@ -138,8 +152,15 @@ fn main() -> anyhow::Result<()> {
     let env = load_env_config()?;
     let port = env.server_port;
     let root_dir = env.root_dir.clone();
+    #[cfg(feature = "gui")]
     let api_token_for_close = env.server_api_token.clone();
-    let headless = std::env::args().any(|a| a == "--headless" || a == "--server-only");
+    let relay_only = std::env::args().any(|a| a == "--fcm-relay-only")
+        || std::env::var("SDC_FCM_RELAY_ONLY")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+    let headless = !cfg!(feature = "gui")
+        || relay_only
+        || std::env::args().any(|a| a == "--headless" || a == "--server-only");
 
     // Ensure WebView2 never proxies local loopback traffic to 127.0.0.1
     std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
@@ -150,12 +171,19 @@ fn main() -> anyhow::Result<()> {
             println!("[app] SmartDoorCam background server already running on port {}", port);
             return Ok(());
         }
-        let state = AppState::init(env)?;
-        let _ai_child = spawn_ai_worker(&root_dir, &state.ai_worker_token);
+        let state = AppState::init_with_options(env, relay_only)?;
+        let _ai_child = if relay_only {
+            println!("[app] Lightweight 24/7 FCM Relay mode active (--fcm-relay-only): AI worker & WebView2 disabled");
+            None
+        } else {
+            spawn_ai_worker(&root_dir, &state.ai_worker_token)
+        };
         let state_bg = Arc::clone(&state);
         println!(
-            "[app] Running in headless background server mode on http://{}:{}",
-            state.lan_ip, port
+            "[app] Running in {} mode on https://{}:{}",
+            if relay_only { "lightweight FCM relay" } else { "headless background server" },
+            state.lan_ip,
+            port
         );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -170,6 +198,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // GUI mode: start detached background server IN PARALLEL with Window & WebView2 creation (ZERO 6s startup stall!)
+    #[cfg(feature = "gui")]
+    {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let reveal_proxy = event_loop.create_proxy();
     let fallback_proxy = event_loop.create_proxy();
@@ -252,4 +282,9 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
     });
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        Ok(())
+    }
 }

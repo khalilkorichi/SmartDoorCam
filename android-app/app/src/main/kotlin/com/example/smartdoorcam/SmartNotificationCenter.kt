@@ -939,6 +939,49 @@ object SmartNotificationCenter {
         }
     }
 
+    /**
+     * Synchronous dispatch for background worker threads (e.g., FCM Doze WakeLock window)
+     * so notification posting completes BEFORE the caller releases its WakeLock.
+     */
+    fun dispatchSync(
+        ctx: Context,
+        payload: NotificationEventPayload,
+        cfgOverride: ServerConfig? = null,
+        bypassCooldown: Boolean = false
+    ) {
+        val appCtx = ctx.applicationContext
+        if (!hasNotificationPermission(appCtx)) return
+        val cfg = cfgOverride ?: AppPrefs.load(appCtx)
+        if (!NotificationCatalog.isAllowedByPreferences(payload.kind, cfg)) return
+        if (!bypassCooldown && AlertSnoozeManager.isSnoozedForKind(appCtx, payload.kind, payload.severity)) return
+
+        val enrichedPayload = if (payload.timestampText.isNullOrBlank()) {
+            val nowSec = if (payload.epochSec > 0L) payload.epochSec else System.currentTimeMillis() / 1000L
+            payload.copy(
+                timestampText = TimeFormatters.format12HourShort("", nowSec),
+                epochSec = nowSec
+            )
+        } else {
+            payload
+        }
+        val spec = NotificationCatalog.buildSpec(enrichedPayload)
+        if (!bypassCooldown && spec.cooldownMs > 0L) {
+            val nowMono = SystemClock.elapsedRealtime()
+            val dedupKey = if (spec.normalizedKind == "face_known") {
+                val resolvedName = enrichedPayload.personName?.trim().orEmpty()
+                    .ifBlank { enrichedPayload.title.trim().substringAfter(":", "").trim() }
+                    .ifBlank { spec.title.trim() }
+                "face_known:$resolvedName"
+            } else {
+                spec.normalizedKind
+            }
+            val prev = lastSentMonoMs[dedupKey] ?: 0L
+            if (nowMono - prev < spec.cooldownMs) return
+            lastSentMonoMs[dedupKey] = nowMono
+        }
+        runCatching { postNotificationOnIo(appCtx, enrichedPayload, spec, cfg) }
+    }
+
     /** Sends an immediate rich photo notification so the user can preview status-bar photos right away. */
     fun sendRichTestNotification(ctx: Context, cfgOverride: ServerConfig? = null) {
         val appCtx = ctx.applicationContext

@@ -499,7 +499,7 @@ async function getOAuthAccessToken(account, fetchFn = fetch) {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: form.toString(),
-    redirect: "error",
+    redirect: "manual",
   });
   if (!resp.ok) {
     await resp.body?.cancel?.().catch(() => {});
@@ -753,7 +753,7 @@ export async function broadcastOpaqueSdcm({
               "content-type": "application/json; charset=utf-8",
             },
             body: JSON.stringify(buildFcmV1RequestBody(tok, wireSdcm)),
-            redirect: "error",
+            redirect: "manual",
           });
           if (resp.ok) {
             await resp.body?.cancel?.().catch(() => {});
@@ -844,7 +844,7 @@ async function tuyaSignedGet(endpoint, accessId, accessSecret, pathAndQuery, acc
   const resp = await fetchFn(`${endpoint.replace(/\/+$/, "")}${pathAndQuery}`, {
     method: "GET",
     headers,
-    redirect: "error",
+    redirect: "manual",
   });
   if (!resp.ok) {
     await resp.body?.cancel?.().catch(() => {});

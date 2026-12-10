@@ -808,7 +808,7 @@ class AlertMonitorService : Service() {
                 trigger = BurstTriggerKind.MOTION,
                 onServiceBannerChanged = { banner -> updateServiceBanner(cfg, banner) }
             )
-            if (outcome.executed) {
+            if (outcome.executed && outcome.framesDecoded > 0) {
                 if (outcome.alertDispatched) {
                     if (cfg.notifyMotionAndSecurity) {
                         FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
@@ -821,13 +821,13 @@ class AlertMonitorService : Service() {
                         )
                     }
                 } else {
-                    // Intentionally filtered shadow/wind (People & Vehicles Only): record handled timestamp so
-                    // cloud history backfill NEVER resurrects this muted trigger later as a photoless motion card!
+                    // Intentionally filtered continuous daytime shadow/wind (People & Vehicles Only): record handled
+                    // timestamp so cloud history backfill NEVER resurrects this muted trigger later as photoless motion!
                     TuyaAlarmSnapshotClient.markCloudTriggerHandledLocally(applicationContext, creds, normTs)
                 }
-            } else if (outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
-                !cfg.backgroundHeadlessPeopleVehiclesOnly
-            ) {
+            } else if (outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE) {
+                // Burst skipped (e.g., low battery / cooldown / offline) or decoded 0 frames:
+                // ALWAYS notify in background so the user NEVER misses a genuine doorway motion alert!
                 dispatchLegacyMotionAlert(cfg)
                 if (cfg.notifyMotionAndSecurity) {
                     FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
@@ -1046,7 +1046,8 @@ class AlertMonitorService : Service() {
                 payload = NotificationEventPayload(
                     kind = "motion",
                     severity = "info",
-                    details = "تم رصد حركة قرب الباب",
+                    title = "حركة أمام الباب",
+                    details = "حركة قرب الباب",
                     snapshotUrl = snapUrl,
                     inlineJpegBytes = fresh
                 ),

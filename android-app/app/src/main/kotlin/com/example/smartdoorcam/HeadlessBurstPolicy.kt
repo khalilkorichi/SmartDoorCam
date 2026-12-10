@@ -226,17 +226,21 @@ object HeadlessBurstPolicy {
     /**
      * Decides final notification behavior when a motion burst ends WITHOUT detecting a clear frontal face.
      * - `personConfirmed = true`: ALWAYS alerts (`ALERT_PERSON`) so walking night-IR pedestrians are NEVER misclassified as shadows!
-     * - `peopleVehiclesOnly = true`: alerts on confirmed person or vehicle; diffuse shadows/wind fall to `SILENT_LOG_ONLY`.
-     * - `peopleVehiclesOnly = false`: alerts on standard motion too.
+     * - `vehicleConfirmed = true`: alerts (`ALERT_VEHICLE`).
+     * - `!motionDetected && hasCameraFrame`: genuine hardware motion trigger whose visitor already stepped past
+     *   before WebRTC connected (calm doorway now -> NOT continuous swaying tree wind!) -> alerts (`ALERT_MOTION`) WITH photo!
+     * - Continuous non-person/non-vehicle motion (`motionDetected = true`) with `peopleVehiclesOnly = true`: mutes wind/shadow (`SILENT_LOG_ONLY`).
      */
     fun decideNonFaceNotification(
         peopleVehiclesOnly: Boolean,
         vehicleConfirmed: Boolean,
         motionDetected: Boolean,
-        personConfirmed: Boolean = false
+        personConfirmed: Boolean = false,
+        hasCameraFrame: Boolean = false
     ): NonFaceAlertDecision {
         if (personConfirmed) return NonFaceAlertDecision.ALERT_PERSON
         if (vehicleConfirmed) return NonFaceAlertDecision.ALERT_VEHICLE
+        if (!motionDetected && hasCameraFrame) return NonFaceAlertDecision.ALERT_MOTION
         if (!motionDetected) return NonFaceAlertDecision.SILENT_LOG_ONLY
         return if (peopleVehiclesOnly) NonFaceAlertDecision.SILENT_LOG_ONLY else NonFaceAlertDecision.ALERT_MOTION
     }

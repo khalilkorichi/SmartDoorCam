@@ -533,8 +533,9 @@ object HeadlessBurstCoordinator {
                     val nonFaceDecision = HeadlessBurstPolicy.decideNonFaceNotification(
                         peopleVehiclesOnly = cfg.backgroundHeadlessPeopleVehiclesOnly,
                         vehicleConfirmed = vehicleConfirmedFlag.get(),
-                        motionDetected = motionDetectedFlag.get() || bestJpeg != null,
-                        personConfirmed = personConfirmedFlag.get()
+                        motionDetected = motionDetectedFlag.get(),
+                        personConfirmed = personConfirmedFlag.get(),
+                        hasCameraFrame = bestJpeg != null
                     )
                     when (nonFaceDecision) {
                         NonFaceAlertDecision.ALERT_PERSON -> {

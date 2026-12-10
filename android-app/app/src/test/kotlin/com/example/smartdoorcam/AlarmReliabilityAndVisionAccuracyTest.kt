@@ -247,4 +247,31 @@ class AlarmReliabilityAndVisionAccuracyTest {
         val notImage = "not a jpeg image at all — just text padding".repeat(10).toByteArray()
         assertEquals(null, FcmPrivacyEngine.encryptPhotoBlob(notImage, "mot_1796927789511", key))
     }
+
+    @Test
+    fun quickVisitorWhoLeftBeforeWebRtcConnectsStillAlertsWithPhotoWhileWindyFoliageStaysMuted() {
+        // Real doorway visitor stepped out for 2s & stepped back inside before WebRTC connected
+        // (calm doorway frame now -> motionDetected=false, hasCameraFrame=true) -> MUST alert with photo!
+        assertEquals(
+            NonFaceAlertDecision.ALERT_MOTION,
+            HeadlessBurstPolicy.decideNonFaceNotification(
+                peopleVehiclesOnly = true,
+                vehicleConfirmed = false,
+                motionDetected = false,
+                personConfirmed = false,
+                hasCameraFrame = true
+            )
+        )
+        // Continuous daytime swaying wind/shadow (motionDetected=true, no person/vehicle) -> STILL muted!
+        assertEquals(
+            NonFaceAlertDecision.SILENT_LOG_ONLY,
+            HeadlessBurstPolicy.decideNonFaceNotification(
+                peopleVehiclesOnly = true,
+                vehicleConfirmed = false,
+                motionDetected = true,
+                personConfirmed = false,
+                hasCameraFrame = true
+            )
+        )
+    }
 }

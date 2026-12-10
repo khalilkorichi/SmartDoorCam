@@ -40,11 +40,11 @@ data class ServerConfig(
     val powerSaveMode: Boolean = false,          // Throttles static-scene AI vision to save battery & heat
     val autoDisconnectMinutes: Int = 0,          // 0 = off, or 5/10/15m unattended Live Session auto-safe-disconnect
     val preferTurnRelay: Boolean = false,        // Prefer TURN Relay immediately for restrictive 4G/5G CGNAT networks
-    val backgroundHeadlessAiEnabled: Boolean = false,      // On-Demand Headless Native WebRTC burst on doorbell/motion
+    val backgroundHeadlessAiEnabled: Boolean = true,       // On-Demand Headless Native WebRTC burst on doorbell/motion (PRIMARY only)
     val backgroundHeadlessAllowCellular: Boolean = true,   // Allow headless bursts on Wi-Fi + 4G/5G (default ON)
-    val backgroundHeadlessPeopleVehiclesOnly: Boolean = true, // Alert only on people & vehicles (mute shadows)
+    val backgroundHeadlessPeopleVehiclesOnly: Boolean = true, // Alert only on people & vehicles (mute continuous wind shadows)
     val saveSilentShadowEvents: Boolean = false,           // Default FALSE: avoid storing spammy shadow JPEGs & silent cards
-    val backgroundHeadlessMinBatteryPct: Int = 15,         // Auto-pause background bursts below 15% battery (when unplugged)
+    val backgroundHeadlessMinBatteryPct: Int = 10,         // Auto-pause background bursts only below 10% battery (when unplugged)
     val disableAnimations: Boolean = false,                // Swaps root MotionScheme -> InstantMotionScheme & disables shimmer
     val autoCheckUpdates: Boolean = true,                  // 24h WorkManager + optional silent launch GitHub Releases check
     val pulsarInstantEnabled: Boolean = true,              // 1-2s Tuya Message Service (Pulsar WSS) instant doorbell push
@@ -249,11 +249,11 @@ object AppPrefs {
             powerSaveMode = sp.getBoolean(KEY_POWER_SAVE, false),
             autoDisconnectMinutes = sp.getInt(KEY_AUTO_DISCONNECT_MIN, 0),
             preferTurnRelay = sp.getBoolean(KEY_PREFER_RELAY, false),
-            backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, false),
+            backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, true),
             backgroundHeadlessAllowCellular = sp.getBoolean(KEY_BG_HEADLESS_CELL, true),
             backgroundHeadlessPeopleVehiclesOnly = sp.getBoolean(KEY_BG_HEADLESS_PV_ONLY, true),
             saveSilentShadowEvents = sp.getBoolean(KEY_SAVE_SILENT_SHADOWS, false),
-            backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 15).coerceIn(5, 50),
+            backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 10).coerceIn(5, 50),
             disableAnimations = sp.getBoolean(KEY_DISABLE_ANIMATIONS, false),
             autoCheckUpdates = sp.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
             pulsarInstantEnabled = sp.getBoolean(KEY_PULSAR_INSTANT, true),
@@ -316,11 +316,11 @@ object AppPrefs {
                 powerSaveMode = sp.getBoolean(KEY_POWER_SAVE, false),
                 autoDisconnectMinutes = sp.getInt(KEY_AUTO_DISCONNECT_MIN, 0),
                 preferTurnRelay = sp.getBoolean(KEY_PREFER_RELAY, false),
-                backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, false),
+                backgroundHeadlessAiEnabled = sp.getBoolean(KEY_BG_HEADLESS_AI, true),
                 backgroundHeadlessAllowCellular = sp.getBoolean(KEY_BG_HEADLESS_CELL, true),
                 backgroundHeadlessPeopleVehiclesOnly = sp.getBoolean(KEY_BG_HEADLESS_PV_ONLY, true),
                 saveSilentShadowEvents = sp.getBoolean(KEY_SAVE_SILENT_SHADOWS, false),
-                backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 15).coerceIn(5, 50),
+                backgroundHeadlessMinBatteryPct = sp.getInt(KEY_BG_HEADLESS_MIN_BAT, 10).coerceIn(5, 50),
                 disableAnimations = sp.getBoolean(KEY_DISABLE_ANIMATIONS, false),
                 autoCheckUpdates = sp.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
                 pulsarInstantEnabled = sp.getBoolean(KEY_PULSAR_INSTANT, true),

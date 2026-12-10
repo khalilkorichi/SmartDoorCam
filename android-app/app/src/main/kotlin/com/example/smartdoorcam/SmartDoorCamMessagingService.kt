@@ -233,9 +233,9 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
             val pushRes = LocalMediaStore.pushEventDetailed(
                 appCtx, kind, sev, title, details, snapshotUrl = snapUrl
             )
-            // Respect People & Vehicles Only filter on daytime text-only generic motion (always notify Night Watch or photo!)
-            val suppressGenericDaytimePush = !isNightWatch && inlineJpeg == null && cfg.backgroundHeadlessPeopleVehiclesOnly
-            if (!pushRes.suppressed && !suppressGenericDaytimePush) {
+            // ALWAYS deliver the background push notification when a genuine motion wake arrives
+            // (never silently swallow real doorway alerts while the app is closed in background!)
+            if (!pushRes.suppressed) {
                 SmartNotificationCenter.dispatchSync(
                     ctx = appCtx,
                     payload = NotificationEventPayload(
@@ -441,9 +441,9 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                             } else if (outcome.executed && !outcome.alertDispatched) {
                                 TuyaAlarmSnapshotClient.markCloudTriggerHandledLocally(appCtx, creds, eventTimestampMs)
                             }
-                            if (!outcome.executed &&
+                            if ((!outcome.executed || outcome.framesDecoded == 0) &&
                                 outcome.skipReason != BurstSkipReason.FOREGROUND_ACTIVE &&
-                                !LocalMediaStore.hasRecentVisitEventWithin(appCtx, epochSec, windowSec = 55L)
+                                !LocalMediaStore.hasRecentVisitEventWithin(appCtx, epochSec, windowSec = 85L)
                             ) {
                                 persistFallbackMotionEventAndNotify(
                                     appCtx = appCtx,

@@ -571,3 +571,137 @@ test("Ephemeral E2EE /api/fcm/photo route accepts only opaque SDCP1 blobs with s
   assert.equal(latestJson.id, "mot_1796927789511");
   assert.equal(latestJson.sdcp, opaqueBlob);
 });
+
+test("Zero-Knowledge persistent /api/fcm/faces vault rejects PII/plaintext, serves 140B meta & delta unchanged, supports delete, and allows sync_faces wake", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  const famKey = Uint8Array.from({ length: 32 }, (_, i) => i + 17);
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: "faces-vault-token-0123456789abcdef",
+    FIREBASE_SERVICE_ACCOUNT_JSON: generateTestServiceAccountJson("smartdoorcam-faces"),
+    FAMILY_E2EE_KEY_B64: bytesToBase64(famKey),
+  };
+  const authHeaders = {
+    authorization: `Bearer ${env.RELAY_API_TOKEN}`,
+    "content-type": "application/json",
+  };
+  const opaqueFaces = "SDCFS1:" + bytesToBase64(Uint8Array.from({ length: 128 }, (_, i) => (i * 11) & 0xff));
+
+  // 1. Empty vault returns 404
+  const rEmpty = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces?meta=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rEmpty.status, 404);
+
+  // 2. Reject unauthenticated, PII keys, and non-SDCFS1 plaintext
+  const rUnauth = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sdcfs: opaqueFaces }),
+    }),
+    env
+  );
+  assert.equal(rUnauth.status, 401);
+
+  const rPii = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ sdcfs: opaqueFaces, name: "Khalil", passphrase: "secret" }),
+    }),
+    env
+  );
+  assert.equal(rPii.status, 400);
+
+  const rPlain = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ sdcfs: "{\"faces\":[{\"name\":\"Khalil\"}]}" }),
+    }),
+    env
+  );
+  assert.equal(rPlain.status, 400);
+
+  // 3. Upload valid opaque SDCFS1 vault
+  const rUp = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ sdcfs: opaqueFaces, rev: 1796960000000 }),
+    }),
+    env
+  );
+  assert.equal(rUp.status, 200);
+  const upJson = await rUp.json();
+  assert.equal(upJson.ok, true);
+  assert.equal(upJson.rev, 1796960000000);
+  assert.equal(upJson.sha256.length, 64);
+
+  // 4. Meta-only check does NOT return the ciphertext blob
+  const rMeta = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces?meta=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rMeta.status, 200);
+  const metaJson = await rMeta.json();
+  assert.equal(metaJson.sha256, upJson.sha256);
+  assert.equal("sdcfs" in metaJson, false);
+
+  // 5. Delta check with matching if_none_match returns unchanged=true with zero blob bytes
+  const rUnchanged = await handleRequest(
+    new Request(`https://relay.example.workers.dev/api/fcm/faces?if_none_match=${upJson.sha256}`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rUnchanged.status, 200);
+  const unchJson = await rUnchanged.json();
+  assert.equal(unchJson.unchanged, true);
+  assert.equal("sdcfs" in unchJson, false);
+
+  // 6. Full download returns exact opaque SDCFS1 blob
+  const rFull = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rFull.status, 200);
+  const fullJson = await rFull.json();
+  assert.equal(fullJson.unchanged, false);
+  assert.equal(fullJson.sdcfs, opaqueFaces);
+
+  // 7. sync_faces wake event encrypts cleanly inside SDCM1
+  const syncWake = await encryptWakePayload("sync_faces", Date.now(), "faces_1796960000000", "relay", famKey);
+  assert.ok(syncWake.startsWith("SDCM1:"));
+
+  // 8. Delete wipes both vault & meta cleanly
+  const rDel = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rDel.status, 200);
+  const rAfterDel = await handleRequest(
+    new Request("https://relay.example.workers.dev/api/fcm/faces?meta=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${env.RELAY_API_TOKEN}` },
+    }),
+    env
+  );
+  assert.equal(rAfterDel.status, 404);
+});

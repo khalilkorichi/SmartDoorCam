@@ -8,7 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -22,6 +24,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -200,6 +203,11 @@ class AlertMonitorService : Service() {
                 stopIfRunning(appCtx)
                 return false
             }
+            // Avoid repeatedly re-promoting and flashing the transient startup notice when already active!
+            if (isActive) {
+                if (wakeImmediate) signalImmediatePoll()
+                return true
+            }
             val intent = Intent(appCtx, AlertMonitorService::class.java).apply {
                 if (wakeImmediate) action = ACTION_WAKE_IMMEDIATE
             }
@@ -223,6 +231,9 @@ class AlertMonitorService : Service() {
     }
 
     private val running = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val fgHideGeneration = AtomicLong(0L)
+    private val fgHideToken = Any()
     private val workerThread = AtomicReference<Thread?>(null)
     private val activeSseConn = AtomicReference<HttpURLConnection?>(null)
     private val triggerDedupLock = Any()
@@ -298,13 +309,18 @@ class AlertMonitorService : Service() {
         val cfgFast = AppPrefs.loadFastUiOnly(applicationContext)
         val fgText = buildIdleBannerText(cfgFast)
 
+        // Brief non-pinned startup confirmation banner: satisfies Android startForeground() contract
+        // cleanly and auto-hides after 5s via stopForeground(STOP_FOREGROUND_REMOVE) so users NEVER
+        // have a permanently pinned status notification cluttering their shade!
         val fgNotif = NotificationCompat.Builder(this, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_notif_shield)
             .setContentTitle("مراقبة كاميرا الباب نشطة")
             .setContentText(fgText)
             .setContentIntent(openAppIntent)
-            .setOngoing(true)
+            .setOngoing(false)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
 
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -320,6 +336,10 @@ class AlertMonitorService : Service() {
             cancelWakeAlarm(applicationContext)
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (HapticSignaturePolicy.shouldAutoHideServiceBanner(isForegroundServiceBanner = true)) {
+            scheduleTransientForegroundHide(fgHideGeneration.incrementAndGet())
         }
 
         isActive = true
@@ -983,9 +1003,29 @@ class AlertMonitorService : Service() {
         }
     }
 
+    private fun scheduleTransientForegroundHide(generation: Long) {
+        mainHandler.removeCallbacksAndMessages(fgHideToken)
+        mainHandler.postAtTime({
+            if (fgHideGeneration.get() == generation && running.get()) {
+                runCatching {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                    nm?.cancel(FG_ID)
+                }
+            }
+        }, fgHideToken, SystemClock.uptimeMillis() + HapticSignaturePolicy.SERVICE_BANNER_AUTO_HIDE_MS)
+    }
+
     private fun updateServiceBanner(cfg: ServerConfig, overrideText: String?) {
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+            // Never re-pin an idle status banner permanently; clear once transient background activity finishes!
+            if (overrideText.isNullOrBlank()) {
+                nm.cancel(FG_ID)
+                return
+            }
             val openAppIntent = PendingIntent.getActivity(
                 this,
                 0,
@@ -997,10 +1037,13 @@ class AlertMonitorService : Service() {
             val notif = NotificationCompat.Builder(this, CH_SERVICE)
                 .setSmallIcon(R.drawable.ic_notif_shield)
                 .setContentTitle("مراقبة كاميرا الباب نشطة")
-                .setContentText(overrideText ?: buildIdleBannerText(cfg))
+                .setContentText(overrideText.ifBlank { buildIdleBannerText(cfg) })
                 .setContentIntent(openAppIntent)
-                .setOngoing(true)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setSilent(true)
                 .setOnlyAlertOnce(true)
+                .setTimeoutAfter(HapticSignaturePolicy.SERVICE_BANNER_AUTO_HIDE_MS)
                 .build()
             nm.notify(FG_ID, notif)
         }
@@ -1082,6 +1125,8 @@ class AlertMonitorService : Service() {
     }
 
     private fun stopWorkerSafely() {
+        fgHideGeneration.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(fgHideToken)
         running.set(false)
         isActive = false
         isLanSseActive = false

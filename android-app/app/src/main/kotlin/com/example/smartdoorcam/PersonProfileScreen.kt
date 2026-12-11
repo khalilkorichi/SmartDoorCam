@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -101,6 +102,7 @@ fun PersonProfileScreen(
     var pendingDeleteSample by remember(faceId) { mutableStateOf<FaceSampleRecord?>(null) }
     var deletingSampleBusy by remember(faceId) { mutableStateOf(false) }
     var showEditDialog by remember(faceId) { mutableStateOf(false) }
+    var showAvatarDialog by remember(faceId) { mutableStateOf(false) }
     var showDeleteProfileDialog by remember(faceId) { mutableStateOf(false) }
     var deletingProfileBusy by remember(faceId) { mutableStateOf(false) }
     var showAllVisits by remember(faceId) { mutableStateOf(false) }
@@ -330,39 +332,63 @@ fun PersonProfileScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                                         ) {
-                                            // Styled HD Avatar Frame
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(84.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        Brush.linearGradient(
-                                                            listOf(
-                                                                learnColor.copy(alpha = 0.85f),
-                                                                p.accentBlue.copy(alpha = 0.65f)
+                                            // Styled HD Avatar Frame + Quick Camera Edit Badge
+                                            Box(modifier = Modifier.size(88.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(84.dp)
+                                                        .align(Alignment.Center)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            Brush.linearGradient(
+                                                                listOf(
+                                                                    learnColor.copy(alpha = 0.85f),
+                                                                    p.accentBlue.copy(alpha = 0.65f)
+                                                                )
                                                             )
                                                         )
+                                                        .padding(3.dp)
+                                                        .clip(CircleShape)
+                                                        .background(p.surface)
+                                                        .padding(2.dp)
+                                                        .clickable(enabled = face.imageUrl.isNotBlank()) {
+                                                            onPreview(
+                                                                MediaPreviewRequest(
+                                                                    title = "${face.name} (${face.role})",
+                                                                    url = face.imageUrl,
+                                                                    kind = "photo"
+                                                                )
+                                                            )
+                                                        }
+                                                ) {
+                                                    MediaThumbnail(
+                                                        cfg = cfg,
+                                                        url = face.imageUrl,
+                                                        shape = CircleShape,
+                                                        modifier = Modifier.fillMaxSize()
                                                     )
-                                                    .padding(3.dp)
-                                                    .clip(CircleShape)
-                                                    .background(p.surface)
-                                                    .padding(2.dp)
-                                                    .clickable(enabled = face.imageUrl.isNotBlank()) {
-                                                        onPreview(
-                                                            MediaPreviewRequest(
-                                                                title = "${face.name} (${face.role})",
-                                                                url = face.imageUrl,
-                                                                kind = "photo"
+                                                }
+                                                if (canModifyLocal) {
+                                                    Surface(
+                                                        onClick = { showAvatarDialog = true },
+                                                        shape = CircleShape,
+                                                        color = p.activePill,
+                                                        border = BorderStroke(2.dp, p.surface),
+                                                        shadowElevation = if (p.isDark) 0.dp else 2.dp,
+                                                        modifier = Modifier
+                                                            .size(30.dp)
+                                                            .align(Alignment.BottomEnd)
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(
+                                                                imageVector = AppIcons.Camera,
+                                                                contentDescription = "تغيير صورة البروفايل",
+                                                                tint = p.activePillText,
+                                                                modifier = Modifier.size(14.dp)
                                                             )
-                                                        )
+                                                        }
                                                     }
-                                            ) {
-                                                MediaThumbnail(
-                                                    cfg = cfg,
-                                                    url = face.imageUrl,
-                                                    shape = CircleShape,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
+                                                }
                                             }
 
                                             Column(
@@ -957,6 +983,52 @@ fun PersonProfileScreen(
                 }
             }
         ) {
+            Surface(
+                onClick = {
+                    if (!savingMeta) {
+                        showEditDialog = false
+                        showAvatarDialog = true
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+                color = p.surface2,
+                border = BorderStroke(1.dp, p.border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MediaThumbnail(
+                        cfg = cfg,
+                        url = currentFace.imageUrl,
+                        shape = CircleShape,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "تغيير صورة البروفايل",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.textMain
+                        )
+                        Text(
+                            text = "من معرض الصور أو عينات الشخص المحفوظة",
+                            fontSize = 10.5.sp,
+                            color = p.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = AppIcons.Camera,
+                        contentDescription = null,
+                        tint = p.accentEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             OutlinedTextField(
                 value = draftName,
                 onValueChange = { if (it.length <= 40) draftName = it },
@@ -973,6 +1045,23 @@ fun PersonProfileScreen(
                 enabled = !savingMeta
             )
         }
+    }
+
+    // ==================== EDIT PROFILE AVATAR DIALOG (`SmartActionDialog`) ====================
+    if (showAvatarDialog && profileData != null) {
+        val currentFace = profileData!!.face
+        FaceAvatarEditDialog(
+            cfg = cfg,
+            face = currentFace,
+            preloadedSamples = profileData!!.samples,
+            onDismiss = { showAvatarDialog = false },
+            onUpdated = {
+                showAvatarDialog = false
+                reloadTick++
+                onRefreshGlobal()
+            },
+            onToast = onToast
+        )
     }
 
     // ==================== DELETE SINGLE SAMPLE CONFIRMATION (`SmartActionDialog`) ====================
@@ -1540,6 +1629,210 @@ private fun PersonProfileSkeleton() {
                             shape = RoundedCornerShape(14.dp),
                             darkStage = true
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Shared self-contained `SmartActionDialog` for changing a person's profile avatar photo from either
+ * the phone gallery or any of their already-captured camera/training samples.
+ * Keeps all photo-picker launchers and busy state scoped inside this dialog (0 parent list recompositions).
+ */
+@Composable
+internal fun FaceAvatarEditDialog(
+    cfg: ServerConfig,
+    face: FaceItem,
+    preloadedSamples: List<FaceSampleRecord>? = null,
+    onDismiss: () -> Unit,
+    onUpdated: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var busy by remember(face.id) { mutableStateOf(false) }
+    var busySampleId by remember(face.id) { mutableStateOf<String?>(null) }
+    var samplesWithPhotos by remember(face.id, preloadedSamples) {
+        mutableStateOf(
+            preloadedSamples?.filter { !it.imageUrl.isNullOrBlank() }?.take(16).orEmpty()
+        )
+    }
+    var samplesLoaded by remember(face.id) { mutableStateOf(preloadedSamples != null) }
+
+    LaunchedEffect(face.id, preloadedSamples) {
+        if (preloadedSamples == null) {
+            samplesWithPhotos = DoorRepository.listPersonAvatarSamples(ctx, cfg, face.id)
+            samplesLoaded = true
+        }
+    }
+
+    fun applySelectedUri(uri: Uri) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val (ok, msg) = DoorRepository.updateFaceAvatarFromUri(ctx, cfg, face.id, uri)
+                onToast(msg)
+                if (ok) onUpdated()
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val singlePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) applySelectedUri(uri)
+    }
+
+    val docFallbackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) applySelectedUri(uri)
+    }
+
+    fun launchGalleryPicker() {
+        runCatching {
+            singlePhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure {
+            runCatching {
+                docFallbackPicker.launch(arrayOf("image/*"))
+            }.onFailure {
+                onToast("تعذر فتح معرض الصور")
+            }
+        }
+    }
+
+    SmartActionDialog(
+        title = "تغيير صورة البروفايل",
+        icon = AppIcons.Camera,
+        iconTint = p.accentEmerald,
+        confirmColor = p.activePill,
+        confirmContentColor = p.activePillText,
+        confirmEnabled = !busy,
+        confirmBusy = busy,
+        confirmLabel = if (busy) "جاري الحفظ..." else "اختيار من المعرض",
+        dismissLabel = "إغلاق",
+        onDismiss = { if (!busy) onDismiss() },
+        onConfirm = { if (!busy) launchGalleryPicker() }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Current Profile Avatar Preview
+            Box(
+                modifier = Modifier
+                    .size(86.dp)
+                    .clip(CircleShape)
+                    .background(p.accentEmerald.copy(alpha = 0.14f))
+                    .border(2.dp, p.accentEmerald.copy(alpha = 0.55f), CircleShape)
+                    .padding(3.dp)
+                    .rtlButtonShimmer(busy = busy, shape = CircleShape)
+            ) {
+                MediaThumbnail(
+                    cfg = cfg,
+                    url = face.imageUrl,
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = face.name,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textMain,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "يُحدّث صورة البروفايل فقط دون التأثير على بصمات التعرف.",
+                    fontSize = 11.sp,
+                    color = p.textMuted,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 16.sp
+                )
+            }
+
+            if (!samplesLoaded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    repeat(4) {
+                        SkeletonBox(
+                            modifier = Modifier.size(60.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    }
+                }
+            } else if (samplesWithPhotos.isNotEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "أو اختر من صور الشخص المحفوظة",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.textMuted
+                    )
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(
+                            items = samplesWithPhotos,
+                            key = { it.sampleId },
+                            contentType = { "avatar_sample_choice" }
+                        ) { sample ->
+                            val url = sample.imageUrl ?: return@items
+                            val isSampleBusy = busySampleId == sample.sampleId
+                            Surface(
+                                onClick = {
+                                    if (busy) return@Surface
+                                    busy = true
+                                    busySampleId = sample.sampleId
+                                    scope.launch {
+                                        try {
+                                            val (ok, msg) = DoorRepository.updateFaceAvatarFromMediaUrl(
+                                                ctx = ctx,
+                                                cfg = cfg,
+                                                faceId = face.id,
+                                                mediaUrl = url
+                                            )
+                                            onToast(msg)
+                                            if (ok) onUpdated()
+                                        } finally {
+                                            busy = false
+                                            busySampleId = null
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, p.borderStrong),
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .rtlButtonShimmer(busy = isSampleBusy, shape = RoundedCornerShape(12.dp))
+                            ) {
+                                MediaThumbnail(
+                                    cfg = cfg,
+                                    url = url,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                     }
                 }
             }

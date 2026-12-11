@@ -492,8 +492,8 @@ object DoorRepository {
             } finally {
                 bmp.recycle()
             }
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         } else {
@@ -504,8 +504,8 @@ object DoorRepository {
     suspend fun enrollFaceFromBitmap(ctx: Context, cfg: ServerConfig, name: String, role: String, bmp: Bitmap): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (usesDirectCloud(cfg)) {
             val res = FaceAiEngine.enrollFromBitmap(ctx, name, role, bmp)
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         } else {
@@ -526,8 +526,8 @@ object DoorRepository {
         if (usesDirectCloud(cfg)) {
             val ok = LocalMediaStore.markFaceDeleted(ctx, id)
             FaceAiEngine.reloadFaceCache(ctx)
-            if (ok && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (ok) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             ok
         } else {
@@ -543,13 +543,149 @@ object DoorRepository {
             val ok = LocalMediaStore.updateFaceMetadata(ctx, id, newName, newRole)
             if (ok) {
                 FaceAiEngine.reloadFaceCache(ctx)
-                if (NetworkStateMonitor.isWifi(ctx)) {
-                    FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
-                }
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
                 true to "تم تحديث بيانات الوجه بنجاح"
             } else {
                 false to "تعذر تحديث بيانات الوجه"
             }
+        }
+
+    /**
+     * Pure square portrait crop geometry helper (JVM-testable):
+     * - When a face bounding box is detected, frames a generous `2.15×` square portrait centered slightly above
+     *   the face center so hair and shoulders sit naturally inside a circular avatar.
+     * - Otherwise falls back cleanly to a centered square crop so ANY user-selected photo always succeeds.
+     * Returns `(left, top, size)` clamped strictly inside `[0..srcW, 0..srcH]`.
+     */
+    internal fun computeSmartSquarePortraitCrop(
+        srcW: Int,
+        srcH: Int,
+        faceX: Float? = null,
+        faceY: Float? = null,
+        faceW: Float? = null,
+        faceH: Float? = null
+    ): Triple<Int, Int, Int> {
+        val w = srcW.coerceAtLeast(1)
+        val h = srcH.coerceAtLeast(1)
+        val maxSide = minOf(w, h)
+        if (faceX != null && faceY != null && faceW != null && faceH != null && faceW > 8f && faceH > 8f) {
+            val side = (maxOf(faceW, faceH) * 2.15f).toInt().coerceIn(32.coerceAtMost(maxSide), maxSide)
+            val cx = faceX + faceW * 0.5f
+            val cy = faceY + faceH * 0.42f // slight upward bias for natural circular headroom
+            val left = (cx - side * 0.5f).toInt().coerceIn(0, (w - side).coerceAtLeast(0))
+            val top = (cy - side * 0.5f).toInt().coerceIn(0, (h - side).coerceAtLeast(0))
+            return Triple(left, top, side)
+        }
+        val left = ((w - maxSide) / 2).coerceAtLeast(0)
+        val top = ((h - maxSide) / 2).coerceAtLeast(0)
+        return Triple(left, top, maxSide)
+    }
+
+    private fun prepareProfileAvatarJpeg(ctx: Context, src: Bitmap): ByteArray? {
+        if (src.width < 16 || src.height < 16) return null
+        val det = runCatching {
+            FaceAiEngine.detectFaces(ctx, src, 0.45f).maxByOrNull { it.w * it.h }
+        }.getOrNull()
+        val (left, top, side) = computeSmartSquarePortraitCrop(
+            srcW = src.width,
+            srcH = src.height,
+            faceX = det?.x,
+            faceY = det?.y,
+            faceW = det?.w,
+            faceH = det?.h
+        )
+        val cropped = runCatching { Bitmap.createBitmap(src, left, top, side, side) }.getOrNull() ?: return null
+        val targetDim = side.coerceAtMost(512)
+        val scaled = if (cropped.width != targetDim || cropped.height != targetDim) {
+            try {
+                Bitmap.createScaledBitmap(cropped, targetDim, targetDim, true)
+            } finally {
+                if (cropped !== src) cropped.recycle()
+            }
+        } else {
+            cropped
+        }
+        return try {
+            val baos = java.io.ByteArrayOutputStream(48 * 1024)
+            scaled.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+            var bytes = baos.toByteArray()
+            if (bytes.size > 240_000) {
+                baos.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+                bytes = baos.toByteArray()
+            }
+            bytes.takeIf { it.size in 200..900_000 }
+        } finally {
+            if (scaled !== src) scaled.recycle()
+        }
+    }
+
+    /** Updates a person's profile avatar from a user-selected gallery image URI (preserving all embeddings). */
+    suspend fun updateFaceAvatarFromUri(
+        ctx: Context,
+        cfg: ServerConfig,
+        faceId: String,
+        uri: Uri
+    ): Pair<Boolean, String> = withContext(Dispatchers.Default) {
+        if (!usesDirectCloud(cfg)) {
+            return@withContext false to "تعديل صورة البروفايل متاح في الوضع المستقل على الهاتف"
+        }
+        val bmp = withContext(Dispatchers.IO) {
+            FaceAiEngine.decodeBitmapWithExif(ctx, uri, maxDim = 1280)
+        } ?: return@withContext false to "تعذر قراءة الصورة المختارة"
+        val jpeg = try {
+            prepareProfileAvatarJpeg(ctx, bmp)
+        } finally {
+            bmp.recycle()
+        } ?: return@withContext false to "تعذر تجهيز صورة البروفايل"
+        withContext(Dispatchers.IO) {
+            val (ok, urlOrErr) = LocalMediaStore.updateFaceAvatar(ctx, faceId, jpeg)
+            if (!ok) return@withContext false to urlOrErr
+            invalidateThumbnailNegativeCache(urlOrErr, cfg)
+            FaceAiEngine.reloadFaceCache(ctx)
+            FaceSyncManager.notifyFacesMutated(ctx, cfg)
+            true to "تم تحديث صورة البروفايل بنجاح"
+        }
+    }
+
+    /** Sets an existing captured sample/snapshot media URL as the person's profile avatar (preserving all embeddings). */
+    suspend fun updateFaceAvatarFromMediaUrl(
+        ctx: Context,
+        cfg: ServerConfig,
+        faceId: String,
+        mediaUrl: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.Default) {
+        if (!usesDirectCloud(cfg)) {
+            return@withContext false to "تعديل صورة البروفايل متاح في الوضع المستقل على الهاتف"
+        }
+        val rel = mediaUrl.trim().removePrefix("/media/").trim('/')
+        val parts = rel.split('/', limit = 2)
+        if (parts.size != 2) return@withContext false to "تعذر قراءة الصورة المختارة"
+        val rawBytes = withContext(Dispatchers.IO) {
+            LocalMediaStore.readMediaBytes(ctx, parts[0], parts[1])
+        } ?: return@withContext false to "تعذر قراءة الصورة المحفوظة"
+        val bmp = LocalMediaStore.decodeSampledBitmap(rawBytes, maxDimension = 1024)
+            ?: return@withContext false to "تعذر فك الصورة المختارة"
+        val jpeg = try {
+            prepareProfileAvatarJpeg(ctx, bmp)
+        } finally {
+            bmp.recycle()
+        } ?: return@withContext false to "تعذر تجهيز صورة البروفايل"
+        withContext(Dispatchers.IO) {
+            val (ok, urlOrErr) = LocalMediaStore.updateFaceAvatar(ctx, faceId, jpeg)
+            if (!ok) return@withContext false to urlOrErr
+            invalidateThumbnailNegativeCache(urlOrErr, cfg)
+            FaceAiEngine.reloadFaceCache(ctx)
+            FaceSyncManager.notifyFacesMutated(ctx, cfg)
+            true to "تم تحديث صورة البروفايل بنجاح"
+        }
+    }
+
+    /** Loads up to 16 local sample thumbnails for the reusable profile avatar picker dialog. */
+    suspend fun listPersonAvatarSamples(ctx: Context, cfg: ServerConfig, faceId: String): List<FaceSampleRecord> =
+        withContext(Dispatchers.IO) {
+            if (!usesDirectCloud(cfg)) emptyList()
+            else LocalMediaStore.listFaceSamples(ctx, faceId).filter { !it.imageUrl.isNullOrBlank() }.take(16)
         }
 
     suspend fun addFaceAngleSample(ctx: Context, cfg: ServerConfig, faceId: String, bmp: Bitmap): Pair<Boolean, String> =
@@ -558,8 +694,8 @@ object DoorRepository {
                 return@withContext false to "إضافة زوايا متعددة متاحة في الوضع المستقل على الهاتف"
             }
             val res = FaceAiEngine.addAngleSampleFromBitmap(ctx, faceId, bmp)
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         }
@@ -709,9 +845,9 @@ object DoorRepository {
             )
         }
 
-        if (accepted > 0 && NetworkStateMonitor.isWifi(ctx)) {
+        if (accepted > 0) {
             withContext(Dispatchers.IO) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
         }
 
@@ -784,8 +920,8 @@ object DoorRepository {
             ?: return@withContext false to "تعذر تحميل لقطة الزائر للتسجيل"
         if (usesDirectCloud(cfg)) {
             val res = FaceAiEngine.enrollFromBitmap(ctx, name, role, bmp, source = FaceSampleRecord.SOURCE_EVENT)
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         } else {
@@ -806,8 +942,8 @@ object DoorRepository {
         val bmp = fetchBitmap(ctx, cfg, mediaUrl)
             ?: return@withContext false to "تعذر تحميل لقطة الزائر للدمج"
         val res = FaceAiEngine.addAngleSampleFromBitmap(ctx, targetFaceId, bmp, source = FaceSampleRecord.SOURCE_EVENT)
-        if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-            FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+        if (res.first) {
+            FaceSyncManager.notifyFacesMutated(ctx, cfg)
         }
         res
     }
@@ -870,9 +1006,7 @@ object DoorRepository {
         )
         if (result.ok) {
             FaceAiEngine.reloadFaceCache(ctx)
-            if (NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
-            }
+            FaceSyncManager.notifyFacesMutated(ctx, cfg)
         }
         result
     }
@@ -928,8 +1062,8 @@ object DoorRepository {
                 return@withContext false to "إدارة العينات متاحة في الوضع المستقل على الهاتف"
             }
             val res = FaceAiEngine.deleteFaceSample(ctx, faceId, sampleId)
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         }
@@ -944,8 +1078,8 @@ object DoorRepository {
         withContext(Dispatchers.IO) {
             if (!usesDirectCloud(cfg)) return@withContext false to "غير متاح في هذا الوضع"
             val res = FaceAiEngine.approveLearningSuggestion(ctx, suggestionId)
-            if (res.first && NetworkStateMonitor.isWifi(ctx)) {
-                FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = false)
+            if (res.first) {
+                FaceSyncManager.notifyFacesMutated(ctx, cfg)
             }
             res
         }

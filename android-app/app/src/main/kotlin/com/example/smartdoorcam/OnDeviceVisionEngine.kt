@@ -1728,13 +1728,17 @@ object OnDeviceVisionEngine {
     }
 
     fun fireLocalNotification(ctx: Context, title: String, details: String, critical: Boolean) {
+        val freshFrame = LocalMediaStore.latestFrameJpeg?.takeIf {
+            System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
+        }
         SmartNotificationCenter.dispatch(
             ctx = ctx,
             payload = NotificationEventPayload(
                 kind = if (critical) "suspicious_general" else "general",
                 severity = if (critical) "critical" else "info",
                 title = title,
-                details = details
+                details = details,
+                inlineJpegBytes = freshFrame
             )
         )
     }

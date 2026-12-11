@@ -2592,6 +2592,48 @@ object LocalMediaStore {
     }
 
     /**
+     * Replaces a person's profile avatar with a freshly encrypted versioned JPEG without altering any
+     * recognition embeddings or training samples. Updating `imageFile` + `updatedAt` guarantees instant
+     * cache-free UI refresh across Faces, Person Profile, Events, Recordings, and Cloud Face Sync!
+     */
+    fun updateFaceAvatar(ctx: Context, id: String, avatarJpegBytes: ByteArray): Pair<Boolean, String> {
+        if (avatarJpegBytes.size !in 200..900_000) {
+            return false to "حجم الصورة المختارة غير صالح"
+        }
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        val safePrefix = id.replace(Regex("[^A-Za-z0-9_-]"), "").take(12).ifBlank { "person" }
+        val newFileName = "avatar_${safePrefix}_${nowMs}.jpg"
+        var oldFileToDelete: String? = null
+        val saved = synchronized(ioLock) {
+            val list = loadAllFaceRecords(appCtx).toMutableList()
+            val idx = list.indexOfFirst { it.id == id && !it.deleted }
+            if (idx < 0) return@synchronized false
+            val existing = list[idx]
+            val prevFile = existing.imageFile.trim()
+            writeFaceImageBytes(appCtx, newFileName, avatarJpegBytes)
+            list[idx] = existing.copy(
+                imageFile = newFileName,
+                updatedAt = nowMs
+            )
+            saveAllFaceRecords(appCtx, list)
+            if (prevFile.isNotBlank() && prevFile != newFileName && list.none { !it.deleted && it.imageFile == prevFile }) {
+                oldFileToDelete = prevFile
+            }
+            true
+        }
+        if (!saved) {
+            runCatching { File(facesDir(appCtx), newFileName).delete() }
+            return false to "تعذر العثور على ملف الشخص لتحديث صورته"
+        }
+        oldFileToDelete?.let { oldFile ->
+            invalidateThumb("/media/faces_db/$oldFile", appCtx)
+            runCatching { File(facesDir(appCtx), oldFile).delete() }
+        }
+        return true to "/media/faces_db/$newFileName"
+    }
+
+    /**
      * Appends a new angle/lighting embedding (up to 30 total samples) with automatic near-duplicate rejection
      * (`cosine > 0.96`) and quality-score tracking.
      */

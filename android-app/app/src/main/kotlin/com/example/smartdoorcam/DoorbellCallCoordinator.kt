@@ -275,6 +275,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             silentUpdate = false,
             nowMs = nowMs
         )
+        if (!ringing.muted && cfg.notifyDistinctHaptics) {
+            HapticVibrationEngine.startDoorbellCallRinging(appCtx, hapticsEnabled = true)
+        }
 
         // Persist doorbell ring event asynchronously so ioLock/AES disk write NEVER delays photo arrival!
         // Use severity="info" (never "critical") so normal doorbell presses are never treated as suspicious alerts.
@@ -543,6 +546,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     silentUpdate = false,
                     nowMs = nowMs
                 )
+                if (!publishedRinging.muted && cfg.notifyDistinctHaptics) {
+                    HapticVibrationEngine.startDoorbellCallRinging(appCtx, hapticsEnabled = true)
+                }
             }
             return true
         }
@@ -597,6 +603,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 silentUpdate = false,
                 nowMs = nowMs
             )
+            if (!activeNow.muted && cfg.notifyDistinctHaptics) {
+                HapticVibrationEngine.startDoorbellCallRinging(appCtx, hapticsEnabled = true)
+            }
         }
         activeBurstJobRef.set(job)
         if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) {
@@ -980,6 +989,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             allowFsi = activeAllowFullScreen
         }
         if (updated != null) {
+            HapticVibrationEngine.stopDoorbellCallRinging(appCtx)
             scope.launch {
                 val active = _state.value as? DoorbellCallState.Ringing
                 if (active == null || active.callId != updated.callId) return@launch
@@ -1019,6 +1029,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             allowFsi = activeAllowFullScreen
         }
         if (updated != null && !wasAlreadyMuted) {
+            HapticVibrationEngine.stopDoorbellCallRinging(appCtx)
             scope.launch {
                 val active = _state.value as? DoorbellCallState.Ringing
                 if (active == null || active.callId != updated.callId) return@launch
@@ -1065,6 +1076,11 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             return
         }
         if (updated != null) {
+            if (updated.muted) {
+                HapticVibrationEngine.stopDoorbellCallRinging(appCtx)
+            } else if (activeCallConfig?.notifyDistinctHaptics != false) {
+                HapticVibrationEngine.startDoorbellCallRinging(appCtx, hapticsEnabled = true)
+            }
             scope.launch {
                 val active = _state.value as? DoorbellCallState.Ringing
                 if (active == null || active.callId != updated.callId) return@launch

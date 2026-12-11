@@ -9,6 +9,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
@@ -20,6 +21,10 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.SystemClock
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
@@ -38,12 +43,12 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object NotificationChannelIds {
     const val GROUP_MAIN = "sdc_group_main"
-    const val CH_CRITICAL = "sdc_ch_critical_v2"
-    const val CH_PEOPLE = "sdc_ch_people_v3"
-    const val CH_ACTIVITY = "sdc_ch_activity_v2"
+    const val CH_CRITICAL = "sdc_ch_critical_v3"
+    const val CH_PEOPLE = "sdc_ch_people_v4"
+    const val CH_ACTIVITY = "sdc_ch_activity_v3"
     const val CH_SERVICE = "smartdoor_bg_monitor"
     const val CH_UPDATES = "sdc_ch_updates_v1"
-    const val CH_DOORBELL_CALL = "sdc_ch_doorbell_call_v1"
+    const val CH_DOORBELL_CALL = "sdc_ch_doorbell_call_v2"
     const val GROUP_KEY_ALERTS = "com.example.smartdoorcam.ALERTS_GROUP"
     const val FG_SERVICE_ID = 1001
     const val SUMMARY_ID = 2000
@@ -374,7 +379,8 @@ object NotificationCatalog {
                 secondaryActionLabel = "سجل الأحداث",
                 secondaryActionTarget = NotificationNavTarget.EVENTS,
                 primaryNavTarget = NotificationNavTarget.LIVE,
-                cooldownMs = 20_000L
+                cooldownMs = 20_000L,
+                allowDarkEvidencePhoto = true
             )
 
             "suspicious_repeated" -> NotificationVisualSpec(
@@ -815,7 +821,12 @@ object SmartNotificationCenter {
                 group = NotificationChannelIds.GROUP_MAIN
                 description = "رنين الجرس، التلاعب بالعدسة، الوقوف المشبوه، والإنذار الليلي"
                 enableVibration(true)
-                vibrationPattern = longArrayOf(0L, 260L, 120L, 260L)
+                vibrationPattern = HapticSignaturePolicy.waveformFor(HapticProfile.CRITICAL_SECURITY).timingsMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    HapticVibrationEngine.buildChannelVibrationEffect(HapticProfile.CRITICAL_SECURITY)?.let {
+                        setVibrationEffect(it)
+                    }
+                }
                 enableLights(true)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
@@ -827,12 +838,15 @@ object SmartNotificationCenter {
                 group = NotificationChannelIds.GROUP_MAIN
                 description = "إشعارات فورية للتعرف على الأشخاص، الزوار المجهولين، ورصد الحركة"
                 enableVibration(true)
-                vibrationPattern = longArrayOf(0L, 180L, 80L, 180L)
+                vibrationPattern = HapticSignaturePolicy.waveformFor(HapticProfile.MOTION).timingsMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    HapticVibrationEngine.buildChannelVibrationEffect(HapticProfile.MOTION)?.let {
+                        setVibrationEffect(it)
+                    }
+                }
                 enableLights(true)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
-            // Migrate legacy v2 DEFAULT-importance channel cleanly so existing installs also get IMPORTANCE_HIGH heads-up alerts
-            runCatching { nm.deleteNotificationChannel("sdc_ch_people_v2") }
             val activity = NotificationChannel(
                 NotificationChannelIds.CH_ACTIVITY,
                 "المراقبة الليلية والتسجيلات المجدولة",
@@ -840,6 +854,7 @@ object SmartNotificationCenter {
             ).apply {
                 group = NotificationChannelIds.GROUP_MAIN
                 description = "بدء وانتهاء فترة المراقبة الليلية، الصور والفيديوهات المجدولة، وحالة الباب"
+                enableVibration(false)
                 setShowBadge(false)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
@@ -849,7 +864,9 @@ object SmartNotificationCenter {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 group = NotificationChannelIds.GROUP_MAIN
-                description = "إشعار دائم لخدمة المراقبة في الخلفية"
+                description = "إشعار مؤقت قصير عند بدء المراقبة في الخلفية ثم يختفي تلقائياً"
+                enableVibration(false)
+                setSound(null, null)
                 setShowBadge(false)
             }
             val updates = NotificationChannel(
@@ -876,10 +893,23 @@ object SmartNotificationCenter {
                     .build()
                 setSound(ringtoneUri, ringAttrs)
                 enableVibration(true)
-                vibrationPattern = longArrayOf(0L, 450L, 280L, 450L, 650L)
+                vibrationPattern = HapticSignaturePolicy.waveformFor(HapticProfile.DOORBELL_CALL).timingsMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    HapticVibrationEngine.buildChannelVibrationEffect(HapticProfile.DOORBELL_CALL)?.let {
+                        setVibrationEffect(it)
+                    }
+                }
                 enableLights(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
+            // Migrate legacy channel IDs cleanly so existing installs immediately adopt refined Taptic patterns
+            listOf(
+                "sdc_ch_critical_v2",
+                "sdc_ch_people_v2",
+                "sdc_ch_people_v3",
+                "sdc_ch_activity_v2",
+                "sdc_ch_doorbell_call_v1"
+            ).forEach { legacyId -> runCatching { nm.deleteNotificationChannel(legacyId) } }
             nm.createNotificationChannels(listOf(critical, people, activity, service, updates, doorbellCall))
             channelsReady = true
         }
@@ -1092,7 +1122,18 @@ object SmartNotificationCenter {
         val secondaryPi = buildNavPendingIntent(appCtx, notifId * 10 + 3, spec.secondaryActionTarget)
         builder.addAction(resolveActionIconRes(spec.secondaryActionTarget), spec.secondaryActionLabel, secondaryPi)
 
+        // Photo alerts (motion, face recognition, security) NEVER auto-expire; only background service banners auto-hide!
         nm.notify(notifId, builder.build())
+        if (!payload.silentUpdate && cfg.notifyDistinctHaptics) {
+            HapticVibrationEngine.playForEvent(
+                ctx = appCtx,
+                kind = spec.normalizedKind,
+                severity = payload.severity,
+                channelId = spec.channelId,
+                hapticsEnabled = cfg.notifyDistinctHaptics,
+                silentUpdate = payload.silentUpdate
+            )
+        }
         updateGroupSummaryIfNeeded(appCtx, nm)
     }
 
@@ -1187,6 +1228,28 @@ object SmartNotificationCenter {
         val freshBytes = LocalMediaStore.latestFrameJpeg
         if (freshBytes != null && System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L) {
             accept(LocalMediaStore.decodeSampledBitmap(freshBytes, 960))?.let { return it }
+        }
+
+        // 7) Recent encrypted doorway snapshot on disk (<= 90s old) — guarantees BigPicture photo even after Doze/process restart!
+        val allowRecentDiskFallback = spec.normalizedKind in setOf(
+            "motion", "person_detected", "vehicle", "face_known", "face_unknown",
+            "door_open", "door_close", "doorbell_ring", "night_watch_start"
+        ) || spec.normalizedKind.startsWith("suspicious")
+        if (allowRecentDiskFallback) {
+            val nowSec = System.currentTimeMillis() / 1_000L
+            val recentSnapUrl = runCatching {
+                LocalMediaStore.getEvents(appCtx)
+                    .asSequence()
+                    .filter { !it.snapshotUrl.isNullOrBlank() }
+                    .firstOrNull { ev ->
+                        val sec = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
+                        sec > 0L && kotlin.math.abs(nowSec - sec) <= 90L
+                    }
+                    ?.snapshotUrl
+            }.getOrNull()
+            if (!recentSnapUrl.isNullOrBlank()) {
+                accept(LocalMediaStore.loadLocalBitmap(appCtx, recentSnapUrl, 960))?.let { return it }
+            }
         }
 
         return null
@@ -1450,10 +1513,26 @@ object SmartNotificationCenter {
                     .setAnswerButtonColorHint(0xFF059669.toInt())
                     .setDeclineButtonColorHint(0xFFDC2626.toInt())
                 builder.setStyle(callStyle)
+                val rawMuteLabel = if (ringing.muted) "صوت" else "كتم"
+                val isNightMode = (appCtx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+                val muteActionColor = DoorbellCallEngine.resolveCallStyleMuteActionTextColor(
+                    manufacturer = Build.MANUFACTURER.orEmpty(),
+                    isNightMode = isNightMode
+                )
+                val styledMuteTitle = SpannableString(rawMuteLabel).apply {
+                    setSpan(ForegroundColorSpan(muteActionColor), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                val tintedMuteIcon = IconCompat.createWithResource(appCtx, R.drawable.ic_notif_bell).apply {
+                    setTint(muteActionColor)
+                }
                 builder.addAction(
-                    R.drawable.ic_notif_bell,
-                    if (ringing.muted) "صوت" else "كتم",
-                    mutePi
+                    NotificationCompat.Action.Builder(
+                        tintedMuteIcon,
+                        styledMuteTitle,
+                        mutePi
+                    ).build()
                 )
                 if (plan.attachFullScreenIntent) {
                     builder.setFullScreenIntent(fullScreenPi, true)
@@ -1461,6 +1540,18 @@ object SmartNotificationCenter {
             } else {
                 if (safeAvatar != null && !safeAvatar.isRecycled) {
                     builder.setLargeIcon(safeAvatar)
+                }
+                val fullPhoto = callerAvatar?.takeIf { !it.isRecycled }
+                if (fullPhoto != null) {
+                    val picStyle = NotificationCompat.BigPictureStyle()
+                        .bigPicture(fullPhoto)
+                        .bigLargeIcon(null as Bitmap?)
+                        .setBigContentTitle(callerTitle)
+                        .setSummaryText(contentSubtitle)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        picStyle.showBigPictureWhenCollapsed(true)
+                    }
+                    builder.setStyle(picStyle)
                 }
                 builder.addAction(R.drawable.ic_notif_camera, "الرد", answerPi)
                 builder.addAction(R.drawable.ic_notif_bell, "رفض", declinePi)
@@ -1503,6 +1594,7 @@ object SmartNotificationCenter {
     }
 
     fun cancelIncomingDoorbellCallNotification(ctx: Context) {
+        HapticVibrationEngine.stopDoorbellCallRinging(ctx)
         runCatching {
             val nm = ctx.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.cancel(NotificationChannelIds.DOORBELL_CALL_NOTIF_ID)

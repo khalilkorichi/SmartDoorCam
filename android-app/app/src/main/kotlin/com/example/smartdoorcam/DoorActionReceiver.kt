@@ -146,6 +146,22 @@ class DoorActionReceiver : BroadcastReceiver() {
         if (act != ACTION_NOTIFICATION_OPEN && act != ACTION_WIDGET_OPEN) return
 
         val appCtx = context.applicationContext
+        // Legacy pinned widgets route directly into the 2-second hold-to-fill confirmation overlay!
+        if (act == ACTION_WIDGET_OPEN) {
+            runCatching {
+                appCtx.startActivity(
+                    Intent(appCtx, DoorWidgetHoldActivity::class.java).apply {
+                        action = IntentSecurityPolicy.ACTION_WIDGET_HOLD_OPEN_DOOR
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        )
+                    }
+                )
+            }
+            return
+        }
         // Read lightweight UI flags on Main Thread (ZERO Keystore Binder IPC in BroadcastReceiver!)
         val fastCfg = AppPrefs.loadFastUiOnly(appCtx)
         val confirmReason = DoorSecurityGate.confirmationReasonOrNull(appCtx, fastCfg)

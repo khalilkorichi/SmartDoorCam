@@ -19,12 +19,14 @@
 export const PROTOCOL_VERSION = 1;
 export const WIRE_PREFIX = "SDCM1:";
 export const PHOTO_WIRE_PREFIX = "SDCP1:";
+export const FACES_WIRE_PREFIX = "SDCFS1:";
 export const WAKE_AAD_STR = "SDCM1:wake:v1";
 export const IV_BYTES_LEN = 12;
 export const KEY_BYTES_LEN = 32;
 export const TAG_BYTES_LEN = 16;
 export const MAX_WIRE_BYTES = 2048;
 export const MAX_PHOTO_WIRE_BYTES = 144 * 1024;
+export const MAX_FACES_WIRE_BYTES = 6 * 1024 * 1024;
 export const PHOTO_TTL_SEC = 120;
 export const MAX_REGISTERED_DEVICES = 4;
 
@@ -33,10 +35,13 @@ const KV_SEALED_FAMILY_KEY = "fcm_family_key_sealed_v1";
 const KV_TUYA_WATERMARK_KEY = "tuya_cron_watermark_v1";
 const KV_PHOTO_PREFIX = "fcm_photo_v1:";
 const KV_PHOTO_LATEST_KEY = "fcm_photo_latest_v1";
+const KV_FACES_VAULT_KEY = "fcm_faces_vault_v1";
+const KV_FACES_META_KEY = "fcm_faces_meta_v1";
 const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
+const SAFE_SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_RATE_BUCKETS = 1024;
 
-const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert"]);
+const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert", "sync_faces"]);
 const ALLOWED_WAKE_SOURCES = new Set(["relay", "home_server", "test", "fcm"]);
 const ALLOWED_WAKE_REQUEST_KEYS = new Set(["sdcm", "exclude_token"]);
 const ALLOWED_TUYA_ENDPOINTS = new Set([
@@ -1163,6 +1168,20 @@ export async function handleRequest(request, env, fetchFn = fetch) {
         (env?.TUYA_ACCESS_SECRET || "").trim() &&
         (env?.TUYA_DEVICE_ID || "").trim()
     );
+    let facesVaultReady = false;
+    let facesVaultUpdatedAt = 0;
+    const rawFacesMeta = await env.FCM_KV.get(KV_FACES_META_KEY);
+    if (rawFacesMeta) {
+      try {
+        const parsedMeta = JSON.parse(rawFacesMeta);
+        if (parsedMeta?.sha256) {
+          facesVaultReady = true;
+          facesVaultUpdatedAt = Number(parsedMeta.updated_at || 0);
+        }
+      } catch {
+        // ignore corrupt meta
+      }
+    }
     return jsonResponse(200, {
       ok: true,
       configured: account !== null,
@@ -1172,6 +1191,8 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       device_count: devices.length,
       primary_count: primaryCount,
       tuya_cron_configured: tuyaCronConfigured,
+      faces_vault_ready: facesVaultReady,
+      faces_vault_updated_at: facesVaultUpdatedAt,
       relay_only: true,
       provider: "cloudflare_worker",
     });
@@ -1337,6 +1358,118 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     } catch {
       return jsonResponse(404, { ok: false, error: "not_found" });
     }
+  }
+
+  if (method === "POST" && path === "/api/fcm/faces") {
+    if (!checkRateLimit(clientIp, "fcm_faces_up", 15, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "تم تجاوز حد رفع مزامنة الوجوه مؤقتاً" });
+    }
+    const bodyRes = await readJsonBodyBounded(request, MAX_FACES_WIRE_BYTES + 4096);
+    if (!bodyRes.ok) {
+      return jsonResponse(bodyRes.status, { ok: false, error: bodyRes.error });
+    }
+    const data = bodyRes.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return jsonResponse(400, { ok: false, error: "صيغة الطلب غير صالحة" });
+    }
+    for (const k of Object.keys(data)) {
+      if (k !== "sdcfs" && k !== "rev") {
+        return jsonResponse(400, { ok: false, error: "يُسمح فقط بحزمة الوجوه المشفّرة طرفياً" });
+      }
+    }
+    const sdcfs = typeof data.sdcfs === "string" ? data.sdcfs.trim() : "";
+    if (
+      !sdcfs.startsWith(FACES_WIRE_PREFIX) ||
+      sdcfs.length > MAX_FACES_WIRE_BYTES ||
+      sdcfs.length < FACES_WIRE_PREFIX.length + 64
+    ) {
+      return jsonResponse(400, { ok: false, error: "صيغة حزمة الوجوه المشفّرة غير صالحة" });
+    }
+    const b64Part = sdcfs.slice(FACES_WIRE_PREFIX.length);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64Part) || b64Part.length % 4 !== 0) {
+      return jsonResponse(400, { ok: false, error: "ترميز حزمة الوجوه المشفّرة غير صالح" });
+    }
+    const nowMs = Date.now();
+    const rawRev = Number(data.rev);
+    const rev = Number.isFinite(rawRev) && rawRev > 0 ? Math.trunc(rawRev) : nowMs;
+    const wireBytes = textEncoder.encode(sdcfs);
+    const sha256 = bytesToHexLower(await sha256Bytes(wireBytes));
+    const meta = {
+      sha256,
+      rev,
+      updated_at: nowMs,
+      size_bytes: wireBytes.length,
+    };
+    // Durable Zero-Knowledge E2EE vault: Worker NEVER holds the local sync passphrase and NEVER decrypts!
+    await env.FCM_KV.put(KV_FACES_VAULT_KEY, sdcfs);
+    await env.FCM_KV.put(KV_FACES_META_KEY, JSON.stringify(meta));
+    return jsonResponse(200, { ok: true, ...meta });
+  }
+
+  if (method === "GET" && path === "/api/fcm/faces") {
+    if (!checkRateLimit(clientIp, "fcm_faces_get", 60, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير — حاول بعد دقيقة" });
+    }
+    const metaOnly = url.searchParams.get("meta") === "1";
+    const ifNoneMatch = (url.searchParams.get("if_none_match") || "").trim().toLowerCase();
+    const rawMeta = await env.FCM_KV.get(KV_FACES_META_KEY);
+    if (!rawMeta) {
+      return jsonResponse(404, { ok: false, error: "not_found" });
+    }
+    let meta;
+    try {
+      meta = JSON.parse(rawMeta);
+    } catch {
+      return jsonResponse(404, { ok: false, error: "not_found" });
+    }
+    const sha256 = typeof meta?.sha256 === "string" ? meta.sha256 : "";
+    const rev = Number(meta?.rev || 0);
+    const updatedAt = Number(meta?.updated_at || 0);
+    const sizeBytes = Number(meta?.size_bytes || 0);
+    if (!sha256) {
+      return jsonResponse(404, { ok: false, error: "not_found" });
+    }
+    if (metaOnly) {
+      return jsonResponse(200, {
+        ok: true,
+        sha256,
+        rev,
+        updated_at: updatedAt,
+        size_bytes: sizeBytes,
+      });
+    }
+    if (ifNoneMatch && SAFE_SHA256_RE.test(ifNoneMatch) && ifNoneMatch === sha256) {
+      return jsonResponse(200, {
+        ok: true,
+        unchanged: true,
+        sha256,
+        rev,
+        updated_at: updatedAt,
+        size_bytes: sizeBytes,
+      });
+    }
+    const sdcfs = await env.FCM_KV.get(KV_FACES_VAULT_KEY);
+    if (!sdcfs) {
+      return jsonResponse(404, { ok: false, error: "not_found" });
+    }
+    return jsonResponse(200, {
+      ok: true,
+      unchanged: false,
+      sdcfs,
+      sha256,
+      rev,
+      updated_at: updatedAt,
+      size_bytes: sizeBytes,
+    });
+  }
+
+  if (method === "DELETE" && path === "/api/fcm/faces") {
+    if (!checkRateLimit(clientIp, "fcm_faces_del", 10, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير — حاول بعد دقيقة" });
+    }
+    await env.FCM_KV.delete(KV_FACES_VAULT_KEY);
+    await env.FCM_KV.delete(KV_FACES_META_KEY);
+    return jsonResponse(200, { ok: true, deleted: true });
   }
 
   if (method === "POST" && path === "/api/fcm/wake") {

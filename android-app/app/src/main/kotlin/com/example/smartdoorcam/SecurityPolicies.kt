@@ -12,6 +12,7 @@ object IntentSecurityPolicy {
     const val ACTION_NOTIFICATION_NAV_PREFIX = "com.example.smartdoorcam.ACTION_OPEN_FROM_NOTIFICATION_"
     const val ACTION_ANSWER_DOORBELL_CALL = "com.example.smartdoorcam.ACTION_ANSWER_DOORBELL_CALL"
     const val ACTION_SHOW_DOORBELL_CALL = "com.example.smartdoorcam.ACTION_SHOW_DOORBELL_CALL"
+    const val ACTION_WIDGET_HOLD_OPEN_DOOR = "com.example.smartdoorcam.ACTION_WIDGET_HOLD_OPEN_DOOR"
     private val CALL_ID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
 
     const val ACTION_BOOT_COMPLETED = "android.intent.action.BOOT_COMPLETED"
@@ -99,6 +100,12 @@ object IntentSecurityPolicy {
         val cleanSetTab = settingsTab?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanSetTab != null && cleanSetTab !in ALLOWED_SETTINGS_TABS) return null
         return Triple(cleanPage, cleanSecTab, cleanSetTab)
+    }
+
+    fun validateWidgetHoldPayload(action: String?, flags: Int): Boolean {
+        if (action != ACTION_WIDGET_HOLD_OPEN_DOOR) return false
+        if (isLaunchedFromHistory(flags) || hasForbiddenUriGrantFlags(flags)) return false
+        return true
     }
 
     fun isValidCallId(callId: String?): Boolean {

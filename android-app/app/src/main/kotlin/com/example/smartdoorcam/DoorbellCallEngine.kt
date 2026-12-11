@@ -355,6 +355,38 @@ object DoorbellCallEngine {
     }
 
     /**
+     * Resolves a guaranteed high-contrast ARGB text/icon color for the 3rd custom CallStyle action
+     * ("كتم" / "صوت") across all OEM notification templates:
+     * - Samsung One UI (and similar OEM skins) paint the 3rd CallStyle pill solid white (#FFFFFF)
+     *   even in Dark Mode while inheriting white default button text -> invisible white-on-white unless
+     *   overridden via explicit dark `ForegroundColorSpan` (#111827 = 17.7:1 contrast).
+     * - Light Mode on all devices also receives crisp deep charcoal (#111827).
+     * - Stock AOSP/Pixel Dark Mode (dark neutral pill) receives crisp light slate (#F8FAFC).
+     */
+    fun resolveCallStyleMuteActionTextColor(
+        manufacturer: String,
+        isNightMode: Boolean
+    ): Int {
+        val m = manufacturer.trim().lowercase(Locale.US)
+        val usesLightThirdPillInDark =
+            m.contains("samsung") ||
+                m.contains("xiaomi") ||
+                m.contains("redmi") ||
+                m.contains("poco") ||
+                m.contains("oppo") ||
+                m.contains("realme") ||
+                m.contains("oneplus") ||
+                m.contains("vivo") ||
+                m.contains("huawei") ||
+                m.contains("honor")
+        return if (!isNightMode || usesLightThirdPillInDark) {
+            0xFF111827.toInt()
+        } else {
+            0xFFF8FAFC.toInt()
+        }
+    }
+
+    /**
      * Live enrichment hook invoked as soon as `HeadlessBurstCoordinator` captures a clear frame
      * and/or `FaceAiEngine` identifies the visitor. Never downgrades an already confirmed known person
      * back to unknown, and ignores stale updates from previous call IDs.

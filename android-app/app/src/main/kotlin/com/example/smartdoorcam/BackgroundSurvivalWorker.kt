@@ -92,6 +92,7 @@ class BootReceiver : BroadcastReceiver() {
         val um = appCtx.getSystemService(Context.USER_SERVICE) as? UserManager
         if (um != null && !um.isUserUnlocked) return
 
+        DoorOpenWidget.updateAllWidgets(appCtx)
         val cfg = runCatching { AppPrefs.loadFastUiOnly(appCtx) }.getOrNull() ?: return
         if (cfg.autoCheckUpdates) {
             UpdateCheckWorker.schedule(appCtx)

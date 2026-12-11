@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">كاميرا الباب</string>
+    <string name="widget_door_open_desc">فتح الباب بأمان عبر النقر المطوّل لمدة ثانيتين</string>
 </resources>

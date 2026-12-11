@@ -2,4 +2,7 @@
 <resources>
     <color name="launch_bg_light">#F4F5F7</color>
     <color name="launch_bg_dark">#0B0E14</color>
+    <color name="widget_title_color">#0F172A</color>
+    <color name="widget_subtitle_color">#059669</color>
+    <color name="widget_badge_text">#047857</color>
 </resources>

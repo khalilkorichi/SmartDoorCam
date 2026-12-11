@@ -37,6 +37,7 @@ data class ServerConfig(
     val notifyNightWatch: Boolean = true,        // Night Watch period start & end notifications
     val notifyScheduledCaptures: Boolean = true, // Scheduled photo & video capture notifications
     val notifyShowPhotos: Boolean = true,        // Embed BigPictureStyle snapshots in status bar notifications
+    val notifyDistinctHaptics: Boolean = true,   // Distinct iPhone-style Taptic vibration patterns for alerts & calls
     val powerSaveMode: Boolean = false,          // Throttles static-scene AI vision to save battery & heat
     val autoDisconnectMinutes: Int = 0,          // 0 = off, or 5/10/15m unattended Live Session auto-safe-disconnect
     val preferTurnRelay: Boolean = false,        // Prefer TURN Relay immediately for restrictive 4G/5G CGNAT networks
@@ -52,7 +53,9 @@ data class ServerConfig(
     val doorbellRingTimeoutSec: Int = DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS, // 35..45s ring auto-timeout
     val deviceRole: String = DeviceRole.PRIMARY.wireValue, // "primary" | "family_member" | "home_server_client"
     val fcmEnabled: Boolean = true,                        // Zero-Knowledge E2EE FCM high-priority wake channel
-    val fcmRelayUrl: String = ""                           // Optional 24/7 lightweight relay URL (defaults to serverUrl)
+    val fcmRelayUrl: String = "",                          // Optional 24/7 lightweight relay URL (defaults to serverUrl)
+    val cloudFaceSyncEnabled: Boolean = false,             // Zero-Knowledge E2EE Cloud Face Sync (PBKDF2+HKDF passphrase)
+    val cloudFaceSyncAutoPush: Boolean = true              // PRIMARY only: true = auto-sync on every face add/edit/delete; false = manual only
 ) {
     fun resolvedDeviceRole(): DeviceRole = DeviceRole.fromWire(deviceRole)
 
@@ -192,6 +195,7 @@ object AppPrefs {
     private const val KEY_NOTIFY_NIGHT_WATCH = "notify_night_watch"
     private const val KEY_NOTIFY_SCHEDULED = "notify_scheduled_captures"
     private const val KEY_NOTIFY_PHOTOS = "notify_show_photos"
+    private const val KEY_NOTIFY_HAPTICS = "notify_distinct_haptics"
     private const val KEY_POWER_SAVE = "power_save_mode"
     private const val KEY_AUTO_DISCONNECT_MIN = "auto_disconnect_minutes"
     private const val KEY_PREFER_RELAY = "prefer_turn_relay"
@@ -208,6 +212,8 @@ object AppPrefs {
     private const val KEY_DEVICE_ROLE = "device_role"
     private const val KEY_FCM_ENABLED = "fcm_wake_enabled"
     private const val KEY_FCM_RELAY_URL = "fcm_relay_url"
+    private const val KEY_CLOUD_FACE_SYNC_ENABLED = "cloud_face_sync_enabled"
+    private const val KEY_CLOUD_FACE_SYNC_AUTO_PUSH = "cloud_face_sync_auto_push"
 
     private val prefsLock = Any()
 
@@ -246,6 +252,7 @@ object AppPrefs {
             notifyNightWatch = sp.getBoolean(KEY_NOTIFY_NIGHT_WATCH, true),
             notifyScheduledCaptures = sp.getBoolean(KEY_NOTIFY_SCHEDULED, true),
             notifyShowPhotos = sp.getBoolean(KEY_NOTIFY_PHOTOS, true),
+            notifyDistinctHaptics = sp.getBoolean(KEY_NOTIFY_HAPTICS, true),
             powerSaveMode = sp.getBoolean(KEY_POWER_SAVE, false),
             autoDisconnectMinutes = sp.getInt(KEY_AUTO_DISCONNECT_MIN, 0),
             preferTurnRelay = sp.getBoolean(KEY_PREFER_RELAY, false),
@@ -263,7 +270,9 @@ object AppPrefs {
             ),
             deviceRole = DeviceRole.fromWire(sp.getString(KEY_DEVICE_ROLE, DeviceRole.PRIMARY.wireValue)).wireValue,
             fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
-            fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: ""
+            fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: "",
+            cloudFaceSyncEnabled = sp.getBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, false),
+            cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true)
         )
     }
 
@@ -313,6 +322,7 @@ object AppPrefs {
                 notifyNightWatch = sp.getBoolean(KEY_NOTIFY_NIGHT_WATCH, true),
                 notifyScheduledCaptures = sp.getBoolean(KEY_NOTIFY_SCHEDULED, true),
                 notifyShowPhotos = sp.getBoolean(KEY_NOTIFY_PHOTOS, true),
+                notifyDistinctHaptics = sp.getBoolean(KEY_NOTIFY_HAPTICS, true),
                 powerSaveMode = sp.getBoolean(KEY_POWER_SAVE, false),
                 autoDisconnectMinutes = sp.getInt(KEY_AUTO_DISCONNECT_MIN, 0),
                 preferTurnRelay = sp.getBoolean(KEY_PREFER_RELAY, false),
@@ -330,7 +340,9 @@ object AppPrefs {
                 ),
                 deviceRole = DeviceRole.fromWire(sp.getString(KEY_DEVICE_ROLE, DeviceRole.PRIMARY.wireValue)).wireValue,
                 fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
-                fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: ""
+                fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: "",
+                cloudFaceSyncEnabled = sp.getBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, false),
+                cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true)
             ).also { cachedConfig = it }
         }
     }
@@ -366,6 +378,7 @@ object AppPrefs {
                 .putBoolean(KEY_NOTIFY_NIGHT_WATCH, cleanCfg.notifyNightWatch)
                 .putBoolean(KEY_NOTIFY_SCHEDULED, cleanCfg.notifyScheduledCaptures)
                 .putBoolean(KEY_NOTIFY_PHOTOS, cleanCfg.notifyShowPhotos)
+                .putBoolean(KEY_NOTIFY_HAPTICS, cleanCfg.notifyDistinctHaptics)
                 .putBoolean(KEY_POWER_SAVE, cleanCfg.powerSaveMode)
                 .putInt(KEY_AUTO_DISCONNECT_MIN, cleanCfg.autoDisconnectMinutes.coerceIn(0, 60))
                 .putBoolean(KEY_PREFER_RELAY, cleanCfg.preferTurnRelay)
@@ -385,6 +398,8 @@ object AppPrefs {
                 .putString(KEY_DEVICE_ROLE, cleanCfg.deviceRole)
                 .putBoolean(KEY_FCM_ENABLED, cleanCfg.fcmEnabled)
                 .putString(KEY_FCM_RELAY_URL, cleanCfg.fcmRelayUrl)
+                .putBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, cleanCfg.cloudFaceSyncEnabled)
+                .putBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, cleanCfg.cloudFaceSyncAutoPush)
                 .apply()
         }
     }
@@ -603,6 +618,137 @@ object DoorApiClient {
         val sdcp = res.optString("sdcp", "").trim()
         if (actualId.isEmpty() || !sdcp.startsWith(FcmPrivacyEngine.PHOTO_WIRE_PREFIX)) return null
         return actualId to sdcp
+    }
+
+    data class CloudFacesVaultResponse(
+        val ok: Boolean,
+        val notFound: Boolean = false,
+        val unchanged: Boolean = false,
+        val sdcfs: String = "",
+        val sha256: String = "",
+        val rev: Long = 0L,
+        val updatedAtMs: Long = 0L,
+        val sizeBytes: Int = 0,
+        val errorMessage: String = ""
+    )
+
+    private fun exchangeCloudFacesJsonSync(
+        cfg: ServerConfig,
+        path: String,
+        method: String,
+        bodyBytes: ByteArray? = null,
+        relayTokenOverride: String = ""
+    ): Pair<Int, JSONObject> {
+        val (targetUrl, authToken) = resolveRelayTarget(cfg, relayTokenOverride)
+        if (targetUrl.isBlank() || authToken.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return 0 to JSONObject().put("ok", false).put("error", "أضف رابط الوسيط السحابي ورمز الوصول أولاً")
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl, apiToken = authToken)
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(targetCfg, path, method, timeoutMs = 18_000)
+            conn.setRequestProperty("User-Agent", "SmartDoorCam-Android/${BuildConfig.VERSION_NAME}")
+            if (bodyBytes != null && (method == "POST" || method == "PUT")) {
+                conn.outputStream.use { it.write(bodyBytes) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream?.let { readBoundedBytes(it, maxBytes = CloudFaceSyncEngine.MAX_WIRE_BYTES + 65_536) }
+            val text = raw?.let { String(it, Charsets.UTF_8) } ?: "{}"
+            val json = runCatching { JSONObject(text) }.getOrElse { JSONObject().put("ok", false) }
+            code to json
+        } catch (_: Exception) {
+            0 to JSONObject().put("ok", false).put("error", "تعذر الاتصال بالوسيط السحابي — تحقق من الشبكة")
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** Uploads an opaque locally-encrypted `SDCFS1:` cloud face vault to the standalone Cloudflare relay. */
+    fun uploadEncryptedCloudFacesSync(
+        cfg: ServerConfig,
+        wireSdcfs: String,
+        rev: Long = System.currentTimeMillis(),
+        relayTokenOverride: String = ""
+    ): CloudFacesVaultResponse {
+        val trimmed = wireSdcfs.trim()
+        if (!trimmed.startsWith(CloudFaceSyncEngine.WIRE_PREFIX) ||
+            trimmed.length > CloudFaceSyncEngine.MAX_WIRE_BYTES
+        ) {
+            return CloudFacesVaultResponse(ok = false, errorMessage = "صيغة حزمة الوجوه المشفّرة غير صالحة")
+        }
+        val body = JSONObject().put("sdcfs", trimmed).put("rev", rev).toString().toByteArray(Charsets.UTF_8)
+        val (code, res) = exchangeCloudFacesJsonSync(cfg, "/api/fcm/faces", "POST", body, relayTokenOverride)
+        val ok = code in 200..299 && res.optBoolean("ok", false)
+        return CloudFacesVaultResponse(
+            ok = ok,
+            sha256 = res.optString("sha256", "").trim().lowercase(java.util.Locale.US),
+            rev = res.optLong("rev", rev),
+            updatedAtMs = res.optLong("updated_at", System.currentTimeMillis()),
+            sizeBytes = res.optInt("size_bytes", trimmed.length),
+            errorMessage = if (ok) "" else res.optString("error", "تعذر رفع النسخة المشفّرة")
+        )
+    }
+
+    /** Ultra-lightweight (~140 B) metadata check for the encrypted cloud faces vault (`0 KB` blob transfer). */
+    fun fetchEncryptedCloudFacesMetaSync(
+        cfg: ServerConfig,
+        relayTokenOverride: String = ""
+    ): CloudFacesVaultResponse {
+        val (code, res) = exchangeCloudFacesJsonSync(cfg, "/api/fcm/faces?meta=1", "GET", null, relayTokenOverride)
+        if (code == 404) {
+            return CloudFacesVaultResponse(ok = false, notFound = true, errorMessage = "لا توجد نسخة وجوه مرفوعة بعد")
+        }
+        val ok = code in 200..299 && res.optBoolean("ok", false)
+        return CloudFacesVaultResponse(
+            ok = ok,
+            sha256 = res.optString("sha256", "").trim().lowercase(java.util.Locale.US),
+            rev = res.optLong("rev", 0L),
+            updatedAtMs = res.optLong("updated_at", 0L),
+            sizeBytes = res.optInt("size_bytes", 0),
+            errorMessage = if (ok) "" else res.optString("error", "تعذر فحص حالة المزامنة السحابية")
+        )
+    }
+
+    /** Downloads the opaque `SDCFS1:` encrypted cloud faces vault with optional SHA-256 delta check. */
+    fun downloadEncryptedCloudFacesSync(
+        cfg: ServerConfig,
+        ifNoneMatchSha256: String = "",
+        relayTokenOverride: String = ""
+    ): CloudFacesVaultResponse {
+        val cleanSha = ifNoneMatchSha256.trim().lowercase(java.util.Locale.US)
+        val path = if (Regex("^[0-9a-f]{64}$").matches(cleanSha)) {
+            "/api/fcm/faces?if_none_match=$cleanSha"
+        } else {
+            "/api/fcm/faces"
+        }
+        val (code, res) = exchangeCloudFacesJsonSync(cfg, path, "GET", null, relayTokenOverride)
+        if (code == 404) {
+            return CloudFacesVaultResponse(ok = false, notFound = true, errorMessage = "لا توجد نسخة وجوه مرفوعة من الهاتف الرئيسي بعد")
+        }
+        val ok = code in 200..299 && res.optBoolean("ok", false)
+        val unchanged = ok && res.optBoolean("unchanged", false)
+        return CloudFacesVaultResponse(
+            ok = ok,
+            unchanged = unchanged,
+            sdcfs = if (unchanged) "" else res.optString("sdcfs", "").trim(),
+            sha256 = res.optString("sha256", "").trim().lowercase(java.util.Locale.US),
+            rev = res.optLong("rev", 0L),
+            updatedAtMs = res.optLong("updated_at", 0L),
+            sizeBytes = res.optInt("size_bytes", 0),
+            errorMessage = if (ok) "" else res.optString("error", "تعذر تحميل حزمة الوجوه السحابية")
+        )
+    }
+
+    /** Permanently deletes the encrypted `SDCFS1:` cloud faces vault from Cloudflare KV. */
+    fun deleteEncryptedCloudFacesSync(
+        cfg: ServerConfig,
+        relayTokenOverride: String = ""
+    ): Pair<Boolean, String> {
+        val (code, res) = exchangeCloudFacesJsonSync(cfg, "/api/fcm/faces", "DELETE", null, relayTokenOverride)
+        val ok = code in 200..299 && res.optBoolean("ok", false)
+        return if (ok) true to "تم مسح نسخة الوجوه السحابية بنجاح"
+        else false to res.optString("error", "تعذر مسح النسخة السحابية")
     }
 
     fun triggerServerFcmTestWakeSync(

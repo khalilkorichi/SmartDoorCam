@@ -83,7 +83,17 @@
             android:name=".DoorbellCallActionReceiver"
             android:exported="false" />
 
-        <!-- Home Screen Widget provider: ONLY accepts APPWIDGET_UPDATE; door-open click goes to non-exported DoorActionReceiver! -->
+        <!-- Non-exported Translucent Home Widget 2-Second Hold-to-Open Overlay (Zero Camera Wakeup, Unreachable Externally) -->
+        <activity
+            android:name=".DoorWidgetHoldActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.SmartDoorCam.WidgetHoldOverlay" />
+
+        <!-- Home Screen Widget provider: ONLY accepts APPWIDGET_UPDATE; tap launches non-exported DoorWidgetHoldActivity! -->
         <receiver
             android:name=".DoorOpenWidget"
             android:exported="true"

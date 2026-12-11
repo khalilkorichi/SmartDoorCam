@@ -288,6 +288,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 val appCtx = applicationContext
                 launch(Dispatchers.IO) { SmartNotificationCenter.ensureChannels(appCtx) }
+                launch(Dispatchers.IO) { DoorOpenWidget.updateAllWidgets(appCtx) }
                 launch(Dispatchers.IO) { NetworkStateMonitor.start(appCtx) }
                 launch(Dispatchers.IO) { TuyaAlarmSnapshotClient.init(appCtx) }
                 // Defer FaceAiEngine face-cache decryption past initial UI hydration so it never contends for LocalMediaStore.ioLock on cold start!
@@ -1023,6 +1024,14 @@ fun SmartDoorCamRoot(
                             events = DoorRepository.getEvents(context, currentCfg)
                             recordings = DoorRepository.getRecordings(context, currentCfg)
                             lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
+                        }
+                        // Lightweight 140-byte delta catch-up for Zero-Knowledge Cloud Face Sync on family devices
+                        if (currentCfg.cloudFaceSyncEnabled && currentCfg.resolvedDeviceRole() != DeviceRole.PRIMARY) {
+                            val (pulledOk, _) = FaceSyncManager.pullFacesFromCloud(context, currentCfg, manual = false)
+                            if (pulledOk) {
+                                faces = DoorRepository.getFaces(context, currentCfg)
+                                lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
+                            }
                         }
                     }
                 }
@@ -4385,6 +4394,7 @@ fun SmartDoorCamRoot(
                                 bottomPad = pageBottomClearance,
                                 onPushLiveFrame = { evalJs("window.__pushLiveFrameNow && window.__pushLiveFrameNow();") },
                                 onOpenPersonProfile = { fid -> selectedProfileFaceIdState.value = fid },
+                                onSaveConfig = onUpdateConfig,
                                 onToast = ::toast,
                                 onRefresh = { scope.launch { refreshLocalOnly(force = true) } }
                             )

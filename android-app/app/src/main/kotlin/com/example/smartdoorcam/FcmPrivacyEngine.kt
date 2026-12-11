@@ -30,7 +30,8 @@ enum class FcmWakeEventKind(val wireValue: String) {
     RING("ring"),
     MOTION("motion"),
     DOOR("door"),
-    ALERT("alert");
+    ALERT("alert"),
+    SYNC_FACES("sync_faces");
 
     companion object {
         fun fromWire(raw: String?): FcmWakeEventKind? = when (raw?.trim()?.lowercase(Locale.US)) {
@@ -38,6 +39,7 @@ enum class FcmWakeEventKind(val wireValue: String) {
             "motion" -> MOTION
             "door" -> DOOR
             "alert" -> ALERT
+            "sync_faces" -> SYNC_FACES
             else -> null
         }
     }

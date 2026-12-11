@@ -184,6 +184,9 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                     if (AlertMonitorService.isLanSseActive) {
                         return false
                     }
+                    val freshDoorJpeg = LocalMediaStore.latestFrameJpeg?.takeIf {
+                        System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
+                    }
                     SmartNotificationCenter.dispatchSync(
                         ctx = appCtx,
                         payload = NotificationEventPayload(
@@ -191,6 +194,7 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                             severity = "info",
                             title = "نشاط عند الباب",
                             details = "تم تسجيل فتح أو غلق الباب",
+                            inlineJpegBytes = freshDoorJpeg,
                             epochSec = payload.timestampMs / 1000L
                         ),
                         cfgOverride = cfg
@@ -202,6 +206,10 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                     if (AlertMonitorService.isLanSseActive) {
                         return false
                     }
+                    val alertJpeg = resolveAlertWakePhotoSync(appCtx, cfg, role, payload.eventId, payload.timestampMs)
+                    val alertSnapUrl = alertJpeg?.let { bytes ->
+                        runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, bytes, "night").second }.getOrNull()
+                    }
                     SmartNotificationCenter.dispatchSync(
                         ctx = appCtx,
                         payload = NotificationEventPayload(
@@ -209,12 +217,74 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                             severity = "critical",
                             title = "تنبيه أمني عاجل",
                             details = "تم رصد نشاط مهم أمام الباب",
+                            snapshotUrl = alertSnapUrl,
+                            inlineJpegBytes = alertJpeg,
                             epochSec = payload.timestampMs / 1000L
                         ),
                         cfgOverride = cfg
                     )
                     return false
                 }
+
+                FcmWakeEventKind.SYNC_FACES -> {
+                    // Silent Zero-Knowledge cloud face pull (no user-facing notification spam!)
+                    if (cfg.cloudFaceSyncEnabled && role != DeviceRole.PRIMARY) {
+                        runCatching {
+                            FaceSyncManager.pullFacesFromCloudBlocking(
+                                ctx = appCtx,
+                                cfg = cfg,
+                                manual = false
+                            )
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+
+        private fun resolveAlertWakePhotoSync(
+            appCtx: Context,
+            cfg: ServerConfig,
+            role: DeviceRole,
+            eventId: String,
+            eventTimestampMs: Long
+        ): ByteArray? {
+            if (DoorRepository.usesDirectCloud(cfg)) {
+                val creds = runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
+                if (creds != null) {
+                    TuyaAlarmSnapshotClient.init(appCtx)
+                    val direct = runCatching {
+                        TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
+                            creds = creds,
+                            alarmPayload = null,
+                            expectedEventTsMs = eventTimestampMs,
+                            preferDoorbellOnly = false,
+                            allowShadowLookup = true,
+                            allowCloudCaptureFallback = false,
+                            fastDoorbellTimeout = true,
+                            shadowMaxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS,
+                            allowLogLookup = true
+                        )?.jpegBytes
+                    }.getOrNull()
+                    if (direct != null) return direct
+                }
+            }
+            if (cfg.fcmEnabled) {
+                val relayed = runCatching {
+                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                        context = appCtx,
+                        cfg = cfg,
+                        eventId = eventId,
+                        allowLatestFallback = true
+                    )
+                }.getOrNull()
+                if (relayed != null) return relayed
+            }
+            if (role == DeviceRole.HOME_SERVER_CLIENT || !DoorRepository.usesDirectCloud(cfg)) {
+                fetchHomeServerMotionSnapshotSync(appCtx, cfg)?.let { return it }
+            }
+            return LocalMediaStore.latestFrameJpeg?.takeIf {
+                System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L
             }
         }
 

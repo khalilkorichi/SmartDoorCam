@@ -6047,6 +6047,7 @@ internal fun SecurityHubPage(
     loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
     onPushLiveFrame: () -> Unit,
     onOpenPersonProfile: (String) -> Unit = {},
+    onSaveConfig: (ServerConfig) -> Unit = {},
     onToast: (String) -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -6134,6 +6135,7 @@ internal fun SecurityHubPage(
                     loadingState = loadingState,
                     onPushLiveFrame = onPushLiveFrame,
                     onOpenPersonProfile = onOpenPersonProfile,
+                    onSaveConfig = onSaveConfig,
                     onToast = onToast,
                     onRefresh = onRefresh,
                     showHeader = false
@@ -6397,6 +6399,7 @@ fun FacesPage(
     loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
     onPushLiveFrame: () -> Unit,
     onOpenPersonProfile: (String) -> Unit = {},
+    onSaveConfig: (ServerConfig) -> Unit = {},
     onToast: (String) -> Unit,
     onRefresh: () -> Unit,
     showHeader: Boolean = true
@@ -6412,17 +6415,13 @@ fun FacesPage(
     }.collectAsState(initial = OnDeviceVisionEngine.overlayState.value.aiReady)
     var showAddFaceDialog by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf(false) }
-    var transferTabIsImport by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var newRole by remember { mutableStateOf("عائلة") }
     var saving by remember { mutableStateOf(false) }
-    var sharePin by remember { mutableStateOf("") }
-    var showSharePin by remember { mutableStateOf(false) }
-    var facePinBusy by remember { mutableStateOf(false) }
-    var importBlob by remember { mutableStateOf("") }
     var pendingFacesExportReAuth by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingDeleteFace by remember { mutableStateOf<FaceItem?>(null) }
     var editingFace by remember { mutableStateOf<FaceItem?>(null) }
+    var avatarEditFace by remember { mutableStateOf<FaceItem?>(null) }
     var angleTargetFaceId by remember { mutableStateOf<String?>(null) }
     var batchProgress by remember { mutableStateOf(FaceBatchImportProgress()) }
     var batchActiveTargetId by remember { mutableStateOf<String?>(null) }
@@ -6526,44 +6525,6 @@ fun FacesPage(
                 saving = false
                 batchProgress = batchProgress.copy(active = false)
                 batchActiveTargetId = null
-            }
-        }
-    }
-
-    val importBundleFilePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        facePinBusy = true
-        scope.launch {
-            try {
-                val pinClean = sharePin.trim()
-                if (pinClean.isNotEmpty()) {
-                    val (ok, msg) = withContext(Dispatchers.Default) {
-                        FaceSyncManager.importEncryptedBundleFromUri(ctx, uri, pinClean)
-                    }
-                    onToast(msg)
-                    if (ok) {
-                        importBlob = ""
-                        sharePin = ""
-                        showTransferDialog = false
-                        onRefresh()
-                    }
-                } else {
-                    val txt = withContext(Dispatchers.IO) {
-                        runCatching {
-                            ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                        }.getOrNull()
-                    }
-                    if (!txt.isNullOrBlank()) {
-                        importBlob = txt.trim()
-                        onToast("تم تحميل الملف — أدخل رمز الحماية ثم اضغط «استيراد ودمج»")
-                    } else {
-                        onToast("تعذر قراءة ملف نقل الوجوه")
-                    }
-                }
-            } finally {
-                facePinBusy = false
             }
         }
     }
@@ -6695,7 +6656,6 @@ fun FacesPage(
                     }
                     OutlinedButton(
                         onClick = { showTransferDialog = true },
-                        enabled = !facePinBusy,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, p.borderStrong),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -6706,12 +6666,11 @@ fun FacesPage(
                         modifier = Modifier
                             .weight(1f)
                             .height(46.dp)
-                            .rtlButtonShimmer(busy = facePinBusy, shape = RoundedCornerShape(12.dp))
                     ) {
                         Icon(AppIcons.Share, contentDescription = null, tint = p.textMain, modifier = Modifier.size(15.5.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "نقل الوجوه",
+                            text = "نقل ومزامنة",
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = p.textMain,
@@ -7022,12 +6981,43 @@ fun FacesPage(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                MediaThumbnail(
-                                    cfg = cfg,
-                                    url = f.imageUrl,
-                                    shape = CircleShape,
-                                    modifier = Modifier.size(50.dp)
-                                )
+                                Box(modifier = Modifier.size(52.dp)) {
+                                    MediaThumbnail(
+                                        cfg = cfg,
+                                        url = f.imageUrl,
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .size(50.dp)
+                                            .align(Alignment.Center)
+                                            .then(
+                                                if (DoorRepository.usesDirectCloud(cfg)) {
+                                                    Modifier.clickable { avatarEditFace = f }
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                    )
+                                    if (DoorRepository.usesDirectCloud(cfg)) {
+                                        Surface(
+                                            onClick = { avatarEditFace = f },
+                                            shape = CircleShape,
+                                            color = p.activePill,
+                                            border = BorderStroke(1.5.dp, p.surface),
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .align(Alignment.BottomEnd)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = AppIcons.Camera,
+                                                    contentDescription = "تغيير صورة البروفايل",
+                                                    tint = p.activePillText,
+                                                    modifier = Modifier.size(10.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
@@ -7239,320 +7229,25 @@ fun FacesPage(
         }
     }
 
-    // Cross-Device PIN Face Transfer & PC LAN Sync SmartActionDialog
+    // Self-contained Zero-Knowledge Cloud Sync + PIN Face Transfer SmartActionDialog (0 FacesPage recompositions!)
     if (showTransferDialog) {
-        val runProtectedExport: (() -> Unit) -> Unit = { action ->
-            val lockCfg = AppLockManager.settings.value
-            if (lockCfg.enabled && lockCfg.requireAuthForSecrets) {
-                pendingFacesExportReAuth = action
-            } else {
-                action()
-            }
-        }
-        val detectedValidBundle = remember(importBlob) {
-            SecurityCrypto.sanitizeBundleToken(
-                importBlob,
-                listOf(
-                    FaceTransferEngine.BUNDLE_PREFIX_V3,
-                    FaceTransferEngine.BUNDLE_PREFIX_V2,
-                    FaceTransferEngine.BUNDLE_PREFIX_V1
-                )
-            ) != null
-        }
-
-        SmartActionDialog(
-            title = "نقل ومزامنة الوجوه",
-            icon = AppIcons.Share,
-            iconTint = p.accentBlue,
-            confirmColor = p.activePill,
-            confirmContentColor = p.activePillText,
-            confirmEnabled = if (transferTabIsImport) {
-                importBlob.isNotBlank() && sharePin.trim().isNotEmpty()
-            } else {
-                faces.isNotEmpty() && SecurityCrypto.normalizePinDigits(sharePin).length >= SecurityCrypto.MIN_PIN_LENGTH
-            },
-            confirmBusy = facePinBusy,
-            confirmLabel = when {
-                facePinBusy && transferTabIsImport -> "جاري الدمج..."
-                facePinBusy -> "جاري التشفير..."
-                transferTabIsImport -> "استيراد ودمج الوجوه"
-                else -> "نسخ رمز النقل"
-            },
-            dismissLabel = "إغلاق",
-            onDismiss = { if (!facePinBusy) showTransferDialog = false },
-            onConfirm = {
-                if (facePinBusy) return@SmartActionDialog
-                if (!transferTabIsImport) {
-                    val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
-                    if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
-                        onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
-                        return@SmartActionDialog
-                    }
-                    runProtectedExport {
-                        facePinBusy = true
-                        scope.launch {
-                            try {
-                                val (ok, codeOrErr) = withContext(Dispatchers.Default) {
-                                    FaceSyncManager.exportEncryptedBundleResult(ctx, pinNorm)
-                                }
-                                if (!ok) {
-                                    onToast(codeOrErr)
-                                } else {
-                                    val copied = copySensitiveToClipboard(ctx, "SmartDoorCam Encrypted Faces", codeOrErr)
-                                    if (copied) {
-                                        onToast("تم نسخ رمز نقل الوجوه المضغوط (${faces.size} وجه) — الصقه في الهاتف الآخر")
-                                    } else {
-                                        onToast("الحزمة كبيرة للحافظة — اضغط «مشاركة كملف مشفّر (.sdcf)»")
-                                    }
-                                }
-                            } finally {
-                                facePinBusy = false
-                            }
-                        }
-                    }
+        FacesTransferAndSyncDialog(
+            cfg = cfg,
+            facesCount = faces.size,
+            lanSyncing = syncStatus.syncing,
+            onSaveConfig = onSaveConfig,
+            onRequestProtectedExport = { action ->
+                val lockCfg = AppLockManager.settings.value
+                if (lockCfg.enabled && lockCfg.requireAuthForSecrets) {
+                    pendingFacesExportReAuth = action
                 } else {
-                    if (importBlob.isBlank()) {
-                        onToast("الصق رمز النقل أو اختر ملف .sdcf أولاً")
-                        return@SmartActionDialog
-                    }
-                    if (sharePin.trim().isEmpty()) {
-                        onToast("أدخل رمز الحماية (PIN) أولاً")
-                        return@SmartActionDialog
-                    }
-                    facePinBusy = true
-                    scope.launch {
-                        try {
-                            val (ok, msg) = withContext(Dispatchers.Default) {
-                                FaceSyncManager.importEncryptedBundle(ctx, importBlob, sharePin.trim())
-                            }
-                            onToast(msg)
-                            if (ok) {
-                                importBlob = ""
-                                sharePin = ""
-                                showTransferDialog = false
-                                onRefresh()
-                            }
-                        } finally {
-                            facePinBusy = false
-                        }
-                    }
+                    action()
                 }
-            }
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Concentric 20/8/12 Export | Import Segmented Switcher
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = p.surface2,
-                    border = BorderStroke(1.dp, p.border)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        listOf(false to "تصدير (إرسال)", true to "استيراد (دمج)").forEach { (isImp, lbl) ->
-                            val sel = transferTabIsImport == isImp
-                            Surface(
-                                onClick = { if (!facePinBusy) transferTabIsImport = isImp },
-                                shape = RoundedCornerShape(11.dp),
-                                color = if (sel) p.activePill else Color.Transparent,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(36.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = lbl,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (sel) p.activePillText else p.textMuted
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = sharePin,
-                    onValueChange = { if (it.length <= 32) sharePin = it },
-                    label = { Text("رمز الحماية (6+ خانات)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    visualTransformation = if (showSharePin) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        TextButton(onClick = { showSharePin = !showSharePin }) {
-                            Text(if (showSharePin) "إخفاء" else "إظهار", fontSize = 11.sp)
-                        }
-                    },
-                    singleLine = true,
-                    enabled = !facePinBusy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (!transferTabIsImport) {
-                    Text(
-                        text = "يتم حفظ الوجوه (${faces.size}) مشفّرة برمز الحماية قبل النقل.",
-                        fontSize = 11.sp,
-                        color = p.textSubtle,
-                        lineHeight = 16.sp
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
-                            if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
-                                onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
-                                return@OutlinedButton
-                            }
-                            runProtectedExport {
-                                facePinBusy = true
-                                scope.launch {
-                                    try {
-                                        val (file, msg) = withContext(Dispatchers.Default) {
-                                            FaceSyncManager.exportEncryptedBundleToShareFile(ctx, pinNorm)
-                                        }
-                                        if (file == null) {
-                                            onToast(msg)
-                                        } else {
-                                            val uri = androidx.core.content.FileProvider.getUriForFile(
-                                                ctx,
-                                                "${ctx.packageName}.fileprovider",
-                                                file
-                                            )
-                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "application/octet-stream"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                putExtra(Intent.EXTRA_SUBJECT, "SmartDoorCam Encrypted Faces")
-                                                clipData = ClipData.newUri(ctx.contentResolver, "SmartDoorCam Faces", uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            runCatching {
-                                                ctx.startActivity(
-                                                    Intent.createChooser(shareIntent, "مشاركة ملف الوجوه المشفّر").apply {
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                )
-                                            }.onFailure {
-                                                onToast("تعذر فتح نافذة المشاركة")
-                                            }
-                                        }
-                                    } finally {
-                                        facePinBusy = false
-                                    }
-                                }
-                            }
-                        },
-                        enabled = !facePinBusy && faces.isNotEmpty(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(40.dp)
-                            .rtlButtonShimmer(busy = facePinBusy, shape = RoundedCornerShape(12.dp))
-                    ) {
-                        Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("مشاركة كملف مشفّر (.sdcf)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
-                                if (msg.isNotBlank()) onToast(msg)
-                                onRefresh()
-                            }
-                        },
-                        enabled = !syncStatus.syncing && !facePinBusy,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, p.borderStrong),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(40.dp)
-                            .rtlButtonShimmer(busy = syncStatus.syncing, shape = RoundedCornerShape(12.dp))
-                    ) {
-                        Icon(AppIcons.Refresh, contentDescription = null, tint = p.textMain, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (syncStatus.syncing) "جاري المزامنة مع الكمبيوتر..." else "مزامنة فورية مع الكمبيوتر (Wi-Fi)",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = p.textMain
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                val clip = readTextFromClipboard(ctx)
-                                if (clip.isNullOrBlank()) {
-                                    onToast("الحافظة فارغة — انسخ رمز النقل أولاً")
-                                } else {
-                                    importBlob = clip
-                                    onToast("تم لصق رمز النقل من الحافظة")
-                                }
-                            },
-                            enabled = !facePinBusy,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.5f)),
-                            contentPadding = PaddingValues(horizontal = 8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(40.dp)
-                        ) {
-                            Text("لصق من الحافظة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                runCatching {
-                                    importBundleFilePicker.launch(arrayOf("*/*"))
-                                }.onFailure {
-                                    onToast("تعذر فتح مستعرض الملفات")
-                                }
-                            },
-                            enabled = !facePinBusy,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.5f)),
-                            contentPadding = PaddingValues(horizontal = 8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(40.dp)
-                        ) {
-                            Text("استيراد ملف (.sdcf)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
-                        }
-                    }
-                    OutlinedTextField(
-                        value = importBlob,
-                        onValueChange = { importBlob = it },
-                        label = { Text("رمز النقل المشفّر (SDCF3 / SDCF2)") },
-                        maxLines = 3,
-                        enabled = !facePinBusy,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (importBlob.isNotBlank()) {
-                        Text(
-                            text = if (detectedValidBundle) {
-                                "تم التعرف على حزمة نقل وجوه صالحة (${importBlob.length} حرف) — جاهزة للدمج"
-                            } else {
-                                "تأكد من لصق الرمز كاملاً بدءاً من SDCF3: أو SDCF2:"
-                            },
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (detectedValidBundle) p.accentEmerald else p.warnAmber
-                        )
-                    }
-                }
-            }
-        }
+            },
+            onToast = onToast,
+            onRefresh = onRefresh,
+            onDismiss = { showTransferDialog = false }
+        )
     }
 
     // Edit Face Metadata & Multi-Angle Batch Sample Dialog
@@ -7596,6 +7291,52 @@ fun FacesPage(
                 }
             }
         ) {
+            Surface(
+                onClick = {
+                    if (!dialogBusy) {
+                        editingFace = null
+                        avatarEditFace = liveTarget
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+                color = p.surface2,
+                border = BorderStroke(1.dp, p.border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MediaThumbnail(
+                        cfg = cfg,
+                        url = liveTarget.imageUrl,
+                        shape = CircleShape,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "تغيير صورة البروفايل",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.textMain
+                        )
+                        Text(
+                            text = "من معرض الصور أو عينات الشخص المحفوظة",
+                            fontSize = 10.5.sp,
+                            color = p.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = AppIcons.Camera,
+                        contentDescription = null,
+                        tint = p.accentEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             OutlinedTextField(
                 value = editName,
                 onValueChange = { if (it.length <= 40) editName = it },
@@ -7633,6 +7374,21 @@ fun FacesPage(
                 FaceBatchProgressCard(progress = batchProgress)
             }
         }
+    }
+
+    avatarEditFace?.let { targetFace ->
+        val liveTarget = faces.firstOrNull { it.id == targetFace.id } ?: targetFace
+        FaceAvatarEditDialog(
+            cfg = cfg,
+            face = liveTarget,
+            preloadedSamples = null,
+            onDismiss = { avatarEditFace = null },
+            onUpdated = {
+                avatarEditFace = null
+                onRefresh()
+            },
+            onToast = onToast
+        )
     }
 
     pendingDeleteFace?.let { targetFace ->
@@ -8476,6 +8232,7 @@ internal fun SettingsPage(
     var notifyNight by remember(cfg.notifyNightWatch) { mutableStateOf(cfg.notifyNightWatch) }
     var notifyScheduled by remember(cfg.notifyScheduledCaptures) { mutableStateOf(cfg.notifyScheduledCaptures) }
     var notifyPhotos by remember(cfg.notifyShowPhotos) { mutableStateOf(cfg.notifyShowPhotos) }
+    var notifyHaptics by remember(cfg.notifyDistinctHaptics) { mutableStateOf(cfg.notifyDistinctHaptics) }
     var powerSave by remember(cfg.powerSaveMode) { mutableStateOf(cfg.powerSaveMode) }
     var autoDisconnectMin by remember(cfg.autoDisconnectMinutes) { mutableStateOf(cfg.autoDisconnectMinutes) }
     var preferRelay by remember(cfg.preferTurnRelay) { mutableStateOf(cfg.preferTurnRelay) }
@@ -8616,6 +8373,7 @@ internal fun SettingsPage(
         notifyNightWatch = notifyNight,
         notifyScheduledCaptures = notifyScheduled,
         notifyShowPhotos = notifyPhotos,
+        notifyDistinctHaptics = notifyHaptics,
         powerSaveMode = powerSave,
         autoDisconnectMinutes = autoDisconnectMin,
         preferTurnRelay = preferRelay,
@@ -8935,6 +8693,13 @@ internal fun SettingsPage(
                                     subtitle = "إرفاق صورة الحدث داخل الإشعار",
                                     checked = notifyPhotos,
                                     onCheckedChange = { notifyPhotos = it; onSaveLocal(buildCurrentCfg().copy(notifyShowPhotos = it), true) }
+                                )
+                                HorizontalDivider(color = p.border.copy(alpha = 0.35f))
+                                SettingSwitchRow(
+                                    title = "اهتزاز مميز للتنبيهات والمكالمات",
+                                    subtitle = "نمط اهتزاز خاص لكل تنبيه ولرنين الجرس",
+                                    checked = notifyHaptics,
+                                    onCheckedChange = { notifyHaptics = it; onSaveLocal(buildCurrentCfg().copy(notifyDistinctHaptics = it), true) }
                                 )
                                 HorizontalDivider(color = p.border.copy(alpha = 0.35f))
                                 SettingSwitchRow(
@@ -10452,5 +10217,823 @@ private fun SettingsPowerRebootCard(
                 fontSize = 13.sp
             )
         }
+    }
+}
+
+private enum class FaceTransferTab(val label: String) {
+    CLOUD_SYNC("مزامنة سحابية"),
+    EXPORT("تصدير"),
+    IMPORT("استيراد")
+}
+
+/**
+ * Self-contained dialog for «نقل ومزامنة الوجوه» with 3 concentric tabs:
+ * 1. «مزامنة سحابية» — Zero-Knowledge E2EE family cloud sync (local PBKDF2+HKDF passphrase + ~15-25KB thumbnails),
+ *    with Automatic/Manual toggle on PRIMARY and instant pull/auto-receive on Family devices.
+ * 2. «تصدير» — PIN-encrypted clipboard/file export & Wi-Fi PC sync.
+ * 3. «استيراد» — PIN-encrypted clipboard/file import & merge.
+ * Keeps all text inputs and `cloudStatus` collection scoped inside this dialog (0 FacesPage recompositions).
+ */
+@Composable
+private fun FacesTransferAndSyncDialog(
+    cfg: ServerConfig,
+    facesCount: Int,
+    lanSyncing: Boolean,
+    onSaveConfig: (ServerConfig) -> Unit,
+    onRequestProtectedExport: (() -> Unit) -> Unit,
+    onToast: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalAppPalette.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val cloudStatus by FaceSyncManager.cloudStatus.collectAsState()
+    val isPrimary = remember(cfg.deviceRole) { cfg.resolvedDeviceRole() == DeviceRole.PRIMARY }
+
+    var activeTab by remember { mutableStateOf(FaceTransferTab.CLOUD_SYNC) }
+    var sharePin by remember { mutableStateOf("") }
+    var showSharePin by remember { mutableStateOf(false) }
+    var facePinBusy by remember { mutableStateOf(false) }
+    var importBlob by remember { mutableStateOf("") }
+
+    var syncPassInput by remember { mutableStateOf("") }
+    var showSyncPass by remember { mutableStateOf(false) }
+    var savingPass by remember { mutableStateOf(false) }
+    var confirmClearVault by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        FaceSyncManager.refreshCloudSyncStatus(ctx)
+    }
+
+    val importBundleFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        facePinBusy = true
+        scope.launch {
+            try {
+                val pinClean = sharePin.trim()
+                if (pinClean.isNotEmpty()) {
+                    val (ok, msg) = withContext(Dispatchers.Default) {
+                        FaceSyncManager.importEncryptedBundleFromUri(ctx, uri, pinClean)
+                    }
+                    onToast(msg)
+                    if (ok) {
+                        importBlob = ""
+                        sharePin = ""
+                        onDismiss()
+                        onRefresh()
+                        FaceSyncManager.notifyFacesMutated(ctx, cfg)
+                    }
+                } else {
+                    val txt = withContext(Dispatchers.IO) {
+                        runCatching {
+                            ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }.getOrNull()
+                    }
+                    if (!txt.isNullOrBlank()) {
+                        importBlob = txt.trim()
+                        onToast("تم تحميل الملف — أدخل رمز الحماية ثم اضغط «استيراد ودمج»")
+                    } else {
+                        onToast("تعذر قراءة ملف نقل الوجوه")
+                    }
+                }
+            } finally {
+                facePinBusy = false
+            }
+        }
+    }
+
+    val detectedValidBundle = remember(importBlob) {
+        SecurityCrypto.sanitizeBundleToken(
+            importBlob,
+            listOf(
+                FaceTransferEngine.BUNDLE_PREFIX_V3,
+                FaceTransferEngine.BUNDLE_PREFIX_V2,
+                FaceTransferEngine.BUNDLE_PREFIX_V1
+            )
+        ) != null
+    }
+    val anyBusy = facePinBusy || cloudStatus.busy || savingPass
+    val typedSyncPassValid = remember(syncPassInput) { CloudFaceSyncEngine.isValidPassphrase(syncPassInput) }
+    val hasUsableCloudPass = cloudStatus.hasPassphrase || typedSyncPassValid
+
+    SmartActionDialog(
+        title = "نقل ومزامنة الوجوه",
+        icon = if (activeTab == FaceTransferTab.CLOUD_SYNC) AppIcons.ShieldCheck else AppIcons.Share,
+        iconTint = if (activeTab == FaceTransferTab.CLOUD_SYNC) p.accentEmerald else p.accentBlue,
+        confirmColor = if (activeTab == FaceTransferTab.CLOUD_SYNC && isPrimary) p.accentEmerald else p.activePill,
+        confirmContentColor = if (activeTab == FaceTransferTab.CLOUD_SYNC && isPrimary) Color.White else p.activePillText,
+        confirmEnabled = when (activeTab) {
+            FaceTransferTab.CLOUD_SYNC -> if (isPrimary) {
+                !anyBusy && facesCount > 0 && hasUsableCloudPass
+            } else {
+                !anyBusy && hasUsableCloudPass
+            }
+            FaceTransferTab.EXPORT -> !anyBusy && facesCount > 0 && SecurityCrypto.normalizePinDigits(sharePin).length >= SecurityCrypto.MIN_PIN_LENGTH
+            FaceTransferTab.IMPORT -> !anyBusy && importBlob.isNotBlank() && sharePin.trim().isNotEmpty()
+        },
+        confirmBusy = when (activeTab) {
+            FaceTransferTab.CLOUD_SYNC -> cloudStatus.busy || savingPass
+            else -> facePinBusy
+        },
+        confirmLabel = when (activeTab) {
+            FaceTransferTab.CLOUD_SYNC -> when {
+                cloudStatus.busy && isPrimary -> "جاري الرفع..."
+                cloudStatus.busy -> "جاري التحديث..."
+                isPrimary -> "رفع ومزامنة الآن"
+                else -> "سحب وتحديث الوجوه"
+            }
+            FaceTransferTab.EXPORT -> if (facePinBusy) "جاري التشفير..." else "نسخ رمز النقل"
+            FaceTransferTab.IMPORT -> if (facePinBusy) "جاري الدمج..." else "استيراد ودمج الوجوه"
+        },
+        dismissLabel = "إغلاق",
+        onDismiss = { if (!anyBusy) onDismiss() },
+        onConfirm = {
+            if (anyBusy) return@SmartActionDialog
+            when (activeTab) {
+                FaceTransferTab.CLOUD_SYNC -> {
+                    scope.launch {
+                        if (syncPassInput.isNotBlank()) {
+                            savingPass = true
+                            val (savedOk, savedMsg) = try {
+                                FaceSyncManager.saveCloudSyncPassphrase(ctx, syncPassInput)
+                            } finally {
+                                savingPass = false
+                            }
+                            if (!savedOk) {
+                                onToast(savedMsg)
+                                return@launch
+                            }
+                            syncPassInput = ""
+                        }
+                        val effectiveCfg = if (!cfg.cloudFaceSyncEnabled) {
+                            cfg.copy(cloudFaceSyncEnabled = true).also { onSaveConfig(it) }
+                        } else {
+                            cfg
+                        }
+                        val (ok, msg) = if (isPrimary) {
+                            FaceSyncManager.pushFacesToCloud(ctx, effectiveCfg, manual = true)
+                        } else {
+                            FaceSyncManager.pullFacesFromCloud(ctx, effectiveCfg, manual = true)
+                        }
+                        if (msg.isNotBlank()) onToast(msg)
+                        if (ok && !isPrimary) onRefresh()
+                    }
+                }
+                FaceTransferTab.EXPORT -> {
+                    val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
+                    if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
+                        onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
+                        return@SmartActionDialog
+                    }
+                    onRequestProtectedExport {
+                        facePinBusy = true
+                        scope.launch {
+                            try {
+                                val (ok, codeOrErr) = withContext(Dispatchers.Default) {
+                                    FaceSyncManager.exportEncryptedBundleResult(ctx, pinNorm)
+                                }
+                                if (!ok) {
+                                    onToast(codeOrErr)
+                                } else {
+                                    val copied = copySensitiveToClipboard(ctx, "SmartDoorCam Encrypted Faces", codeOrErr)
+                                    if (copied) {
+                                        onToast("تم نسخ رمز نقل الوجوه المضغوط ($facesCount وجه) — الصقه في الهاتف الآخر")
+                                    } else {
+                                        onToast("الحزمة كبيرة للحافظة — اضغط «مشاركة كملف مشفّر»")
+                                    }
+                                }
+                            } finally {
+                                facePinBusy = false
+                            }
+                        }
+                    }
+                }
+                FaceTransferTab.IMPORT -> {
+                    if (importBlob.isBlank()) {
+                        onToast("الصق رمز النقل أو اختر ملف الحزمة أولاً")
+                        return@SmartActionDialog
+                    }
+                    if (sharePin.trim().isEmpty()) {
+                        onToast("أدخل رمز الحماية أولاً")
+                        return@SmartActionDialog
+                    }
+                    facePinBusy = true
+                    scope.launch {
+                        try {
+                            val (ok, msg) = withContext(Dispatchers.Default) {
+                                FaceSyncManager.importEncryptedBundle(ctx, importBlob, sharePin.trim())
+                            }
+                            onToast(msg)
+                            if (ok) {
+                                importBlob = ""
+                                sharePin = ""
+                                onDismiss()
+                                onRefresh()
+                                FaceSyncManager.notifyFacesMutated(ctx, cfg)
+                            }
+                        } finally {
+                            facePinBusy = false
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Concentric 16/5/11 3-Tab Segmented Switcher: مزامنة سحابية | تصدير | استيراد
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = p.surface2,
+                border = BorderStroke(1.dp, p.border)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    FaceTransferTab.entries.forEach { tab ->
+                        val sel = activeTab == tab
+                        Surface(
+                            onClick = { if (!anyBusy) activeTab = tab },
+                            shape = RoundedCornerShape(11.dp),
+                            color = if (sel) p.activePill else Color.Transparent,
+                            modifier = Modifier
+                                .weight(if (tab == FaceTransferTab.CLOUD_SYNC) 1.35f else 0.9f)
+                                .height(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (sel) p.activePillText else p.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            when (activeTab) {
+                FaceTransferTab.CLOUD_SYNC -> {
+                    // Zero-Knowledge E2EE Security Banner
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = p.accentEmerald.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.30f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = p.accentEmerald.copy(alpha = 0.16f),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        AppIcons.ShieldCheck,
+                                        contentDescription = null,
+                                        tint = p.accentEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "تشفير طرفي برمز عائلي محلي",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = p.accentEmerald,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = (if (isPrimary) p.accentEmerald else p.accentBlue).copy(alpha = 0.15f)
+                                    ) {
+                                        Text(
+                                            text = if (isPrimary) "هاتف رئيسي" else "فرد عائلة",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isPrimary) p.accentEmerald else p.accentBlue,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "تُشفَّر الوجوه وصورها المصغّرة محلياً ولا يغادر الرمز أجهزتكم.",
+                                    fontSize = 10.5.sp,
+                                    color = p.textMuted,
+                                    lineHeight = 14.5.sp
+                                )
+                            }
+                        }
+                    }
+
+                    // Master Enable Toggle
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = p.surface2,
+                        border = BorderStroke(1.dp, p.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            SettingSwitchRow(
+                                title = if (isPrimary) "تفعيل المزامنة السحابية للوجوه" else "استقبال المزامنة السحابية",
+                                subtitle = if (isPrimary) {
+                                    "مشاركة شيفرات الوجوه وصورها مع أجهزة العائلة"
+                                } else {
+                                    "تحديث الوجوه والصور تلقائياً من الهاتف الرئيسي"
+                                },
+                                checked = cfg.cloudFaceSyncEnabled,
+                                onCheckedChange = { enabled ->
+                                    onSaveConfig(cfg.copy(cloudFaceSyncEnabled = enabled))
+                                    onToast(if (enabled) "تم تفعيل المزامنة السحابية للوجوه" else "تم إيقاف المزامنة السحابية للوجوه")
+                                }
+                            )
+
+                            // PRIMARY-Only Automatic vs Manual Sync Mode Selector
+                            if (isPrimary) {
+                                HorizontalDivider(color = p.border.copy(alpha = 0.55f))
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "نمط المزامنة من الهاتف الرئيسي",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (cfg.cloudFaceSyncEnabled) p.textMain else p.textMuted
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = p.surface,
+                                        border = BorderStroke(1.dp, p.border),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            listOf(
+                                                true to ("تلقائية" to "عند كل إضافة أو تعديل"),
+                                                false to ("يدوية" to "عند الضغط يدوياً فقط")
+                                            ).forEach { (isAuto, pair) ->
+                                                val (modeTitle, modeHint) = pair
+                                                val sel = cfg.cloudFaceSyncAutoPush == isAuto
+                                                Surface(
+                                                    onClick = {
+                                                        if (!anyBusy) {
+                                                            onSaveConfig(
+                                                                cfg.copy(
+                                                                    cloudFaceSyncEnabled = true,
+                                                                    cloudFaceSyncAutoPush = isAuto
+                                                                )
+                                                            )
+                                                            onToast(
+                                                                if (isAuto) "المزامنة التلقائية مفعّلة عند كل إضافة أو تعديل"
+                                                                else "تم التحويل إلى المزامنة اليدوية فقط"
+                                                            )
+                                                        }
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = when {
+                                                        sel && cfg.cloudFaceSyncEnabled -> p.activePill
+                                                        sel -> p.activePill.copy(alpha = 0.45f)
+                                                        else -> Color.Transparent
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = modeTitle,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (sel) p.activePillText else p.textMain,
+                                                            maxLines = 1
+                                                        )
+                                                        Text(
+                                                            text = modeHint,
+                                                            fontSize = 9.5.sp,
+                                                            color = if (sel) p.activePillText.copy(alpha = 0.82f) else p.textSubtle,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Local-Only Family Sync Passphrase Field (NEVER stored on Cloudflare!)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = syncPassInput,
+                            onValueChange = { if (it.length <= CloudFaceSyncEngine.MAX_PASSPHRASE_LENGTH) syncPassInput = it },
+                            label = {
+                                Text(
+                                    text = "رمز المزامنة العائلية (6+ خانات)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            placeholder = {
+                                Text(
+                                    text = if (cloudStatus.hasPassphrase) "محفوظ محلياً — اكتب رمزاً جديداً للتغيير"
+                                    else if (isPrimary) "اختر رمزاً سرياً مشتركاً للعائلة"
+                                    else "نفس الرمز المحفوظ في الهاتف الرئيسي",
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            visualTransformation = if (showSyncPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                TextButton(onClick = { showSyncPass = !showSyncPass }) {
+                                    Text(if (showSyncPass) "إخفاء" else "إظهار", fontSize = 11.sp)
+                                }
+                            },
+                            singleLine = true,
+                            enabled = !anyBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (cloudStatus.hasPassphrase) AppIcons.Check else AppIcons.Lock,
+                                    contentDescription = null,
+                                    tint = if (cloudStatus.hasPassphrase) p.accentEmerald else p.warnAmber,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (cloudStatus.hasPassphrase) {
+                                        "الرمز محفوظ محلياً • بصمة ${cloudStatus.passphraseTag}"
+                                    } else {
+                                        "أدخل رمزاً مشتركاً (6+ خانات) ثم احفظه"
+                                    },
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (cloudStatus.hasPassphrase) p.accentEmerald else p.warnAmber,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (syncPassInput.isNotBlank()) {
+                                Surface(
+                                    onClick = {
+                                        if (!anyBusy && typedSyncPassValid) {
+                                            savingPass = true
+                                            scope.launch {
+                                                val (ok, msg) = try {
+                                                    FaceSyncManager.saveCloudSyncPassphrase(ctx, syncPassInput)
+                                                } finally {
+                                                    savingPass = false
+                                                }
+                                                onToast(msg)
+                                                if (ok) syncPassInput = ""
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (typedSyncPassValid) p.accentEmerald else p.surface2,
+                                    border = BorderStroke(1.dp, if (typedSyncPassValid) Color.Transparent else p.border),
+                                    modifier = Modifier.rtlButtonShimmer(busy = savingPass, shape = RoundedCornerShape(999.dp))
+                                ) {
+                                    Text(
+                                        text = if (savingPass) "حفظ..." else "حفظ الرمز",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (typedSyncPassValid) Color.White else p.textSubtle,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Cloud Sync Status & Optional Vault Clear on PRIMARY
+                    if (cloudStatus.busy || cloudStatus.hasPassphrase || cloudStatus.vaultReady || cloudStatus.lastError.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = p.surface2,
+                            border = BorderStroke(1.dp, p.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (cloudStatus.busy) "جاري تنفيذ المزامنة المشفّرة..." else cloudStatus.lastActionLabel,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = p.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (cloudStatus.vaultReady) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = p.accentEmerald.copy(alpha = 0.14f)
+                                        ) {
+                                            Text(
+                                                text = "نسخة جاهزة",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = p.accentEmerald,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (cloudStatus.lastError.isNotBlank()) {
+                                    Text(
+                                        text = cloudStatus.lastError,
+                                        fontSize = 10.5.sp,
+                                        color = p.dangerRed,
+                                        lineHeight = 14.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isPrimary && cloudStatus.vaultReady) {
+                        OutlinedButton(
+                            onClick = { confirmClearVault = true },
+                            enabled = !anyBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.dangerRed.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                        ) {
+                            Icon(AppIcons.Trash, contentDescription = null, tint = p.dangerRed, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "مسح النسخة السحابية المشفّرة",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = p.dangerRed
+                            )
+                        }
+                    }
+                }
+
+                FaceTransferTab.EXPORT -> {
+                    OutlinedTextField(
+                        value = sharePin,
+                        onValueChange = { if (it.length <= 32) sharePin = it },
+                        label = { Text("رمز الحماية (6+ خانات)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        visualTransformation = if (showSharePin) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showSharePin = !showSharePin }) {
+                                Text(if (showSharePin) "إخفاء" else "إظهار", fontSize = 11.sp)
+                            }
+                        },
+                        singleLine = true,
+                        enabled = !anyBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "يتم حفظ الوجوه ($facesCount) مشفّرة برمز الحماية قبل النقل.",
+                        fontSize = 11.sp,
+                        color = p.textSubtle,
+                        lineHeight = 16.sp
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val pinNorm = SecurityCrypto.normalizePinDigits(sharePin)
+                            if (pinNorm.length < SecurityCrypto.MIN_PIN_LENGTH) {
+                                onToast("أدخل رمز حماية من ${SecurityCrypto.MIN_PIN_LENGTH} خانات على الأقل")
+                                return@OutlinedButton
+                            }
+                            onRequestProtectedExport {
+                                facePinBusy = true
+                                scope.launch {
+                                    try {
+                                        val (file, msg) = withContext(Dispatchers.Default) {
+                                            FaceSyncManager.exportEncryptedBundleToShareFile(ctx, pinNorm)
+                                        }
+                                        if (file == null) {
+                                            onToast(msg)
+                                        } else {
+                                            val uri = androidx.core.content.FileProvider.getUriForFile(
+                                                ctx,
+                                                "${ctx.packageName}.fileprovider",
+                                                file
+                                            )
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/octet-stream"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, "SmartDoorCam Encrypted Faces")
+                                                clipData = ClipData.newUri(ctx.contentResolver, "SmartDoorCam Faces", uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            runCatching {
+                                                ctx.startActivity(
+                                                    Intent.createChooser(shareIntent, "مشاركة ملف الوجوه المشفّر").apply {
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                )
+                                            }.onFailure {
+                                                onToast("تعذر فتح نافذة المشاركة")
+                                            }
+                                        }
+                                    } finally {
+                                        facePinBusy = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !anyBusy && facesCount > 0,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .rtlButtonShimmer(busy = facePinBusy, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Share, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("مشاركة كملف مشفّر", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val (_, msg) = FaceSyncManager.syncWithPcOnLan(ctx, cfg, manual = true)
+                                if (msg.isNotBlank()) onToast(msg)
+                                onRefresh()
+                            }
+                        },
+                        enabled = !lanSyncing && !anyBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.borderStrong),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .rtlButtonShimmer(busy = lanSyncing, shape = RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(AppIcons.Refresh, contentDescription = null, tint = p.textMain, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (lanSyncing) "جاري المزامنة مع الكمبيوتر..." else "مزامنة فورية مع الكمبيوتر",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textMain
+                        )
+                    }
+                }
+
+                FaceTransferTab.IMPORT -> {
+                    OutlinedTextField(
+                        value = sharePin,
+                        onValueChange = { if (it.length <= 32) sharePin = it },
+                        label = { Text("رمز الحماية (6+ خانات)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        visualTransformation = if (showSharePin) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showSharePin = !showSharePin }) {
+                                Text(if (showSharePin) "إخفاء" else "إظهار", fontSize = 11.sp)
+                            }
+                        },
+                        singleLine = true,
+                        enabled = !anyBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val clip = readTextFromClipboard(ctx)
+                                if (clip.isNullOrBlank()) {
+                                    onToast("الحافظة فارغة — انسخ رمز النقل أولاً")
+                                } else {
+                                    importBlob = clip
+                                    onToast("تم لصق رمز النقل من الحافظة")
+                                }
+                            },
+                            enabled = !anyBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.accentEmerald.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                        ) {
+                            Text("لصق من الحافظة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentEmerald)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    importBundleFilePicker.launch(arrayOf("*/*"))
+                                }.onFailure {
+                                    onToast("تعذر فتح مستعرض الملفات")
+                                }
+                            },
+                            enabled = !anyBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, p.accentBlue.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                        ) {
+                            Text("استيراد ملف", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = p.accentBlue)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = importBlob,
+                        onValueChange = { importBlob = it },
+                        label = { Text("رمز النقل المشفّر") },
+                        maxLines = 3,
+                        enabled = !anyBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (importBlob.isNotBlank()) {
+                        Text(
+                            text = if (detectedValidBundle) {
+                                "تم التعرف على حزمة نقل وجوه صالحة — جاهزة للدمج"
+                            } else {
+                                "تأكد من لصق رمز النقل كاملاً بدون اقتطاع"
+                            },
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (detectedValidBundle) p.accentEmerald else p.warnAmber
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmClearVault) {
+        SmartActionDialog(
+            title = "مسح النسخة السحابية",
+            icon = AppIcons.Trash,
+            isDanger = true,
+            bodyText = "سيتم حذف النسخة المشفّرة من السحابة فقط دون مسح الوجوه المحفوظة على هاتفك.",
+            confirmLabel = if (cloudStatus.busy) "جاري المسح..." else "مسح النسخة",
+            confirmBusy = cloudStatus.busy,
+            dismissLabel = "إلغاء",
+            onDismiss = { if (!cloudStatus.busy) confirmClearVault = false },
+            onConfirm = {
+                scope.launch {
+                    val (_, msg) = FaceSyncManager.deleteCloudFacesVault(ctx, cfg)
+                    if (msg.isNotBlank()) onToast(msg)
+                    confirmClearVault = false
+                }
+            }
+        )
     }
 }

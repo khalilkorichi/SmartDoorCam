@@ -74,6 +74,7 @@ object SecureCredentialsStore {
     private const val KEY_FCM_E2EE_SECRET = "enc_fcm_e2ee_secret_v1"
     private const val KEY_FCM_DEVICE_TOKEN = "enc_fcm_device_token_v1"
     private const val KEY_FCM_RELAY_TOKEN = "enc_fcm_relay_token_v1"
+    private const val KEY_FACE_SYNC_PASSPHRASE = "enc_cloud_face_sync_pass_v1"
 
     private const val PREFIX_V2 = "SDC2:"
     private const val PREFIX_V1 = "SDC1:"
@@ -105,6 +106,9 @@ object SecureCredentialsStore {
     private var cachedFcmToken: String? = null
     @Volatile
     private var cachedFcmRelayToken: String? = null
+
+    @Volatile
+    private var cachedFaceSyncPassphrase: String? = null
 
     fun peekCachedCredentials(): TuyaCredentials? = cachedCreds
 
@@ -408,6 +412,48 @@ object SecureCredentialsStore {
             cachedFcmRelayToken = dec
             return dec
         }
+    }
+
+    /**
+     * Hardware-backed Keystore storage for the local Cloud Face Sync Passphrase.
+     * NEVER uploaded to Cloudflare or Firebase — stays strictly on the user's family phones!
+     */
+    fun saveFaceSyncPassphrase(context: Context, passphrase: String) {
+        synchronized(fcmTokenLock) {
+            val clean = CloudFaceSyncEngine.normalizePassphrase(passphrase)
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            if (clean.isEmpty()) {
+                cachedFaceSyncPassphrase = ""
+                sp.edit().remove(KEY_FACE_SYNC_PASSPHRASE).apply()
+            } else {
+                val enc = encryptWithKeystore(clean)
+                cachedFaceSyncPassphrase = clean
+                sp.edit().putString(KEY_FACE_SYNC_PASSPHRASE, enc).apply()
+            }
+        }
+    }
+
+    fun loadFaceSyncPassphrase(context: Context): String {
+        cachedFaceSyncPassphrase?.let { return it }
+        synchronized(fcmTokenLock) {
+            cachedFaceSyncPassphrase?.let { return it }
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            val enc = sp.getString(KEY_FACE_SYNC_PASSPHRASE, null)
+            if (enc.isNullOrBlank()) {
+                cachedFaceSyncPassphrase = ""
+                return ""
+            }
+            val dec = decryptWithKeystore(enc) ?: return ""
+            cachedFaceSyncPassphrase = dec
+            return dec
+        }
+    }
+
+    fun hasFaceSyncPassphrase(context: Context): Boolean =
+        CloudFaceSyncEngine.isValidPassphrase(loadFaceSyncPassphrase(context))
+
+    fun clearFaceSyncPassphrase(context: Context) {
+        saveFaceSyncPassphrase(context, "")
     }
 
     fun save(context: Context, creds: TuyaCredentials) {

@@ -6,11 +6,16 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -35,6 +40,17 @@ data class FaceSyncStatus(
     val syncing: Boolean = false,
     val lastSyncedLabel: String = "محفوظة بأمان على الهاتف",
     val syncedWithPc: Boolean = false
+)
+
+data class CloudFaceSyncStatus(
+    val busy: Boolean = false,
+    val hasPassphrase: Boolean = false,
+    val passphraseTag: String = "",
+    val lastActionLabel: String = "غير مزامن سحابياً بعد",
+    val lastError: String = "",
+    val lastSyncedFaceCount: Int = 0,
+    val lastVaultSizeKb: Int = 0,
+    val vaultReady: Boolean = false
 )
 
 /**
@@ -488,53 +504,60 @@ object FaceTransferEngine {
         sb.append(']')
     }
 
-    /** Encodes active face records into compact JSON (pure Kotlin, zero org.json stub issues on JVM). */
+    /** Encodes face records into compact JSON (pure Kotlin, zero org.json stub issues on JVM). */
     fun encodeBundleJson(
         records: List<LocalFaceRecord>,
-        imageB64Provider: (LocalFaceRecord) -> String? = { null }
+        imageB64Provider: (LocalFaceRecord) -> String? = { null },
+        includeTombstones: Boolean = false
     ): String {
-        val active = records.filter { !it.deleted && it.name.isNotBlank() }
-        val sb = StringBuilder(active.size * 2048 + 128)
+        val selected = if (includeTombstones) {
+            records.filter { it.deleted || it.name.isNotBlank() }
+        } else {
+            records.filter { !it.deleted && it.name.isNotBlank() }
+        }
+        val sb = StringBuilder(selected.size * 2048 + 128)
         sb.append("{\"v\":3,\"faces\":[")
-        for (idx in active.indices) {
+        for (idx in selected.indices) {
             if (idx > 0) sb.append(',')
-            val r = active[idx]
+            val r = selected[idx]
             sb.append("{\"id\":"); appendJsonString(sb, r.id)
             sb.append(",\"name\":"); appendJsonString(sb, r.name)
             sb.append(",\"role\":"); appendJsonString(sb, r.role)
             sb.append(",\"created_at\":"); appendJsonString(sb, r.createdAt)
             sb.append(",\"updated_at\":").append(r.updatedAt)
-            sb.append(",\"deleted\":false")
+            sb.append(",\"deleted\":").append(if (r.deleted) "true" else "false")
             sb.append(",\"image_file\":"); appendJsonString(sb, r.imageFile)
-            r.embedding?.let { emb ->
-                if (emb.size == 128) {
-                    sb.append(",\"embedding\":")
-                    appendCompactFloatArray(sb, emb)
+            if (!r.deleted) {
+                r.embedding?.let { emb ->
+                    if (emb.size == 128) {
+                        sb.append(",\"embedding\":")
+                        appendCompactFloatArray(sb, emb)
+                    }
                 }
-            }
-            if (r.extraEmbeddings.isNotEmpty()) {
-                sb.append(",\"extra_embeddings\":[")
-                var first = true
-                for (ex in r.extraEmbeddings) {
-                    if (ex.size != 128) continue
-                    if (!first) sb.append(',')
-                    first = false
-                    appendCompactFloatArray(sb, ex)
+                if (r.extraEmbeddings.isNotEmpty()) {
+                    sb.append(",\"extra_embeddings\":[")
+                    var first = true
+                    for (ex in r.extraEmbeddings) {
+                        if (ex.size != 128) continue
+                        if (!first) sb.append(',')
+                        first = false
+                        appendCompactFloatArray(sb, ex)
+                    }
+                    sb.append(']')
                 }
-                sb.append(']')
-            }
-            if (r.sampleQualities.isNotEmpty()) {
-                sb.append(",\"sample_qualities\":[")
-                for (qi in r.sampleQualities.indices) {
-                    if (qi > 0) sb.append(',')
-                    sb.append(round(r.sampleQualities[qi].toDouble() * 100.0) / 100.0)
+                if (r.sampleQualities.isNotEmpty()) {
+                    sb.append(",\"sample_qualities\":[")
+                    for (qi in r.sampleQualities.indices) {
+                        if (qi > 0) sb.append(',')
+                        sb.append(round(r.sampleQualities[qi].toDouble() * 100.0) / 100.0)
+                    }
+                    sb.append(']')
                 }
-                sb.append(']')
-            }
-            val imgB64 = imageB64Provider(r)
-            if (!imgB64.isNullOrBlank()) {
-                sb.append(",\"image_b64\":")
-                appendJsonString(sb, imgB64)
+                val imgB64 = imageB64Provider(r)
+                if (!imgB64.isNullOrBlank()) {
+                    sb.append(",\"image_b64\":")
+                    appendJsonString(sb, imgB64)
+                }
             }
             sb.append('}')
         }
@@ -818,13 +841,433 @@ object FaceSyncManager {
     private const val KEY_LAST_SUCCESS_MS = "last_success_ms"
     private const val KEY_LAST_FAILURE_MS = "last_failure_ms"
     private const val KEY_LAST_SYNCED_HASH = "last_synced_hash"
+    private const val KEY_CLOUD_LAST_PUSH_LOCAL_HASH = "cloud_last_push_local_hash"
+    private const val KEY_CLOUD_LAST_REMOTE_SHA = "cloud_last_remote_sha"
+    private const val KEY_CLOUD_LAST_PUSH_MS = "cloud_last_push_ms"
+    private const val KEY_CLOUD_LAST_PULL_MS = "cloud_last_pull_ms"
+    private const val KEY_CLOUD_LAST_META_CHECK_MS = "cloud_last_meta_check_ms"
+    private const val KEY_CLOUD_LAST_VAULT_KB = "cloud_last_vault_kb"
 
     private val _status = MutableStateFlow(FaceSyncStatus())
     val status: StateFlow<FaceSyncStatus> = _status.asStateFlow()
+    private val _cloudStatus = MutableStateFlow(CloudFaceSyncStatus())
+    val cloudStatus: StateFlow<CloudFaceSyncStatus> = _cloudStatus.asStateFlow()
     private val syncMutex = Mutex()
+    private val cloudMutex = Mutex()
+    private val cloudBgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val autoPushLock = Any()
+    private var pendingAutoPushJob: Job? = null
 
     @Volatile
     private var lastAttemptMs = 0L
+
+    /**
+     * Re-compresses a face portrait to a crisp ~15–25 KB JPEG (max 240x240px, capped <= 28 KB)
+     * so family devices display clear face portraits immediately while keeping the encrypted vault fast.
+     */
+    private fun compactThumbnailForCloudSync(rawJpeg: ByteArray): ByteArray {
+        if (rawJpeg.size in 500..25_000) return rawJpeg
+        return try {
+            val bmp = LocalMediaStore.decodeSampledBitmap(rawJpeg, maxDimension = 260) ?: return rawJpeg
+            try {
+                val maxSide = 240
+                val scale = if (bmp.width > maxSide || bmp.height > maxSide) {
+                    maxSide.toFloat() / max(bmp.width, bmp.height).toFloat()
+                } else 1f
+                val targetW = (bmp.width * scale).toInt().coerceIn(72, maxSide)
+                val targetH = (bmp.height * scale).toInt().coerceIn(72, maxSide)
+                val scaled = if (bmp.width != targetW || bmp.height != targetH) {
+                    Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                } else bmp
+                try {
+                    for (quality in intArrayOf(82, 72, 62, 52)) {
+                        val baos = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                        val out = baos.toByteArray()
+                        if (out.size <= 26_000 || quality == 52) {
+                            return if (out.size in 256 until rawJpeg.size || rawJpeg.size > 28_000) out else rawJpeg
+                        }
+                    }
+                    rawJpeg
+                } finally {
+                    if (scaled !== bmp) scaled.recycle()
+                }
+            } finally {
+                bmp.recycle()
+            }
+        } catch (_: Exception) {
+            rawJpeg
+        }
+    }
+
+    /** Hydrates local Cloud Face Sync status & passphrase tag strictly off the Main Thread. */
+    suspend fun refreshCloudSyncStatus(ctx: Context): CloudFaceSyncStatus = withContext(Dispatchers.IO) {
+        val appCtx = ctx.applicationContext
+        val pass = SecureCredentialsStore.loadFaceSyncPassphrase(appCtx)
+        val hasPass = CloudFaceSyncEngine.isValidPassphrase(pass)
+        val tag = CloudFaceSyncEngine.passphraseCheckTag(pass)
+        val prefs = appCtx.getSharedPreferences(SYNC_META_PREFS, Context.MODE_PRIVATE)
+        val pushMs = prefs.getLong(KEY_CLOUD_LAST_PUSH_MS, 0L)
+        val pullMs = prefs.getLong(KEY_CLOUD_LAST_PULL_MS, 0L)
+        val remoteSha = prefs.getString(KEY_CLOUD_LAST_REMOTE_SHA, "").orEmpty()
+        val kb = prefs.getInt(KEY_CLOUD_LAST_VAULT_KB, 0)
+        val activeCnt = LocalMediaStore.getActiveFaces(appCtx).size
+        val latestMs = max(pushMs, pullMs)
+        val lbl = when {
+            latestMs > 0L && pushMs >= pullMs -> {
+                val t = SimpleDateFormat("HH:mm", Locale.US).format(Date(pushMs))
+                "آخر رفع ($t) • $activeCnt وجه"
+            }
+            latestMs > 0L -> {
+                val t = SimpleDateFormat("HH:mm", Locale.US).format(Date(pullMs))
+                "آخر تحديث ($t) • $activeCnt وجه"
+            }
+            hasPass -> "رمز المزامنة جاهز محلياً"
+            else -> "أدخل رمز مزامنة عائلي محلي للبدء"
+        }
+        val next = _cloudStatus.value.copy(
+            hasPassphrase = hasPass,
+            passphraseTag = tag,
+            lastActionLabel = lbl,
+            lastSyncedFaceCount = activeCnt,
+            lastVaultSizeKb = kb,
+            vaultReady = remoteSha.isNotBlank()
+        )
+        _cloudStatus.value = next
+        next
+    }
+
+    suspend fun saveCloudSyncPassphrase(ctx: Context, rawPassphrase: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val norm = CloudFaceSyncEngine.normalizePassphrase(rawPassphrase)
+        if (norm.length < CloudFaceSyncEngine.MIN_PASSPHRASE_LENGTH) {
+            return@withContext false to "أدخل رمز مزامنة عائلي من ${CloudFaceSyncEngine.MIN_PASSPHRASE_LENGTH} خانات على الأقل"
+        }
+        if (norm.length > CloudFaceSyncEngine.MAX_PASSPHRASE_LENGTH) {
+            return@withContext false to "رمز المزامنة طويل جداً"
+        }
+        SecureCredentialsStore.saveFaceSyncPassphrase(ctx.applicationContext, norm)
+        refreshCloudSyncStatus(ctx)
+        true to "تم حفظ رمز المزامنة محلياً بأمان"
+    }
+
+    /**
+     * Unified mutation hook called after ANY local face add, rename, role edit, delete, angle append,
+     * batch import, or suggestion approval:
+     * - Triggers Home Wi-Fi PC sync (existing behavior)
+     * - On PRIMARY when Cloud Face Sync + Auto-Push are enabled, schedules a 2.5s debounced
+     *   Zero-Knowledge E2EE cloud upload + `SDCM1: sync_faces` family wake!
+     */
+    suspend fun notifyFacesMutated(ctx: Context, cfg: ServerConfig) {
+        val appCtx = ctx.applicationContext
+        if (NetworkStateMonitor.isWifi(appCtx)) {
+            syncWithPcOnLan(appCtx, cfg, manual = false)
+        }
+        if (cfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+            cfg.cloudFaceSyncEnabled &&
+            cfg.cloudFaceSyncAutoPush &&
+            SecureCredentialsStore.hasFaceSyncPassphrase(appCtx)
+        ) {
+            scheduleDebouncedCloudFacePush(appCtx)
+        }
+    }
+
+    fun scheduleDebouncedCloudFacePush(ctx: Context, delayMs: Long = 2_500L) {
+        val appCtx = ctx.applicationContext
+        synchronized(autoPushLock) {
+            pendingAutoPushJob?.cancel()
+            pendingAutoPushJob = cloudBgScope.launch {
+                delay(delayMs.coerceIn(500L, 10_000L))
+                val latestCfg = AppPrefs.load(appCtx)
+                if (latestCfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+                    latestCfg.cloudFaceSyncEnabled &&
+                    latestCfg.cloudFaceSyncAutoPush
+                ) {
+                    pushFacesToCloud(appCtx, latestCfg, manual = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * PRIMARY-only Zero-Knowledge encrypted face upload (`SDCFS1:` PBKDF2-210k + HKDF + AES-256-GCM)
+     * with ~15–25 KB face thumbnails & tombstones, followed by a tiny `< 200 B` `SDCM1: sync_faces` FCM wake!
+     */
+    suspend fun pushFacesToCloud(
+        ctx: Context,
+        cfg: ServerConfig,
+        manual: Boolean
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val appCtx = ctx.applicationContext
+        if (cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) {
+            return@withContext false to "الرفع السحابي متاح من الهاتف الرئيسي فقط"
+        }
+        if (NetworkStateMonitor.currentKind(appCtx) == NetworkKind.NONE) {
+            return@withContext false to "لا يوجد اتصال بالإنترنت حالياً"
+        }
+        val passphrase = SecureCredentialsStore.loadFaceSyncPassphrase(appCtx)
+        if (!CloudFaceSyncEngine.isValidPassphrase(passphrase)) {
+            return@withContext false to "احفظ رمز المزامنة العائلية المحلي أولاً"
+        }
+        val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+        val (targetUrl, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+        if (targetUrl.isBlank() || authTok.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return@withContext false to "اضبط رابط الوسيط السحابي ورمز الوصول في إعدادات الاتصال أولاً"
+        }
+
+        val prefs = appCtx.getSharedPreferences(SYNC_META_PREFS, Context.MODE_PRIVATE)
+        val localHash = computeLocalFacesSyncFingerprint(appCtx)
+        if (!manual && localHash == prefs.getString(KEY_CLOUD_LAST_PUSH_LOCAL_HASH, "")) {
+            return@withContext true to ""
+        }
+        if (!cloudMutex.tryLock()) {
+            return@withContext false to if (manual) "المزامنة السحابية قيد التنفيذ حالياً..." else ""
+        }
+        _cloudStatus.update { it.copy(busy = true, lastError = "") }
+        var familyKey: ByteArray? = null
+        try {
+            val allRecords = LocalMediaStore.loadAllFaceRecords(appCtx)
+                .map { LocalMediaStore.materializeFullFaceRecord(appCtx, it) }
+            val activeCount = allRecords.count { !it.deleted && it.name.isNotBlank() }
+            if (allRecords.isEmpty()) {
+                _cloudStatus.update { it.copy(busy = false) }
+                return@withContext false to "لا توجد وجوه مسجلة لرفعها بعد"
+            }
+
+            familyKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
+            val (encOk, wireOrErr) = withContext(Dispatchers.Default) {
+                CloudFaceSyncEngine.encryptFacesVaultPure(
+                    records = allRecords,
+                    passphrase = passphrase,
+                    familyKey32 = familyKey,
+                    imageB64Provider = { r ->
+                        if (r.deleted || r.imageFile.isBlank()) null
+                        else {
+                            val raw = LocalMediaStore.readFaceImageBytes(appCtx, r.imageFile)
+                            if (raw != null && raw.size in 100..550_000) {
+                                val compact = compactThumbnailForCloudSync(raw)
+                                Base64.encodeToString(compact, Base64.NO_WRAP)
+                            } else null
+                        }
+                    }
+                )
+            }
+            if (!encOk) {
+                _cloudStatus.update { it.copy(busy = false, lastError = wireOrErr) }
+                return@withContext false to wireOrErr
+            }
+
+            val rev = System.currentTimeMillis()
+            val upRes = DoorApiClient.uploadEncryptedCloudFacesSync(
+                cfg = cfg,
+                wireSdcfs = wireOrErr,
+                rev = rev,
+                relayTokenOverride = relayTok
+            )
+            if (!upRes.ok) {
+                val err = upRes.errorMessage.ifBlank { "تعذر رفع حزمة الوجوه المشفّرة" }
+                _cloudStatus.update { it.copy(busy = false, lastError = err) }
+                return@withContext false to err
+            }
+
+            val kb = ((upRes.sizeBytes + 1023) / 1024).coerceAtLeast(1)
+            prefs.edit()
+                .putString(KEY_CLOUD_LAST_PUSH_LOCAL_HASH, localHash)
+                .putString(KEY_CLOUD_LAST_REMOTE_SHA, upRes.sha256)
+                .putLong(KEY_CLOUD_LAST_PUSH_MS, rev)
+                .putInt(KEY_CLOUD_LAST_VAULT_KB, kb)
+                .apply()
+
+            // Notify joined family devices via Zero-Knowledge `< 200 B` `SDCM1: sync_faces` FCM wake!
+            if (cfg.fcmEnabled) {
+                FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                    context = appCtx,
+                    cfg = cfg,
+                    eventKind = FcmWakeEventKind.SYNC_FACES,
+                    eventId = "faces_$rev",
+                    timestampMs = rev
+                )
+            }
+
+            val hhmm = SimpleDateFormat("HH:mm", Locale.US).format(Date(rev))
+            _cloudStatus.update {
+                it.copy(
+                    busy = false,
+                    hasPassphrase = true,
+                    passphraseTag = CloudFaceSyncEngine.passphraseCheckTag(passphrase),
+                    lastActionLabel = "آخر رفع ($hhmm) • $activeCount وجه",
+                    lastError = "",
+                    lastSyncedFaceCount = activeCount,
+                    lastVaultSizeKb = kb,
+                    vaultReady = true
+                )
+            }
+            true to "تم رفع ومزامنة $activeCount وجه مشفّر مع العائلة"
+        } catch (ce: CancellationException) {
+            _cloudStatus.update { it.copy(busy = false) }
+            throw ce
+        } catch (_: Exception) {
+            val err = "تعذر إتمام المزامنة السحابية حالياً"
+            _cloudStatus.update { it.copy(busy = false, lastError = err) }
+            false to err
+        } finally {
+            familyKey?.fill(0)
+            cloudMutex.unlock()
+        }
+    }
+
+    /**
+     * Pulls and merges the Zero-Knowledge encrypted `SDCFS1:` cloud face vault onto this device:
+     * - Checks delta SHA-256 (`0 KB` download when nothing changed!).
+     * - Decrypts locally using the never-uploaded Sync Passphrase + Keystore Family Key.
+     * - Merges multi-angle embeddings, ~15–25 KB portraits, renames, roles, and deletions cleanly!
+     */
+    suspend fun pullFacesFromCloud(
+        ctx: Context,
+        cfg: ServerConfig,
+        manual: Boolean
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        pullFacesFromCloudBlocking(ctx, cfg, manual)
+    }
+
+    fun pullFacesFromCloudBlocking(
+        ctx: Context,
+        cfg: ServerConfig,
+        manual: Boolean = false
+    ): Pair<Boolean, String> {
+        val appCtx = ctx.applicationContext
+        if (NetworkStateMonitor.currentKind(appCtx) == NetworkKind.NONE) {
+            return false to "لا يوجد اتصال بالإنترنت حالياً"
+        }
+        val passphrase = SecureCredentialsStore.loadFaceSyncPassphrase(appCtx)
+        if (!CloudFaceSyncEngine.isValidPassphrase(passphrase)) {
+            return false to if (manual) "أدخل واحفظ نفس رمز المزامنة من الهاتف الرئيسي أولاً" else ""
+        }
+        val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+        val (targetUrl, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+        if (targetUrl.isBlank() || authTok.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return false to if (manual) "اضبط رابط الوسيط السحابي ورمز الوصول أولاً" else ""
+        }
+
+        val prefs = appCtx.getSharedPreferences(SYNC_META_PREFS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (!manual) {
+            val lastCheck = prefs.getLong(KEY_CLOUD_LAST_META_CHECK_MS, 0L)
+            if (now - lastCheck < 15_000L) return false to ""
+        }
+        if (!cloudMutex.tryLock()) {
+            return false to if (manual) "المزامنة السحابية قيد التنفيذ حالياً..." else ""
+        }
+        _cloudStatus.update { it.copy(busy = true, lastError = "") }
+        var familyKey: ByteArray? = null
+        try {
+            prefs.edit().putLong(KEY_CLOUD_LAST_META_CHECK_MS, now).apply()
+            val lastSha = if (manual) "" else prefs.getString(KEY_CLOUD_LAST_REMOTE_SHA, "").orEmpty()
+            val dlRes = DoorApiClient.downloadEncryptedCloudFacesSync(
+                cfg = cfg,
+                ifNoneMatchSha256 = lastSha,
+                relayTokenOverride = relayTok
+            )
+            if (dlRes.notFound) {
+                val msg = "لا توجد نسخة وجوه مرفوعة من الهاتف الرئيسي بعد"
+                _cloudStatus.update { it.copy(busy = false, vaultReady = false, lastError = if (manual) msg else "") }
+                return false to if (manual) msg else ""
+            }
+            if (!dlRes.ok) {
+                val err = dlRes.errorMessage.ifBlank { "تعذر سحب نسخة الوجوه السحابية" }
+                _cloudStatus.update { it.copy(busy = false, lastError = if (manual) err else "") }
+                return false to if (manual) err else ""
+            }
+            if (dlRes.unchanged) {
+                val activeCnt = LocalMediaStore.getActiveFaces(appCtx).size
+                _cloudStatus.update { it.copy(busy = false, lastError = "", vaultReady = true, lastSyncedFaceCount = activeCnt) }
+                return true to if (manual) "الوجوه محدثة بالفعل ($activeCnt وجه)" else ""
+            }
+
+            familyKey = SecureCredentialsStore.loadFcmE2eeSecret(appCtx)
+            val dec = CloudFaceSyncEngine.decryptFacesVaultPure(
+                wireSdcfs = dlRes.sdcfs,
+                passphrase = passphrase,
+                familyKey32 = familyKey
+            )
+            if (!dec.ok) {
+                _cloudStatus.update { it.copy(busy = false, lastError = dec.errorMessage) }
+                return false to dec.errorMessage
+            }
+
+            val summary = applyMergedFacePayloads(appCtx, dec.payloads, isExplicitPinImport = false)
+            val activeCnt = LocalMediaStore.getActiveFaces(appCtx).size
+            val kb = ((dlRes.sizeBytes + 1023) / 1024).coerceAtLeast(1)
+            val doneMs = System.currentTimeMillis()
+            prefs.edit()
+                .putString(KEY_CLOUD_LAST_REMOTE_SHA, dlRes.sha256)
+                .putLong(KEY_CLOUD_LAST_PULL_MS, doneMs)
+                .putInt(KEY_CLOUD_LAST_VAULT_KB, kb)
+                .apply()
+
+            val hhmm = SimpleDateFormat("HH:mm", Locale.US).format(Date(doneMs))
+            _cloudStatus.update {
+                it.copy(
+                    busy = false,
+                    hasPassphrase = true,
+                    passphraseTag = CloudFaceSyncEngine.passphraseCheckTag(passphrase),
+                    lastActionLabel = "آخر تحديث ($hhmm) • $activeCnt وجه",
+                    lastError = "",
+                    lastSyncedFaceCount = activeCnt,
+                    lastVaultSizeKb = kb,
+                    vaultReady = true
+                )
+            }
+            val msg = if (summary.addedCount == 0 && summary.updatedCount == 0) {
+                "الوجوه متطابقة ومحدثة ($activeCnt وجه)"
+            } else {
+                FaceTransferEngine.formatImportSummaryArabic(summary, activeCnt)
+            }
+            return true to msg
+        } catch (_: Exception) {
+            val err = "تعذر سحب ودمج الوجوه السحابية"
+            _cloudStatus.update { it.copy(busy = false, lastError = if (manual) err else "") }
+            return false to if (manual) err else ""
+        } finally {
+            familyKey?.fill(0)
+            cloudMutex.unlock()
+        }
+    }
+
+    suspend fun deleteCloudFacesVault(ctx: Context, cfg: ServerConfig): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val appCtx = ctx.applicationContext
+        if (cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) {
+            return@withContext false to "المسح متاح من الهاتف الرئيسي فقط"
+        }
+        if (!cloudMutex.tryLock()) {
+            return@withContext false to "المزامنة قيد التنفيذ حالياً..."
+        }
+        _cloudStatus.update { it.copy(busy = true, lastError = "") }
+        try {
+            val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+            val (ok, msg) = DoorApiClient.deleteEncryptedCloudFacesSync(cfg, relayTokenOverride = relayTok)
+            if (ok) {
+                appCtx.getSharedPreferences(SYNC_META_PREFS, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_CLOUD_LAST_PUSH_LOCAL_HASH)
+                    .remove(KEY_CLOUD_LAST_REMOTE_SHA)
+                    .putInt(KEY_CLOUD_LAST_VAULT_KB, 0)
+                    .apply()
+                _cloudStatus.update {
+                    it.copy(
+                        busy = false,
+                        vaultReady = false,
+                        lastVaultSizeKb = 0,
+                        lastActionLabel = "تم مسح النسخة السحابية",
+                        lastError = ""
+                    )
+                }
+            } else {
+                _cloudStatus.update { it.copy(busy = false, lastError = msg) }
+            }
+            ok to msg
+        } finally {
+            cloudMutex.unlock()
+        }
+    }
 
     private fun computeLocalFacesSyncFingerprint(ctx: Context): String {
         val records = LocalMediaStore.loadAllFaceRecords(ctx)

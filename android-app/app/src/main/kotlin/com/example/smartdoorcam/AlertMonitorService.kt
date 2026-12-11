@@ -695,7 +695,6 @@ class AlertMonitorService : Service() {
 
     private sealed class InstantMotionResult {
         data object HandledDone : InstantMotionResult()
-        data class SavedNeedsOptionalBurst(val isNightIr: Boolean) : InstantMotionResult()
         data object UnusableFallback : InstantMotionResult()
     }
 
@@ -732,13 +731,13 @@ class AlertMonitorService : Service() {
                 expectedEventTsMs = normTs,
                 preferDoorbellOnly = false,
                 allowShadowLookup = true,
-                allowCloudCaptureFallback = true
+                allowCloudCaptureFallback = true,
+                allowLogLookup = true
             )
         }.getOrNull()
 
         if (instantSnap != null) {
-            val isCell = NetworkStateMonitor.currentKind(applicationContext) == NetworkKind.CELLULAR
-            when (val instantRes = handleInstantMotionSnapshot(cfg, instantSnap, isCellular = isCell)) {
+            when (handleInstantMotionSnapshot(cfg, instantSnap)) {
                 InstantMotionResult.HandledDone -> {
                     if (cfg.notifyMotionAndSecurity) {
                         FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
@@ -749,46 +748,6 @@ class AlertMonitorService : Service() {
                             timestampMs = normTs,
                             jpegBytes = instantSnap.jpegBytes
                         )
-                    }
-                    return
-                }
-                is InstantMotionResult.SavedNeedsOptionalBurst -> {
-                    if (cfg.notifyMotionAndSecurity && !cfg.backgroundHeadlessPeopleVehiclesOnly) {
-                        FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
-                            context = applicationContext,
-                            cfg = cfg,
-                            eventKind = FcmWakeEventKind.MOTION,
-                            eventId = wakeEventId,
-                            timestampMs = normTs,
-                            jpegBytes = instantSnap.jpegBytes
-                        )
-                    }
-                    // Exact-moment photo is already preserved in Events; on metered 4G/5G daytime motion skip expensive
-                    // WebRTC follow-up burst to preserve mobile data budget, while allowing Wi-Fi & Night-IR follow-up checks!
-                    val allowFollowUp = HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(
-                        isCellular = isCell,
-                        allowCellular = cfg.backgroundHeadlessAllowCellular,
-                        isNight = instantRes.isNightIr
-                    )
-                    if (cfg.backgroundHeadlessAiEnabled && cfg.onDeviceAiEnabled && allowFollowUp) {
-                        val followOutcome = HeadlessBurstCoordinator.runBurstSync(
-                            ctx = applicationContext,
-                            cfg = cfg,
-                            creds = creds,
-                            trigger = BurstTriggerKind.MOTION,
-                            suppressSilentMotionLog = true,
-                            onServiceBannerChanged = { banner -> updateServiceBanner(cfg, banner) }
-                        )
-                        if (cfg.notifyMotionAndSecurity && cfg.backgroundHeadlessPeopleVehiclesOnly && followOutcome.alertDispatched) {
-                            FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
-                                context = applicationContext,
-                                cfg = cfg,
-                                eventKind = FcmWakeEventKind.MOTION,
-                                eventId = wakeEventId,
-                                timestampMs = normTs,
-                                jpegBytes = followOutcome.capturedPhotoJpeg ?: instantSnap.jpegBytes
-                            )
-                        }
                     }
                     return
                 }
@@ -858,8 +817,7 @@ class AlertMonitorService : Service() {
      */
     private fun handleInstantMotionSnapshot(
         cfg: ServerConfig,
-        snap: InstantSnapshotResult,
-        isCellular: Boolean
+        snap: InstantSnapshotResult
     ): InstantMotionResult {
         val jpeg = snap.jpegBytes
         val analysis = if (cfg.onDeviceAiEnabled) {
@@ -873,7 +831,6 @@ class AlertMonitorService : Service() {
         }
         if (blankAndNight.first) return InstantMotionResult.UnusableFallback
         val isNight = blankAndNight.second
-        val isNightIr = analysis?.isNightIr == true || isNight
 
         // 1. Known face recognized directly on the exact-moment hardware snapshot!
         val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
@@ -886,7 +843,7 @@ class AlertMonitorService : Service() {
                 LocalMediaStore.tagMediaWithPerson(applicationContext, snapUrl, fid, name, role)
             }
             val title = "تم التعرف على: $name ($role)"
-            val details = if (scorePct > 0) "وصل $name أمام الباب (تطابق $scorePct% • لقطة فورية)" else "وصل $name أمام الباب (لقطة فورية)"
+            val details = if (scorePct > 0) "تطابق $scorePct%" else "رصد أمام الباب"
             LocalMediaStore.pushEvent(
                 applicationContext, "face_known", "info", title, details,
                 snapshotUrl = snapUrl,
@@ -917,7 +874,7 @@ class AlertMonitorService : Service() {
             val kind = if (isNight) "suspicious_night" else "face_unknown"
             val sev = if (isNight) "critical" else "warning"
             val title = if (isNight) "تنبيه ليلي: شخص مجهول أمام الباب" else "شخص مجهول أمام الباب"
-            val details = if (isNight) "رُصد وجه غير مسجل خلال المراقبة الليلية (لقطة فورية)" else "تم رصد وجه غير مسجل أمام الباب (لقطة فورية)"
+            val details = if (isNight) "وجه غير مسجل خلال المراقبة الليلية" else "وجه غير مسجل أمام الباب"
             val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(applicationContext, jpeg, if (isNight) "night" else "unknown")
             val pushRes = LocalMediaStore.pushEventDetailed(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
             if (!pushRes.suppressed) {
@@ -938,71 +895,41 @@ class AlertMonitorService : Service() {
             return InstantMotionResult.HandledDone
         }
 
-        // 3. No clear front face in the instant snapshot (e.g. person opening door quickly / side angle):
-        // ALWAYS preserve the exact-moment camera snapshot immediately so the moment is NEVER lost!
-        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(applicationContext, jpeg, "motion")
+        // 3. No clear front face in the exact-moment hardware snapshot (e.g. person hooded, side-angle, or walking away):
+        // ALWAYS save the hardware alarm JPEG, notify immediately with BigPicture photo, and broadcast E2EE SDCP1
+        // to family phones (0 redundant 10s WebRTC follow-up streams, 0 silent drops on 4G/5G!).
+        val (_, snapUrl) = LocalMediaStore.saveSnapshotBytes(applicationContext, jpeg, if (isNight) "night" else "motion")
         val cmdLower = snap.cmd.lowercase(java.util.Locale.ROOT)
         val cameraHumanFlag = cmdLower.contains("human") || cmdLower.contains("person") || cmdLower.contains("face")
-        val shouldSuppressMotionPush = cfg.backgroundHeadlessAiEnabled &&
-            cfg.backgroundHeadlessPeopleVehiclesOnly &&
-            !isNight &&
-            !cameraHumanFlag
-        if (!shouldSuppressMotionPush) {
-            val kind = if (isNight) "suspicious_night" else "motion"
-            val sev = if (isNight) "critical" else "info"
-            val title = when {
-                isNight -> "حركة ليلية أمام الباب"
-                cameraHumanFlag -> "شخص أمام الباب"
-                else -> "حركة أمام الباب"
-            }
-            val details = if (isNight) {
-                "حركة خلال المراقبة الليلية"
-            } else {
-                "حركة قرب الباب"
-            }
-            val pushRes = LocalMediaStore.pushEventDetailed(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
-            if (!pushRes.suppressed) {
-                SmartNotificationCenter.dispatch(
-                    ctx = applicationContext,
-                    payload = NotificationEventPayload(
-                        kind = kind,
-                        severity = sev,
-                        title = title,
-                        details = details,
-                        snapshotUrl = snapUrl,
-                        inlineJpegBytes = jpeg
-                    ),
-                    cfgOverride = cfg
-                )
-            }
-            HeadlessBurstCoordinator.recordInstantAlarmOutcome("لقطة حركة فورية", snap.elapsedMs)
-            return InstantMotionResult.HandledDone
+        val kind = if (isNight) "suspicious_night" else "motion"
+        val sev = if (isNight) "critical" else "info"
+        val title = when {
+            isNight -> "حركة ليلية أمام الباب"
+            cameraHumanFlag -> "شخص أمام الباب"
+            else -> "حركة أمام الباب"
         }
-
-        // People+Vehicles-only filter is ON and instant snapshot had no visible front face:
-        // Log the exact-moment photo silently with accurate status matching whether a follow-up AI burst will run.
-        val willRunFollowUp = cfg.backgroundHeadlessAiEnabled &&
-            cfg.onDeviceAiEnabled &&
-            HeadlessBurstPolicy.shouldRunFollowUpBurstAfterInstantSnapshot(
-                isCellular = isCellular,
-                allowCellular = cfg.backgroundHeadlessAllowCellular,
-                isNight = isNightIr
+        val details = if (isNight) {
+            "حركة خلال المراقبة الليلية"
+        } else {
+            "حركة قرب الباب"
+        }
+        val pushRes = LocalMediaStore.pushEventDetailed(applicationContext, kind, sev, title, details, snapshotUrl = snapUrl)
+        if (!pushRes.suppressed) {
+            SmartNotificationCenter.dispatch(
+                ctx = applicationContext,
+                payload = NotificationEventPayload(
+                    kind = kind,
+                    severity = sev,
+                    title = title,
+                    details = details,
+                    snapshotUrl = snapUrl,
+                    inlineJpegBytes = jpeg
+                ),
+                cfgOverride = cfg
             )
-        val followUpDetail = when {
-            willRunFollowUp -> "حركة قرب الباب"
-            isCellular -> "لقطة محفوظة عند الحركة"
-            else -> "حركة قرب الباب"
         }
-        LocalMediaStore.pushEventDetailed(
-            applicationContext,
-            "motion",
-            "info",
-            "حركة أمام الباب",
-            followUpDetail,
-            snapshotUrl = snapUrl
-        )
-        HeadlessBurstCoordinator.recordInstantAlarmOutcome("حفظ لقطة الحركة", snap.elapsedMs)
-        return InstantMotionResult.SavedNeedsOptionalBurst(isNightIr = isNightIr)
+        HeadlessBurstCoordinator.recordInstantAlarmOutcome("لقطة حركة فورية", snap.elapsedMs)
+        return InstantMotionResult.HandledDone
     }
 
     private fun buildIdleBannerText(cfg: ServerConfig): String {

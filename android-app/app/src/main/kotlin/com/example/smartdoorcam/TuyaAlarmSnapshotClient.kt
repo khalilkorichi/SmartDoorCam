@@ -96,6 +96,7 @@ object TuyaAlarmSnapshotProtocol {
     const val TUYA_IV_OFFSET = 4
     const val TUYA_IV_LEN = 16
     const val SHADOW_MAX_AGE_MS = 45_000L
+    const val SHADOW_CRON_MAX_AGE_MS = 120_000L
     const val SHADOW_EXPECTED_SLACK_MS = 10_000L
 
     fun isValidDeviceId(deviceId: String?): Boolean =
@@ -113,11 +114,12 @@ object TuyaAlarmSnapshotProtocol {
         itemTsMs: Long,
         expectedEventTsMs: Long,
         expireTsSec: Long,
-        nowMs: Long
+        nowMs: Long,
+        maxAgeMs: Long = SHADOW_MAX_AGE_MS
     ): Boolean {
         val normItem = DoorbellCallEngine.normalizeEpochMillis(itemTsMs)
         if (normItem <= 0L) return false
-        if (kotlin.math.abs(nowMs - normItem) > SHADOW_MAX_AGE_MS) return false
+        if (kotlin.math.abs(nowMs - normItem) > maxAgeMs) return false
         val normExpected = DoorbellCallEngine.normalizeEpochMillis(expectedEventTsMs)
         if (normExpected > 0L && normItem < normExpected - SHADOW_EXPECTED_SLACK_MS) return false
         if (expireTsSec > 0L && (nowMs / 1_000L) >= expireTsSec) return false
@@ -602,6 +604,57 @@ object TuyaAlarmSnapshotProtocol {
             }
         }.sortedByDescending { it.eventTimeMs }
     }
+
+    /**
+     * One-to-one matcher pairing recent photoless local events (`motion` / `doorbell_ring`) with their
+     * closest unexpired cloud alarm entry (within [matchSlackSec]) so upgrading after API authorization
+     * or transient network hiccups populates real hardware photos in-place without duplicate attachments.
+     */
+    fun matchPhotolessEventsToCloudLogs(
+        photolessLocalEvents: List<Pair<String, Pair<Long, Boolean>>>, // (eventId, (epochSec, isDoorbell))
+        cloudEntries: List<TuyaAlarmHistoryEntry>,
+        nowSec: Long,
+        matchSlackSec: Long = 90L,
+        maxMatches: Int = 8
+    ): List<Pair<String, TuyaAlarmHistoryEntry>> {
+        if (photolessLocalEvents.isEmpty() || cloudEntries.isEmpty() || maxMatches <= 0) return emptyList()
+        val eligibleCloud = cloudEntries.filter { entry ->
+            val p = entry.alarmPayload ?: return@filter false
+            val hasDirect = p.directHttpsUrl != null
+            val ref = p.encryptedRef
+            val hasUnexpiredEnc = ref != null && (ref.expireTsSec <= 0L || nowSec < ref.expireTsSec)
+            hasDirect || hasUnexpiredEnc
+        }
+        if (eligibleCloud.isEmpty()) return emptyList()
+
+        val candidates = ArrayList<Triple<Long, Int, String>>()
+        for ((eventId, meta) in photolessLocalEvents) {
+            val (localSec, isDoorbell) = meta
+            if (localSec <= 0L) continue
+            for (i in eligibleCloud.indices) {
+                val c = eligibleCloud[i]
+                if (c.isDoorbell != isDoorbell) continue
+                val delta = kotlin.math.abs((c.eventTimeMs / 1_000L) - localSec)
+                if (delta <= matchSlackSec) {
+                    candidates.add(Triple(delta, i, eventId))
+                }
+            }
+        }
+        // Closest timestamp pairs win first (tie-break: newest cloud entry first) for strict 1-to-1 accuracy
+        candidates.sortWith(compareBy<Triple<Long, Int, String>> { it.first }.thenByDescending { eligibleCloud[it.second].eventTimeMs })
+
+        val usedCloudIndices = HashSet<Int>(eligibleCloud.size)
+        val usedLocalIds = HashSet<String>(photolessLocalEvents.size)
+        val matches = ArrayList<Pair<String, TuyaAlarmHistoryEntry>>(minOf(photolessLocalEvents.size, maxMatches))
+        for ((_, cloudIdx, eventId) in candidates) {
+            if (matches.size >= maxMatches) break
+            if (cloudIdx in usedCloudIndices || eventId in usedLocalIds) continue
+            usedCloudIndices.add(cloudIdx)
+            usedLocalIds.add(eventId)
+            matches.add(eventId to eligibleCloud[cloudIdx])
+        }
+        return matches.sortedByDescending { it.second.eventTimeMs }
+    }
 }
 
 /**
@@ -621,12 +674,17 @@ object TuyaAlarmSnapshotClient {
     private const val FAST_DOORBELL_READ_TIMEOUT_MS = 4_000
     private const val MAX_REDIRECTS = 2
     private const val UNSUPPORTED_CACHE_TTL_MS = 24L * 60L * 60L * 1_000L
+    private const val MOVEMENT_CONFIGS_UNSUPPORTED_TTL_MS = 2L * 60L * 60L * 1_000L
     private const val CAP_PREFS_NAME = "sdc_tuya_cap_cache"
+    private const val KEY_CAP_CACHE_VERSION = "__cap_cache_version__"
+    private const val CURRENT_CAP_CACHE_VERSION = 2
     private const val HISTORY_PREFS_NAME = "sdc_cloud_history_sync"
     private const val KEY_LAST_BACKFILL_CURSOR_MS = "last_backfill_cursor_ms"
     private const val KEY_HANDLED_TRIGGER_SECS = "handled_trigger_secs"
     private const val BACKFILL_MIN_INTERVAL_MS = 30_000L
-    private const val MAX_BACKFILL_SNAPSHOTS_PER_SYNC = 4
+    private const val MAX_BACKFILL_SNAPSHOTS_PER_SYNC = 8
+    private const val MAX_ENRICH_SNAPSHOTS_PER_SYNC = 8
+    private const val V1_ALARM_LOG_CODES = "initiative_message,doorbell_pic"
 
     private val unsupportedUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val backfillLock = Any()
@@ -637,7 +695,7 @@ object TuyaAlarmSnapshotClient {
     @Volatile
     private var prefsHydrated = false
 
-    /** Binds ApplicationContext so 24h unsupported capability entries persist across process restarts. */
+    /** Binds ApplicationContext so unsupported capability entries persist across restarts, auto-clearing stale pre-authorization cache on version bump. */
     fun init(ctx: Context) {
         val appCtx = ctx.applicationContext
         appCtxRef = appCtx
@@ -645,8 +703,15 @@ object TuyaAlarmSnapshotClient {
             prefsHydrated = true
             runCatching {
                 val sp = appCtx.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)
+                val storedVer = sp.getInt(KEY_CAP_CACHE_VERSION, 1)
+                if (storedVer < CURRENT_CAP_CACHE_VERSION) {
+                    unsupportedUntilMs.clear()
+                    sp.edit().clear().putInt(KEY_CAP_CACHE_VERSION, CURRENT_CAP_CACHE_VERSION).apply()
+                    return@runCatching
+                }
                 val now = System.currentTimeMillis()
                 for ((k, v) in sp.all) {
+                    if (k == KEY_CAP_CACHE_VERSION) continue
                     val until = (v as? Long) ?: continue
                     if (until > now) unsupportedUntilMs.putIfAbsent(k, until)
                 }
@@ -672,10 +737,14 @@ object TuyaAlarmSnapshotClient {
 
     internal fun markFeatureUnsupported(creds: TuyaCredentials, feature: String, nowMs: Long = System.currentTimeMillis()) {
         val key = capabilityKey(creds, feature)
-        val until = nowMs + UNSUPPORTED_CACHE_TTL_MS
+        val ttl = if (feature == "movement_configs") MOVEMENT_CONFIGS_UNSUPPORTED_TTL_MS else UNSUPPORTED_CACHE_TTL_MS
+        val until = nowMs + ttl
         unsupportedUntilMs[key] = until
         runCatching {
-            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.putLong(key, until)?.apply()
+            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+                ?.putInt(KEY_CAP_CACHE_VERSION, CURRENT_CAP_CACHE_VERSION)
+                ?.putLong(key, until)
+                ?.apply()
         }
     }
 
@@ -685,7 +754,10 @@ object TuyaAlarmSnapshotClient {
     fun clearCapabilityCache() {
         unsupportedUntilMs.clear()
         runCatching {
-            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.clear()?.apply()
+            appCtxRef?.getSharedPreferences(CAP_PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+                ?.clear()
+                ?.putInt(KEY_CAP_CACHE_VERSION, CURRENT_CAP_CACHE_VERSION)
+                ?.apply()
         }
     }
 
@@ -696,7 +768,9 @@ object TuyaAlarmSnapshotClient {
         preferDoorbellOnly: Boolean = false,
         allowShadowLookup: Boolean = true,
         allowCloudCaptureFallback: Boolean = true,
-        fastDoorbellTimeout: Boolean = false
+        fastDoorbellTimeout: Boolean = false,
+        shadowMaxAgeMs: Long = TuyaAlarmSnapshotProtocol.SHADOW_MAX_AGE_MS,
+        allowLogLookup: Boolean = false
     ): InstantSnapshotResult? {
         if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(creds.deviceId)) return null
         val t0 = System.currentTimeMillis()
@@ -708,17 +782,30 @@ object TuyaAlarmSnapshotClient {
             resolveFromPayloadSync(creds, alarmPayload, t0, fromShadow = false, connectTimeout, readTimeout)?.let { return it }
         }
 
-        // Tier 3: If payload was absent (e.g. triggered via shadow poll), fetch latest FRESH DP value from shadow properties
-        // Skip shadow lookup immediately (0ms!) if movement-configs is already known unsupported on this device.
+        // Tier 3: If payload was absent (e.g. triggered via shadow poll or Cloudflare Cron FCM wake),
+        // fetch latest FRESH DP value from shadow properties (skipping immediately if movement-configs is cached unsupported).
         if (alarmPayload == null && allowShadowLookup && !isFeatureCachedUnsupported(creds, "movement_configs", t0)) {
             val shadowPayload = fetchLatestAlarmPayloadFromShadowSync(
                 creds = creds,
                 expectedEventTsMs = expectedEventTsMs,
                 preferDoorbellOnly = preferDoorbellOnly,
-                nowMs = t0
+                nowMs = t0,
+                maxAgeMs = shadowMaxAgeMs
             )
             if (shadowPayload != null) {
                 resolveFromPayloadSync(creds, shadowPayload, t0, fromShadow = true, connectTimeout, readTimeout)?.let { return it }
+            }
+            // Tier 3b: Targeted v1 logs lookup when shadow was overwritten or delayed past shadow window
+            if (allowLogLookup && expectedEventTsMs > 0L && !isFeatureCachedUnsupported(creds, "movement_configs", t0)) {
+                val logPayload = fetchAlarmPayloadFromLogsSync(
+                    creds = creds,
+                    expectedEventTsMs = expectedEventTsMs,
+                    preferDoorbellOnly = preferDoorbellOnly,
+                    nowMs = t0
+                )
+                if (logPayload != null) {
+                    resolveFromPayloadSync(creds, logPayload, t0, fromShadow = true, connectTimeout, readTimeout)?.let { return it }
+                }
             }
         }
 
@@ -889,18 +976,46 @@ object TuyaAlarmSnapshotClient {
             val cursorKey = "${KEY_LAST_BACKFILL_CURSOR_MS}_$devId"
             val prevCursorMs = sp.getLong(cursorKey, 0L)
             val safeLookbackMs = lookbackHours.coerceIn(1, 24) * 3_600_000L
-            val startMs = if (prevCursorMs > 0L) {
+            val existing = LocalMediaStore.getEvents(appCtx)
+            val canFetchEncryptedPics = !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)
+            val enrichCutoffSec = (nowMs - 24L * 3_600_000L) / 1_000L
+            val photolessRecent = if (canFetchEncryptedPics) {
+                existing.mapNotNull { ev ->
+                    if (!ev.snapshotUrl.isNullOrBlank()) return@mapNotNull null
+                    if (ev.kind != "motion" && ev.kind != "doorbell_ring") return@mapNotNull null
+                    val sec = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
+                    if (sec < enrichCutoffSec) return@mapNotNull null
+                    ev.id to (sec to (ev.kind == "doorbell_ring"))
+                }
+            } else emptyList()
+
+            val baseStartMs = if (prevCursorMs > 0L) {
                 maxOf(prevCursorMs - 5_000L, nowMs - safeLookbackMs)
             } else {
                 nowMs - safeLookbackMs
             }
+            val oldestPhotolessMs = photolessRecent.minOfOrNull { it.second.first * 1_000L }
+            val startMs = if (oldestPhotolessMs != null) {
+                minOf(baseStartMs, maxOf(oldestPhotolessMs - 90_000L, nowMs - 24L * 3_600_000L))
+            } else {
+                baseStartMs
+            }
 
-            // Prefer /v1.0/devices/{id}/logs?type=7 (contains plaintext [bucket,path,aesKey] tuples), fallback to report-logs
-            val v1Path = "/v1.0/devices/$devId/logs?end_time=$nowMs&size=30&start_time=$startMs&type=7"
-            val v1Resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1Path) }.getOrNull()
-            var parsed = if (v1Resp?.optBoolean("success", false) == true) {
-                TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1Resp.toString())
+            // Prefer /v1.0/devices/{id}/logs?codes=initiative_message,doorbell_pic&type=7 (returns 30 pure alarm
+            // entries with plaintext [bucket,path,aesKey] tuples, free of motion_switch/sd_status noise),
+            // falling back to unfiltered type=7 and /v2.0/cloud/thing/{id}/report-logs if empty.
+            val v1FilteredPath = "/v1.0/devices/$devId/logs?codes=$V1_ALARM_LOG_CODES&end_time=$nowMs&size=30&start_time=$startMs&type=7"
+            val v1FilteredResp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1FilteredPath) }.getOrNull()
+            var parsed = if (v1FilteredResp?.optBoolean("success", false) == true) {
+                TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1FilteredResp.toString())
             } else emptyList()
+            if (parsed.isEmpty()) {
+                val v1Path = "/v1.0/devices/$devId/logs?end_time=$nowMs&size=30&start_time=$startMs&type=7"
+                val v1Resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1Path) }.getOrNull()
+                if (v1Resp?.optBoolean("success", false) == true) {
+                    parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1Resp.toString())
+                }
+            }
             if (parsed.isEmpty()) {
                 val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
                 val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
@@ -909,7 +1024,6 @@ object TuyaAlarmSnapshotClient {
             }
             if (parsed.isEmpty()) return 0
 
-            val existing = LocalMediaStore.getEvents(appCtx)
             val handledMutedSecs = sp.getString("${KEY_HANDLED_TRIGGER_SECS}_$devId", "").orEmpty()
                 .split(',')
                 .mapNotNull { it.trim().toLongOrNull() }
@@ -928,15 +1042,107 @@ object TuyaAlarmSnapshotClient {
                 existingDoorbellEpochSecs = existingDoorbellSecs
             )
 
+            // 1) In-place upgrade of recent photoless local cards (e.g., created before movement-configs activation
+            //    or during transient network errors) with exact-moment hardware photos + On-Device Face AI!
+            var enrichedCount = 0
+            if (photolessRecent.isNotEmpty() && !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)) {
+                val pairs = TuyaAlarmSnapshotProtocol.matchPhotolessEventsToCloudLogs(
+                    photolessLocalEvents = photolessRecent,
+                    cloudEntries = parsed,
+                    nowSec = nowMs / 1_000L,
+                    matchSlackSec = 90L,
+                    maxMatches = MAX_ENRICH_SNAPSHOTS_PER_SYNC
+                )
+                for ((localEventId, entry) in pairs) {
+                    if (isFeatureCachedUnsupported(creds, "movement_configs", System.currentTimeMillis())) break
+                    val payload = entry.alarmPayload ?: continue
+                    val snap = runCatching {
+                        fetchAlarmSnapshotSync(
+                            creds = creds,
+                            alarmPayload = payload,
+                            expectedEventTsMs = entry.eventTimeMs,
+                            preferDoorbellOnly = entry.isDoorbell,
+                            allowShadowLookup = false,
+                            allowCloudCaptureFallback = false
+                        )
+                    }.getOrNull() ?: continue
+                    val analysis = if (cfg.onDeviceAiEnabled) {
+                        runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, snap.jpegBytes) }.getOrNull()
+                    } else null
+                    if (analysis?.blankFrame == true) continue
+
+                    val knownName = analysis?.knownName?.takeIf { it.isNotBlank() }
+                    var newKind: String? = null
+                    var newSev: String? = null
+                    var newTitle: String? = null
+                    var newDetails: String? = null
+                    var faceId: String? = null
+                    var personName: String? = null
+                    var personRole: String? = null
+                    val savedUrl: String
+
+                    if (knownName != null) {
+                        val role = analysis.knownRole?.takeIf { it.isNotBlank() } ?: "عائلة"
+                        savedUrl = LocalMediaStore.saveSnapshotBytes(
+                            appCtx,
+                            snap.jpegBytes,
+                            if (entry.isDoorbell) "doorbell" else "face"
+                        ).second
+                        analysis.knownFaceId?.let { fid ->
+                            LocalMediaStore.tagMediaWithPerson(appCtx, savedUrl, fid, knownName, role)
+                        }
+                        faceId = analysis.knownFaceId
+                        personName = knownName
+                        personRole = role
+                        if (entry.isDoorbell) {
+                            newDetails = "ضغط على الجرس • $knownName"
+                        } else {
+                            newKind = "face_known"
+                            newSev = "info"
+                            newTitle = "تم التعرف على: $knownName ($role)"
+                            newDetails = if (analysis.knownScorePct > 0) "تطابق ${analysis.knownScorePct}%" else "رصد أمام الباب"
+                        }
+                    } else if (analysis?.unknownFaceDetected == true && !entry.isDoorbell) {
+                        savedUrl = LocalMediaStore.saveSnapshotBytes(appCtx, snap.jpegBytes, "unknown").second
+                        newKind = "face_unknown"
+                        newSev = "warning"
+                        newTitle = "شخص مجهول أمام الباب"
+                        newDetails = "وجه غير مسجل أمام الباب"
+                    } else {
+                        savedUrl = LocalMediaStore.saveSnapshotBytes(
+                            appCtx,
+                            snap.jpegBytes,
+                            if (entry.isDoorbell) "doorbell" else "motion"
+                        ).second
+                    }
+
+                    if (LocalMediaStore.enrichPhotolessEventAtomic(
+                            ctx = appCtx,
+                            eventId = localEventId,
+                            snapshotUrl = savedUrl,
+                            newKind = newKind,
+                            newSeverity = newSev,
+                            newTitle = newTitle,
+                            newDetails = newDetails,
+                            faceId = faceId,
+                            personName = personName,
+                            personRole = personRole
+                        )
+                    ) {
+                        enrichedCount++
+                    }
+                }
+            }
+
             val newestSeenMs = parsed.maxOfOrNull { it.eventTimeMs } ?: prevCursorMs
             if (toImport.isEmpty()) {
                 if (newestSeenMs > prevCursorMs) {
                     sp.edit().putLong(cursorKey, newestSeenMs).apply()
                 }
-                return 0
+                return enrichedCount
             }
 
-            val canFetchEncryptedPics = !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)
+            val canFetchImportPics = !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)
             var attemptedSnaps = 0
             val prepared = ArrayList<Pair<Long, DoorEventItem>>(toImport.size)
 
@@ -952,7 +1158,7 @@ object TuyaAlarmSnapshotClient {
 
                 val payload = entry.alarmPayload
                 val canTrySnap = payload != null &&
-                    (payload.directHttpsUrl != null || (canFetchEncryptedPics && payload.encryptedRef != null))
+                    (payload.directHttpsUrl != null || (canFetchImportPics && payload.encryptedRef != null))
                 if (canTrySnap && attemptedSnaps < MAX_BACKFILL_SNAPSHOTS_PER_SYNC) {
                     attemptedSnaps++
                     val snap = runCatching {
@@ -1032,8 +1238,37 @@ object TuyaAlarmSnapshotClient {
             if (newestSeenMs > prevCursorMs) {
                 sp.edit().putLong(cursorKey, newestSeenMs).apply()
             }
-            return inserted
+            return inserted + enrichedCount
         }
+    }
+
+    /** Targeted 1-call lookup in `/v1.0/devices/{id}/logs?codes=initiative_message,doorbell_pic&type=7` near [expectedEventTsMs]. */
+    fun fetchAlarmPayloadFromLogsSync(
+        creds: TuyaCredentials,
+        expectedEventTsMs: Long,
+        preferDoorbellOnly: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = 35_000L
+    ): TuyaAlarmPayload? {
+        val devId = creds.deviceId.trim()
+        val normExpected = DoorbellCallEngine.normalizeEpochMillis(expectedEventTsMs)
+        if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(devId) || normExpected <= 0L) return null
+        val startMs = (normExpected - windowMs).coerceAtLeast(1L)
+        val endMs = minOf(nowMs + 10_000L, normExpected + windowMs)
+        val path = "/v1.0/devices/$devId/logs?codes=$V1_ALARM_LOG_CODES&end_time=$endMs&size=6&start_time=$startMs&type=7"
+        val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return null
+        if (!resp.optBoolean("success", false)) return null
+        val entries = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+        val nowSec = nowMs / 1_000L
+        return entries
+            .filter { entry ->
+                if (preferDoorbellOnly && !entry.isDoorbell) return@filter false
+                val p = entry.alarmPayload ?: return@filter false
+                val ref = p.encryptedRef
+                p.directHttpsUrl != null || (ref != null && (ref.expireTsSec <= 0L || nowSec < ref.expireTsSec))
+            }
+            .minByOrNull { kotlin.math.abs(it.eventTimeMs - normExpected) }
+            ?.alarmPayload
     }
 
     /** Reads the latest FRESH `initiative_message` / `doorbell_pic` / `alarm_message` Base64 value from Tuya Shadow Properties. */
@@ -1041,7 +1276,8 @@ object TuyaAlarmSnapshotClient {
         creds: TuyaCredentials,
         expectedEventTsMs: Long = 0L,
         preferDoorbellOnly: Boolean = false,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = TuyaAlarmSnapshotProtocol.SHADOW_MAX_AGE_MS
     ): TuyaAlarmPayload? {
         val devId = creds.deviceId.trim()
         if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(devId)) return null
@@ -1067,7 +1303,7 @@ object TuyaAlarmSnapshotClient {
             if (preferDoorbellOnly && !TuyaAlarmSnapshotProtocol.isDoorbellPayload(code, parsed)) continue
             val effectiveTs = if (ts > 0L) ts else parsed.eventTimeSec
             val expireSec = parsed.encryptedRef?.expireTsSec ?: 0L
-            if (!TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(effectiveTs, expectedEventTsMs, expireSec, nowMs)) {
+            if (!TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(effectiveTs, expectedEventTsMs, expireSec, nowMs, maxAgeMs)) {
                 continue
             }
             val normTs = DoorbellCallEngine.normalizeEpochMillis(effectiveTs)

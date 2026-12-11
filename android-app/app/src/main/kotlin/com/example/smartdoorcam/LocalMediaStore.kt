@@ -1559,6 +1559,65 @@ object LocalMediaStore {
         return insertedCount
     }
 
+    /**
+     * Atomically attaches a newly decrypted hardware alarm photo (and optional On-Device Face AI identity
+     * upgrade) onto an existing photoless local event (`motion` / `doorbell_ring`) without duplicating the
+     * card or altering its timestamp. Cleans up the newly written snapshot strictly outside `ioLock` if the
+     * target event was already deleted or already acquired a photo concurrently.
+     */
+    fun enrichPhotolessEventAtomic(
+        ctx: Context,
+        eventId: String,
+        snapshotUrl: String,
+        newKind: String? = null,
+        newSeverity: String? = null,
+        newTitle: String? = null,
+        newDetails: String? = null,
+        faceId: String? = null,
+        personName: String? = null,
+        personRole: String? = null
+    ): Boolean {
+        val cleanSnap = snapshotUrl.trim()
+        if (eventId.isBlank() || cleanSnap.isBlank()) return false
+        var shouldDeleteOrphan = false
+        val updated = synchronized(ioLock) {
+            val list = getEvents(ctx).toMutableList()
+            val idx = list.indexOfFirst { it.id == eventId }
+            if (idx < 0 || !list[idx].snapshotUrl.isNullOrBlank()) {
+                val baseSnap = cleanSnap.substringBefore('?')
+                val referencedElsewhere = list.any { ev ->
+                    ev.snapshotUrl?.substringBefore('?')?.trim() == baseSnap ||
+                        ev.videoUrl?.substringBefore('?')?.trim() == baseSnap
+                }
+                if (!referencedElsewhere && baseSnap.startsWith("/media/snapshots/")) {
+                    shouldDeleteOrphan = true
+                }
+                return@synchronized false
+            }
+            val cur = list[idx]
+            val upgradedKind = newKind?.takeIf { it.isNotBlank() } ?: cur.kind
+            val upgradedSev = newSeverity?.takeIf { it.isNotBlank() } ?: cur.severity
+            val upgradedTitle = stripEmojis(newTitle?.takeIf { it.isNotBlank() } ?: cur.title)
+            val upgradedDetails = stripEmojis(newDetails?.takeIf { it.isNotBlank() } ?: cur.details)
+            list[idx] = cur.copy(
+                kind = upgradedKind,
+                severity = upgradedSev,
+                title = upgradedTitle,
+                details = upgradedDetails,
+                snapshotUrl = cleanSnap,
+                faceId = faceId?.takeIf { it.isNotBlank() } ?: cur.faceId,
+                personName = personName?.takeIf { it.isNotBlank() } ?: cur.personName,
+                personRole = personRole?.takeIf { it.isNotBlank() } ?: cur.personRole
+            )
+            saveEventsLocked(ctx, list)
+            true
+        }
+        if (shouldDeleteOrphan) {
+            runCatching { deleteMedia(ctx, cleanSnap) }
+        }
+        return updated
+    }
+
     fun patchEventSuggestionId(ctx: Context, eventId: String, suggestionId: String?): Boolean = synchronized(ioLock) {
         val list = getEvents(ctx).toMutableList()
         val idx = list.indexOfFirst { it.id == eventId }

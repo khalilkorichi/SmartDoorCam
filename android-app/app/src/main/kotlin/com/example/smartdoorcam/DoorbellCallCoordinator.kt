@@ -173,10 +173,15 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             previewRef.set(null)
             activeBurstJobRef.getAndSet(null)?.cancel()
 
+            val canFetchFamilyDirectHttps = isCleanFamilyMemberRing &&
+                DoorRepository.usesDirectCloud(cfg) &&
+                creds != null &&
+                creds.isConfigured()
             val canFetchFamilyRelayPhoto = isCleanFamilyMemberRing &&
                 cfg.fcmEnabled &&
                 cfg.effectiveFcmRelayUrl().isNotBlank() &&
                 !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+            val canFetchFamilyAnyPhoto = canFetchFamilyDirectHttps || canFetchFamilyRelayPhoto
 
             var initial = DoorbellCallEngine.startRinging(
                 callId = callId,
@@ -186,7 +191,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 initialSnapshotUrl = null, // Keep photoLoading = true until preview Bitmap is decoded
                 isSimulated = false
             )
-            if (isCleanFamilyMemberRing && !canFetchFamilyRelayPhoto) {
+            if (isCleanFamilyMemberRing && !canFetchFamilyAnyPhoto) {
                 initial = initial.copy(photoLoading = false)
             }
             if (!initialVisitorName.isNullOrBlank()) {
@@ -196,7 +201,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     visitorName = initialVisitorName,
                     visitorRole = initialVisitorRole,
                     isKnown = true,
-                    photoLoading = !isCleanFamilyMemberRing || canFetchFamilyRelayPhoto
+                    photoLoading = !isCleanFamilyMemberRing || canFetchFamilyAnyPhoto
                 )
                 if (enriched is DoorbellCallState.Ringing) initial = enriched
             }
@@ -206,13 +211,18 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
 
         scheduleAutoTimeout(appCtx, callId, ringing.timeoutSeconds)
 
+        val canFetchFamilyDirectHttpsNow = isCleanFamilyMemberRing &&
+            DoorRepository.usesDirectCloud(cfg) &&
+            creds != null &&
+            creds.isConfigured()
         val canFetchFamilyRelayPhotoNow = isCleanFamilyMemberRing &&
             cfg.fcmEnabled &&
             cfg.effectiveFcmRelayUrl().isNotBlank() &&
             !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+        val canFetchFamilyAnyPhotoNow = canFetchFamilyDirectHttpsNow || canFetchFamilyRelayPhotoNow
 
         // Start visitor photo fetch FIRST on Frame 0 so HTTPS/burst never waits for notification or disk event log!
-        if (!isCleanFamilyMemberRing || canFetchFamilyRelayPhotoNow) {
+        if (!isCleanFamilyMemberRing || canFetchFamilyAnyPhotoNow) {
             val job = scope.launch {
                 when {
                     shouldFetchFromServer -> {
@@ -229,8 +239,15 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     shouldRunDirectBurst -> {
                         enrichDoorbellVisitorFastThenBurst(appCtx, cfg, creds, callId, eventTimestampMs, alarmPayload, onServiceBannerChanged)
                     }
-                    canFetchFamilyRelayPhotoNow -> {
-                        fetchEncryptedDoorbellPhotoFromRelay(appCtx, cfg, callId, eventId)
+                    canFetchFamilyAnyPhotoNow -> {
+                        fetchEncryptedDoorbellPhotoFromRelay(
+                            appCtx = appCtx,
+                            cfg = cfg,
+                            creds = if (canFetchFamilyDirectHttpsNow) creds else null,
+                            callId = callId,
+                            eventId = eventId,
+                            eventTimestampMs = eventTimestampMs
+                        )
                     }
                     else -> {
                         val fresh = LocalMediaStore.latestFrameJpeg?.takeIf {
@@ -358,29 +375,53 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
 
     /**
      * Zero-WebRTC encrypted visitor photo pull for `FAMILY_MEMBER` doorbell calls:
-     * Fetches the ephemeral 120s-TTL `SDCP1:` photo uploaded by `PRIMARY`, decrypts locally inside
-     * Android Keystore, renders immediately on `DoorbellCallActivity`, and runs local Face AI.
+     * 1. Fast pure-HTTPS hardware alarm snapshot via `TuyaAlarmSnapshotClient` (~0.45s, 0 WebRTC collisions!)
+     *    whenever direct Tuya creds are configured locally — works even if PRIMARY phone is powered off!
+     * 2. Fallback to the ephemeral 120s-TTL `SDCP1:` photo uploaded by `PRIMARY` to the standalone relay.
+     * Decrypts locally inside Android Keystore, renders immediately on `DoorbellCallActivity`, and runs Face AI.
      */
     private suspend fun fetchEncryptedDoorbellPhotoFromRelay(
         appCtx: Context,
         cfg: ServerConfig,
+        creds: TuyaCredentials?,
         callId: String,
-        eventId: String
+        eventId: String,
+        eventTimestampMs: Long
     ) {
         try {
             var jpeg: ByteArray? = null
-            for (attempt in 0..3) {
-                if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) return
+            if (creds != null && creds.isConfigured() && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
+                TuyaAlarmSnapshotClient.init(appCtx)
                 jpeg = runCatching {
-                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
-                        context = appCtx,
-                        cfg = cfg,
-                        eventId = eventId,
-                        allowLatestFallback = true
-                    )
+                    TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
+                        creds = creds,
+                        alarmPayload = null,
+                        expectedEventTsMs = eventTimestampMs,
+                        preferDoorbellOnly = true,
+                        allowShadowLookup = true,
+                        allowCloudCaptureFallback = false,
+                        fastDoorbellTimeout = true,
+                        shadowMaxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS,
+                        allowLogLookup = true
+                    )?.jpegBytes
                 }.getOrNull()
-                if (jpeg != null) break
-                if (attempt < 3) delay(2_200L)
+            }
+            if (jpeg == null && cfg.fcmEnabled && cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+            ) {
+                for (attempt in 0..3) {
+                    if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) return
+                    jpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = eventId,
+                            allowLatestFallback = true
+                        )
+                    }.getOrNull()
+                    if (jpeg != null) break
+                    if (attempt < 3) delay(2_200L)
+                }
             }
             if (jpeg != null && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
                 val bmp = decodeBoundedPreviewBitmap(jpeg, MAX_PREVIEW_DIM_PX)
@@ -608,7 +649,9 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 preferDoorbellOnly = true,
                 allowShadowLookup = true,
                 allowCloudCaptureFallback = true,
-                fastDoorbellTimeout = true
+                fastDoorbellTimeout = true,
+                shadowMaxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS,
+                allowLogLookup = true
             )
             val stillRinging = (_state.value as? DoorbellCallState.Ringing)?.callId == callId
             if (instant != null && stillRinging) {

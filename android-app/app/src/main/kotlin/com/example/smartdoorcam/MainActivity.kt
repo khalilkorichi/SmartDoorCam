@@ -992,7 +992,7 @@ fun SmartDoorCamRoot(
                                     ctx = context,
                                     creds = creds,
                                     cfg = currentCfg,
-                                    lookbackHours = 12,
+                                    lookbackHours = 24,
                                     force = true
                                 )
                             } else 0
@@ -1013,7 +1013,7 @@ fun SmartDoorCamRoot(
                                         ctx = context,
                                         creds = creds,
                                         cfg = currentCfg,
-                                        lookbackHours = 12,
+                                        lookbackHours = 24,
                                         force = false
                                     )
                                 } else 0

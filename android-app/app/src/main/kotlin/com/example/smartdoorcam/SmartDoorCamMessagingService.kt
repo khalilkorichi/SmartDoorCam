@@ -137,8 +137,8 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                         // without direct background startActivity()!
                         DoorbellCallCoordinator.startSimulatedCall(appCtx, cfg, fromBackgroundService = true)
                     } else {
-                        val creds = if (caps.allowDoorbellBackgroundBurst && DoorRepository.usesDirectCloud(cfg)) {
-                            runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()
+                        val creds = if (DoorRepository.usesDirectCloud(cfg)) {
+                            runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
                         } else {
                             null
                         }
@@ -283,7 +283,8 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
             } else null
 
-            // Tier A: Direct Tuya hardware alarm snapshot (0.5s when movement-configs is authorized)
+            // Tier A: Direct Tuya hardware alarm snapshot (~0.45s via movement-configs, 0 WebRTC sessions!)
+            // Allow 120s shadow window + targeted v1 logs lookup so 1-min Cloudflare Cron wakes NEVER miss the exact photo!
             var resolvedJpeg: ByteArray? = if (creds != null) {
                 TuyaAlarmSnapshotClient.init(appCtx)
                 runCatching {
@@ -294,10 +295,23 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                         preferDoorbellOnly = false,
                         allowShadowLookup = true,
                         allowCloudCaptureFallback = false,
-                        fastDoorbellTimeout = true
+                        fastDoorbellTimeout = true,
+                        shadowMaxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS,
+                        allowLogLookup = true
                     )?.jpegBytes
                 }.getOrNull()
             } else null
+
+            // When PRIMARY resolved the exact hardware photo via Tier A (e.g. woken by 24/7 Cloudflare Cron),
+            // upload the E2EE SDCP1 photo to the relay so FAMILY_MEMBER phones without Tuya creds get it too!
+            if (resolvedJpeg != null && role == DeviceRole.PRIMARY && cfg.fcmEnabled) {
+                FcmFamilyKeyManager.uploadEncryptedRelayPhotoAsync(
+                    context = appCtx,
+                    cfg = cfg,
+                    eventId = eventId.ifBlank { "mot_$eventTimestampMs" },
+                    jpegBytes = resolvedJpeg
+                )
+            }
 
             // Tier B: Ephemeral E2EE SDCP1 photo from PRIMARY phone via standalone relay (zero WebRTC conflict!)
             if (resolvedJpeg == null && role != DeviceRole.PRIMARY && cfg.fcmEnabled) {

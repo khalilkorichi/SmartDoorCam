@@ -274,4 +274,100 @@ class AlarmReliabilityAndVisionAccuracyTest {
             )
         )
     }
+
+    @Test
+    fun shadowFreshnessSupportsCronWakeWindowWhileRejectingStaleOrExpiredSnapshots() {
+        val nowMs = 1_796_928_065_000L
+        val eventMs = 1_796_928_000_000L // 65s ago (typical 1-minute Cloudflare Cron jitter)
+        val validExpireSec = (nowMs / 1_000L) + 86_400L
+
+        // Default tight 45s window rejects 65s-old entry, whereas Cron 120s window accepts it cleanly
+        assertFalse(
+            TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(
+                itemTsMs = eventMs,
+                expectedEventTsMs = eventMs,
+                expireTsSec = validExpireSec,
+                nowMs = nowMs
+            )
+        )
+        assertTrue(
+            TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(
+                itemTsMs = eventMs,
+                expectedEventTsMs = eventMs,
+                expireTsSec = validExpireSec,
+                nowMs = nowMs,
+                maxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS
+            )
+        )
+        // Stale 5-minute-old photo MUST still be rejected even with Cron window
+        assertFalse(
+            TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(
+                itemTsMs = nowMs - 300_000L,
+                expectedEventTsMs = eventMs,
+                expireTsSec = validExpireSec,
+                nowMs = nowMs,
+                maxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS
+            )
+        )
+        // Expired S3 file MUST be rejected
+        assertFalse(
+            TuyaAlarmSnapshotProtocol.isFreshShadowCandidate(
+                itemTsMs = eventMs,
+                expectedEventTsMs = eventMs,
+                expireTsSec = (nowMs / 1_000L) - 5L,
+                nowMs = nowMs,
+                maxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS
+            )
+        )
+    }
+
+    @Test
+    fun photolessCloudLogMatcherPairsOneToOneByTypeAndSkipsExpiredOrDuplicateTargets() {
+        val nowSec = 1_796_930_000L
+        val validExp = nowSec + 86_400L
+        val expiredExp = nowSec - 100L
+
+        val motValidPayload = TuyaAlarmSnapshotProtocol.parseAlarmPayload(
+            b64Json("""{"v":"5.0","cmd":"ipc_motion","type":"image","alarm":true,"time":1796927785,"files":[["ty-eu-storage30","/abc/unify/1796927785.jpeg","1234567890abcdef","$validExp"]]}""")
+        )!!
+        val motExpiredPayload = TuyaAlarmSnapshotProtocol.parseAlarmPayload(
+            b64Json("""{"v":"5.0","cmd":"ipc_motion","type":"image","alarm":true,"time":1796914026,"files":[["ty-eu-storage30","/abc/unify/1796914026.jpeg","1234567890abcdef","$expiredExp"]]}""")
+        )!!
+        val dbValidPayload = TuyaAlarmSnapshotProtocol.parseAlarmPayload(
+            b64Json("""{"v":"5.0","cmd":"ipc_doorbell","type":"image","alarm":true,"time":1796920000,"files":[["ty-eu-storage30","/abc/unify/1796920000.jpeg","1234567890abcdef","$validExp"]]}""")
+        )!!
+
+        val cloud = listOf(
+            TuyaAlarmHistoryEntry(1_796_927_789_000L, isDoorbell = false, cmd = "ipc_motion", alarmPayload = motValidPayload),
+            TuyaAlarmHistoryEntry(1_796_914_026_000L, isDoorbell = false, cmd = "ipc_motion", alarmPayload = motExpiredPayload),
+            TuyaAlarmHistoryEntry(1_796_920_000_000L, isDoorbell = true, cmd = "ipc_doorbell", alarmPayload = dbValidPayload)
+        )
+
+        // Two duplicate photoless local motion events (7:36 & 7:37) + one expired motion + one doorbell + wrong-type near doorbell
+        val photoless = listOf(
+            "ev_737" to (1_796_927_835L to false),
+            "ev_736" to (1_796_927_790L to false),
+            "ev_expired" to (1_796_914_026L to false),
+            "ev_motion_at_db" to (1_796_920_002L to false),
+            "ev_db" to (1_796_920_005L to true)
+        )
+
+        val matched = TuyaAlarmSnapshotProtocol.matchPhotolessEventsToCloudLogs(
+            photolessLocalEvents = photoless,
+            cloudEntries = cloud,
+            nowSec = nowSec,
+            matchSlackSec = 90L,
+            maxMatches = 8
+        )
+        // Only ONE of (ev_737, ev_736) may consume the 7:36 cloud photo; ev_db gets db photo; expired & wrong-type skipped!
+        assertEquals(2, matched.size)
+        val byId = matched.toMap()
+        assertTrue(byId.containsKey("ev_db"))
+        assertEquals(1_796_920_000_000L, byId["ev_db"]?.eventTimeMs)
+        // Exact closest match ("ev_736", 1s away) wins over "ev_737" (46s away) and never duplicates!
+        assertTrue(byId.containsKey("ev_736"))
+        assertFalse(byId.containsKey("ev_737"))
+        assertFalse(byId.containsKey("ev_expired"))
+        assertFalse(byId.containsKey("ev_motion_at_db"))
+    }
 }

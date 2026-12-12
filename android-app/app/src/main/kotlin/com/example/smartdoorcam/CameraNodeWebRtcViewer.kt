@@ -629,11 +629,10 @@ class RoomTextureVideoView(context: Context) : TextureView(context), TextureView
         if (initialized) return
         initialized = true
         eglRenderer.init(sharedContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
+        // 0f disables EglRenderer center-cropping so 100% of the wide-angle camera FOV is always preserved!
+        eglRenderer.setLayoutAspectRatio(0f)
         if (isAvailable && surfaceTexture != null) {
             eglRenderer.createEglSurface(surfaceTexture)
-            if (width > 0 && height > 0) {
-                eglRenderer.setLayoutAspectRatio(width.toFloat() / height.toFloat())
-            }
         }
     }
 
@@ -657,15 +656,13 @@ class RoomTextureVideoView(context: Context) : TextureView(context), TextureView
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
         if (initialized) {
             eglRenderer.createEglSurface(surface)
-            if (w > 0 && h > 0) {
-                eglRenderer.setLayoutAspectRatio(w.toFloat() / h.toFloat())
-            }
+            eglRenderer.setLayoutAspectRatio(0f)
         }
     }
 
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
-        if (initialized && w > 0 && h > 0) {
-            eglRenderer.setLayoutAspectRatio(w.toFloat() / h.toFloat())
+        if (initialized) {
+            eglRenderer.setLayoutAspectRatio(0f)
         }
     }
 

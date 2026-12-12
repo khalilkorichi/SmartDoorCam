@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -478,28 +480,51 @@ private fun RoomCameraVideoSurface(
                 )
             }
     ) {
+        val density = LocalDensity.current
         val isQuarterTurn = (rotationDeg % 180) != 0
-        val baseFitScale = if (isQuarterTurn && boxSize.width > 0 && boxSize.height > 0) {
+        val rawAspect = if (viewerState.frameWidth > 0 && viewerState.frameHeight > 0) {
+            viewerState.frameWidth.toFloat() / viewerState.frameHeight.toFloat()
+        } else {
+            16f / 9f
+        }
+        // Compute exact unrotated TextureView dimensions matching rawAspect so EglRenderer (0f = zero crop!)
+        // renders 100% of the camera FOV without over-zooming in card OR cropping top/bottom in fullscreen!
+        val texModifier = if (boxSize.width > 0 && boxSize.height > 0) {
             val w = boxSize.width.toFloat()
             val h = boxSize.height.toFloat()
-            val frameW = if (viewerState.frameWidth > 0) viewerState.frameWidth.toFloat() else 16f
-            val frameH = if (viewerState.frameHeight > 0) viewerState.frameHeight.toFloat() else 9f
-            val frameAspect = frameW / frameH
-            val boxAspect = w / h
-            // Compute drawn unrotated image dimensions inside (w x h) under ASPECT_FIT:
-            val drawnW: Float
-            val drawnH: Float
-            if (frameAspect > boxAspect) {
-                drawnW = w
-                drawnH = w / frameAspect
+            val targetW: Float
+            val targetH: Float
+            if (isQuarterTurn) {
+                val rotAspect = 1f / rawAspect
+                val fitW: Float
+                val fitH: Float
+                if (rotAspect > w / h) {
+                    fitW = w
+                    fitH = w / rotAspect
+                } else {
+                    fitH = h
+                    fitW = h * rotAspect
+                }
+                // Before 90°/270° rotation, width & height are swapped
+                targetW = fitH
+                targetH = fitW
             } else {
-                drawnH = h
-                drawnW = h * frameAspect
+                if (rawAspect > w / h) {
+                    targetW = w
+                    targetH = w / rawAspect
+                } else {
+                    targetH = h
+                    targetW = h * rawAspect
+                }
             }
-            // After rotating 90°/270°, drawn dimensions become (drawnH x drawnW).
-            // Exact scale to fit cleanly inside (w x h) without shrinking into a narrow strip or clipping:
-            minOf(w / drawnH, h / drawnW).coerceIn(0.5f, 2.2f)
-        } else 1f
+            with(density) {
+                Modifier
+                    .align(Alignment.Center)
+                    .requiredSize(width = targetW.toDp(), height = targetH.toDp())
+            }
+        } else {
+            Modifier.fillMaxSize()
+        }
 
         AndroidView(
             factory = { c ->
@@ -511,16 +536,13 @@ private fun RoomCameraVideoSurface(
                     RoomCameraSessionManager.attachSink(r)
                 }
             },
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    rotationZ = animRotation
-                    val effectiveScale = animZoom * baseFitScale
-                    scaleX = effectiveScale
-                    scaleY = effectiveScale
-                    translationX = panOffset.x
-                    translationY = panOffset.y
-                }
+            modifier = texModifier.graphicsLayer {
+                rotationZ = animRotation
+                scaleX = animZoom
+                scaleY = animZoom
+                translationX = panOffset.x
+                translationY = panOffset.y
+            }
         )
 
         // Subtle visual grading overlay matching Door Camera presets

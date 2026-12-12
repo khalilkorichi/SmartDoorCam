@@ -51,11 +51,18 @@ data class ServerConfig(
     val pulsarInstantEnabled: Boolean = true,              // 1-2s Tuya Message Service (Pulsar WSS) instant doorbell push
     val doorbellFullScreenEnabled: Boolean = true,         // Full-screen incoming call UI over lockscreen + CallStyle banner
     val doorbellRingTimeoutSec: Int = DoorbellCallEngine.DEFAULT_TIMEOUT_SECONDS, // 35..45s ring auto-timeout
-    val deviceRole: String = DeviceRole.PRIMARY.wireValue, // "primary" | "family_member" | "home_server_client"
+    val deviceRole: String = DeviceRole.PRIMARY.wireValue, // "primary" | "family_member" | "home_server_client" | "camera_node"
     val fcmEnabled: Boolean = true,                        // Zero-Knowledge E2EE FCM high-priority wake channel
     val fcmRelayUrl: String = "",                          // Optional 24/7 lightweight relay URL (defaults to serverUrl)
     val cloudFaceSyncEnabled: Boolean = false,             // Zero-Knowledge E2EE Cloud Face Sync (PBKDF2+HKDF passphrase)
-    val cloudFaceSyncAutoPush: Boolean = true              // PRIMARY only: true = auto-sync on every face add/edit/delete; false = manual only
+    val cloudFaceSyncAutoPush: Boolean = true,             // PRIMARY only: true = auto-sync on every face add/edit/delete; false = manual only
+    val roomCameraName: String = "كاميرا الغرفة",           // Customizable neutral label for secondary Android Camera Node
+    val roomCameraMotionEnabled: Boolean = true,           // Local motion & intense-movement detector on Camera Node
+    val roomCameraAudioEnabled: Boolean = true,            // Continuous local loud-sound detector on Camera Node
+    val roomCameraMotionSensitivity: String = CameraNodeSensitivity.MEDIUM.wireValue,
+    val roomCameraAudioSensitivity: String = CameraNodeSensitivity.MEDIUM.wireValue,
+    val roomCameraFrontDefault: Boolean = false,           // Default lens on Camera Node (false = rear camera)
+    val roomCameraRotationDeg: Int = 0                     // Viewer rotation angle: 0 | 90 | 180 | 270
 ) {
     fun resolvedDeviceRole(): DeviceRole = DeviceRole.fromWire(deviceRole)
 
@@ -214,6 +221,13 @@ object AppPrefs {
     private const val KEY_FCM_RELAY_URL = "fcm_relay_url"
     private const val KEY_CLOUD_FACE_SYNC_ENABLED = "cloud_face_sync_enabled"
     private const val KEY_CLOUD_FACE_SYNC_AUTO_PUSH = "cloud_face_sync_auto_push"
+    private const val KEY_ROOM_CAM_NAME = "room_camera_name"
+    private const val KEY_ROOM_CAM_MOTION = "room_camera_motion_enabled"
+    private const val KEY_ROOM_CAM_AUDIO = "room_camera_audio_enabled"
+    private const val KEY_ROOM_CAM_MOTION_SENS = "room_camera_motion_sensitivity"
+    private const val KEY_ROOM_CAM_AUDIO_SENS = "room_camera_audio_sensitivity"
+    private const val KEY_ROOM_CAM_FRONT = "room_camera_front_default"
+    private const val KEY_ROOM_CAM_ROTATION = "room_camera_rotation_deg"
 
     private val prefsLock = Any()
 
@@ -272,7 +286,14 @@ object AppPrefs {
             fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
             fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: "",
             cloudFaceSyncEnabled = sp.getBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, false),
-            cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true)
+            cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true),
+            roomCameraName = sp.getString(KEY_ROOM_CAM_NAME, "كاميرا الغرفة")?.ifBlank { "كاميرا الغرفة" } ?: "كاميرا الغرفة",
+            roomCameraMotionEnabled = sp.getBoolean(KEY_ROOM_CAM_MOTION, true),
+            roomCameraAudioEnabled = sp.getBoolean(KEY_ROOM_CAM_AUDIO, true),
+            roomCameraMotionSensitivity = CameraNodeSensitivity.fromWire(sp.getString(KEY_ROOM_CAM_MOTION_SENS, "medium")).wireValue,
+            roomCameraAudioSensitivity = CameraNodeSensitivity.fromWire(sp.getString(KEY_ROOM_CAM_AUDIO_SENS, "medium")).wireValue,
+            roomCameraFrontDefault = sp.getBoolean(KEY_ROOM_CAM_FRONT, false),
+            roomCameraRotationDeg = ((sp.getInt(KEY_ROOM_CAM_ROTATION, 0) % 360) + 360) % 360
         )
     }
 
@@ -342,7 +363,14 @@ object AppPrefs {
                 fcmEnabled = sp.getBoolean(KEY_FCM_ENABLED, true),
                 fcmRelayUrl = sp.getString(KEY_FCM_RELAY_URL, "") ?: "",
                 cloudFaceSyncEnabled = sp.getBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, false),
-                cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true)
+                cloudFaceSyncAutoPush = sp.getBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, true),
+                roomCameraName = sp.getString(KEY_ROOM_CAM_NAME, "كاميرا الغرفة")?.ifBlank { "كاميرا الغرفة" } ?: "كاميرا الغرفة",
+                roomCameraMotionEnabled = sp.getBoolean(KEY_ROOM_CAM_MOTION, true),
+                roomCameraAudioEnabled = sp.getBoolean(KEY_ROOM_CAM_AUDIO, true),
+                roomCameraMotionSensitivity = CameraNodeSensitivity.fromWire(sp.getString(KEY_ROOM_CAM_MOTION_SENS, "medium")).wireValue,
+                roomCameraAudioSensitivity = CameraNodeSensitivity.fromWire(sp.getString(KEY_ROOM_CAM_AUDIO_SENS, "medium")).wireValue,
+                roomCameraFrontDefault = sp.getBoolean(KEY_ROOM_CAM_FRONT, false),
+                roomCameraRotationDeg = ((sp.getInt(KEY_ROOM_CAM_ROTATION, 0) % 360) + 360) % 360
             ).also { cachedConfig = it }
         }
     }
@@ -400,6 +428,13 @@ object AppPrefs {
                 .putString(KEY_FCM_RELAY_URL, cleanCfg.fcmRelayUrl)
                 .putBoolean(KEY_CLOUD_FACE_SYNC_ENABLED, cleanCfg.cloudFaceSyncEnabled)
                 .putBoolean(KEY_CLOUD_FACE_SYNC_AUTO_PUSH, cleanCfg.cloudFaceSyncAutoPush)
+                .putString(KEY_ROOM_CAM_NAME, cleanCfg.roomCameraName.trim().ifBlank { "كاميرا الغرفة" })
+                .putBoolean(KEY_ROOM_CAM_MOTION, cleanCfg.roomCameraMotionEnabled)
+                .putBoolean(KEY_ROOM_CAM_AUDIO, cleanCfg.roomCameraAudioEnabled)
+                .putString(KEY_ROOM_CAM_MOTION_SENS, CameraNodeSensitivity.fromWire(cleanCfg.roomCameraMotionSensitivity).wireValue)
+                .putString(KEY_ROOM_CAM_AUDIO_SENS, CameraNodeSensitivity.fromWire(cleanCfg.roomCameraAudioSensitivity).wireValue)
+                .putBoolean(KEY_ROOM_CAM_FRONT, cleanCfg.roomCameraFrontDefault)
+                .putInt(KEY_ROOM_CAM_ROTATION, ((cleanCfg.roomCameraRotationDeg % 360) + 360) % 360)
                 .apply()
         }
     }

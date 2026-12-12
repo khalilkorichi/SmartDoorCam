@@ -637,10 +637,15 @@ fun SmartDoorCamRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    var activePage by remember { mutableStateOf(AppPage.LIVE) }
-    val visitedPages = remember { mutableStateMapOf(AppPage.LIVE to true) }
-    val activePageProvider = remember { { activePage } }
     val pagerState = rememberPagerState(initialPage = AppPage.LIVE.ordinal) { AppPage.entries.size }
+    val restoredInitialPage = remember { AppPage.entries.getOrElse(pagerState.currentPage) { AppPage.LIVE } }
+    var activePage by remember { mutableStateOf(restoredInitialPage) }
+    val visitedPages = remember {
+        mutableStateMapOf(AppPage.LIVE to true).apply {
+            this[restoredInitialPage] = true
+        }
+    }
+    val activePageProvider = remember { { activePage } }
     var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
     val programmaticTargetProvider = remember { { programmaticTargetPage } }
     var lastLocalRefreshAtMs by remember { mutableStateOf(0L) }
@@ -674,6 +679,8 @@ fun SmartDoorCamRoot(
         if (pendingSessionPrompt != null) renderedSessionPrompt = pendingSessionPrompt
     }
     var isFullscreen by remember { mutableStateOf(false) }
+    var selectedCameraIsRoom by remember { mutableStateOf(false) }
+    var roomCameraFullscreen by remember { mutableStateOf(false) }
     var showControlsDrawer by remember { mutableStateOf(true) }
     var initialLocalLoaded by remember { mutableStateOf(false) }
     var initialHealthLoaded by remember { mutableStateOf(false) }
@@ -839,6 +846,7 @@ fun SmartDoorCamRoot(
     val backNavRefs = remember { RootBackNavRefs() }
     BackHandler(enabled = true) {
         when {
+            roomCameraFullscreen -> roomCameraFullscreen = false
             pendingSessionPrompt != null -> pendingSessionPrompt = null
             selectedProfileFaceIdState.value != null -> selectedProfileFaceIdState.value = null
             isFullscreen && showGradePanel -> showGradePanel = false
@@ -937,7 +945,10 @@ fun SmartDoorCamRoot(
         val facesDef = async { DoorRepository.getFaces(context, currentCfg) }
         val recsDef = async { DoorRepository.getRecordings(context, currentCfg) }
         val cfgDef = async { DoorRepository.getFullConfig(context, currentCfg) }
-        events = eventsDef.await()
+        val fetchedEvents = eventsDef.await()
+        if (isDirect || fetchedEvents.isNotEmpty() || health?.ok == true || !initialLocalLoaded) {
+            events = fetchedEvents
+        }
         faces = facesDef.await()
         recordings = recsDef.await()
         val fc = cfgDef.await()
@@ -1054,7 +1065,10 @@ fun SmartDoorCamRoot(
                     val facesDef = async { DoorRepository.getFaces(context, currentCfg) }
                     val recsDef = async { DoorRepository.getRecordings(context, currentCfg) }
                     val cfgDef = async { DoorRepository.getFullConfig(context, currentCfg) }
-                    events = eventsDef.await()
+                    val fetchedEvents = eventsDef.await()
+                    if (fetchedEvents.isNotEmpty() || !initialLocalLoaded) {
+                        events = fetchedEvents
+                    }
                     faces = facesDef.await()
                     recordings = recsDef.await()
                     val fc = cfgDef.await()
@@ -1303,9 +1317,10 @@ fun SmartDoorCamRoot(
 
     // Real landscape orientation toggle in fullscreen WITHOUT Activity recreation or camera reconnect!
     val hostActivity = context as? ComponentActivity
-    LaunchedEffect(isFullscreen, isLandscapeFullscreen) {
+    LaunchedEffect(isFullscreen, roomCameraFullscreen, isLandscapeFullscreen) {
         val act = hostActivity ?: return@LaunchedEffect
-        val targetOrientation = if (isFullscreen && isLandscapeFullscreen) {
+        val anyFs = isFullscreen || roomCameraFullscreen
+        val targetOrientation = if (anyFs && isLandscapeFullscreen) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1314,13 +1329,14 @@ fun SmartDoorCamRoot(
             act.requestedOrientation = targetOrientation
         }
         val ctrl = WindowInsetsControllerCompat(act.window, act.window.decorView)
-        if (isFullscreen && isLandscapeFullscreen) {
+        if (anyFs) {
             ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             ctrl.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             ctrl.show(WindowInsetsCompat.Type.systemBars())
         }
-        if (!isFullscreen) {
+        if (!anyFs) {
+            isLandscapeFullscreen = false
             resetFullscreenZoom(animate = true)
         }
     }
@@ -1823,6 +1839,9 @@ fun SmartDoorCamRoot(
                     if (!CameraRebootController.isRebootingNow() && latestKeepSessionAlive && cameraMountRequested) {
                         latestWebViewRef?.evaluateJavascript("window.__ensurePlaying && window.__ensurePlaying();", null)
                     }
+                    if (runtimeReady && (activePage != AppPage.LIVE || events.isEmpty())) {
+                        scope.launch { refreshLocalOnly(force = events.isEmpty()) }
+                    }
                 }
                 else -> {}
             }
@@ -1854,7 +1873,8 @@ fun SmartDoorCamRoot(
                     )
                 }
             }
-            val hasLiveSlot = livePageOnScreen && videoSlotRect != null && canStartPlayer
+            val hasLiveSlot = livePageOnScreen && videoSlotRect != null && canStartPlayer &&
+                !selectedCameraIsRoom && serverCfg.resolvedDeviceRole() != DeviceRole.CAMERA_NODE
             if (hasLiveSlot) {
                 val r = videoSlotRect!!
                 val relX = (r.left - rootOrigin.x).roundToInt()
@@ -2837,6 +2857,7 @@ fun SmartDoorCamRoot(
             ) {
                     // Contextual unified top header isolated in narrow TopHeaderHost so pagerState.currentPage,
                     // FaceSyncManager.status, and AppUpdateDownloader.state NEVER recompose SmartDoorCamRoot!
+                    if (!roomCameraFullscreen) {
                     TopHeaderHost(
                         pagerState = pagerState,
                         activePageProvider = activePageProvider,
@@ -2856,7 +2877,12 @@ fun SmartDoorCamRoot(
                         isTerminatingSession = terminatingSession,
                         headerRefreshRunning = headerRefreshRunning,
                         onTerminateSession = {
-                            val wasActive = isCameraSessionActive || cameraMountRequested || TuyaWebRtcMqttManager.hasActiveSession()
+                            val roomWasActive = RoomCameraSessionManager.isStreamActive()
+                            if (roomWasActive) {
+                                roomCameraFullscreen = false
+                                RoomCameraSessionManager.stopStream()
+                            }
+                            val wasActive = roomWasActive || isCameraSessionActive || cameraMountRequested || TuyaWebRtcMqttManager.hasActiveSession()
                             terminateSessionImmediately {
                                 toast(
                                     if (wasActive) "تم إنهاء جلسة الكاميرا وتحرير الاتصال بأمان"
@@ -2886,6 +2912,7 @@ fun SmartDoorCamRoot(
                             }
                         }
                     )
+                    } // end if (!roomCameraFullscreen)
 
                     // Main Content Area + Native Android HorizontalPager (ZERO overscroll white edge, ZERO offscreen FBO lag!)
                     Box(
@@ -2979,6 +3006,20 @@ fun SmartDoorCamRoot(
                                 ) {
                                 when (page) {
                                     AppPage.LIVE -> {
+                                if (serverCfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(top = pageTopClearance, bottom = pageBottomClearance)
+                                    ) {
+                                        CameraNodeDashboardScreen(
+                                            cfg = serverCfg,
+                                            onUpdateConfig = onUpdateConfig,
+                                            onOpenSettings = { requestNavigateToPage(AppPage.SETTINGS, settingsTab = SettingsTab.CLOUD) },
+                                            onToast = ::toast
+                                        )
+                                    }
+                                } else {
                                 val executeActualOpen = {
                                     val lockCfg = AppLockManager.settings.value
                                     if (lockCfg.enabled && lockCfg.requireAuthForDoorOpen) {
@@ -3044,9 +3085,74 @@ fun SmartDoorCamRoot(
                                         }
                                     }
 
+                                    // Multi-camera concentric pill switcher (Door Camera <-> Room Camera Node)
+                                    if (serverCfg.fcmEnabled) {
+                                        Surface(
+                                            shape = RoundedCornerShape(18.dp),
+                                            color = p.surface,
+                                            border = BorderStroke(1.dp, p.border),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(8.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Surface(
+                                                    onClick = { selectedCameraIsRoom = false },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (!selectedCameraIsRoom) p.activePill else Color.Transparent,
+                                                    modifier = Modifier.weight(1f).height(36.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = "كاميرا الباب",
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (!selectedCameraIsRoom) p.activePillText else p.textMuted
+                                                        )
+                                                    }
+                                                }
+                                                Surface(
+                                                    onClick = { selectedCameraIsRoom = true },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (selectedCameraIsRoom) p.activePill else Color.Transparent,
+                                                    modifier = Modifier.weight(1f).height(36.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = serverCfg.roomCameraName.ifBlank { "كاميرا الغرفة" },
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (selectedCameraIsRoom) p.activePillText else p.textMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (selectedCameraIsRoom && !roomCameraFullscreen) {
+                                        RoomCameraViewerCard(
+                                            cfg = serverCfg,
+                                            rotationDeg = serverCfg.roomCameraRotationDeg,
+                                            onRotateCamera = {
+                                                val nextRot = (serverCfg.roomCameraRotationDeg + 90) % 360
+                                                onUpdateConfig(serverCfg.copy(roomCameraRotationDeg = nextRot))
+                                            },
+                                            onEnterFullscreen = { roomCameraFullscreen = true },
+                                            onToast = ::toast,
+                                            onSavedMedia = { scope.launch { refreshLocalOnly(force = true) } }
+                                        )
+                                    }
+
                                     // ==================== UNIFIED HERO CAMERA CARD ====================
                                     // Contains: 1) Transparent Video Stage over permanent root WebView + HUD,
                                     // 2) Integrated Connection Source Switcher, 3) Collapsible 5-Control Drawer!
+                                    if (!selectedCameraIsRoom) {
                                     Box(modifier = Modifier.fillMaxWidth()) {
                                         Box(
                                             modifier = Modifier
@@ -4344,7 +4450,9 @@ fun SmartDoorCamRoot(
                                             }
                                         }
                                     }
+                                    } // end if (!selectedCameraIsRoom)
                                 }
+                                } // end else (non-CAMERA_NODE)
                             }
 
                             AppPage.EVENTS -> EventsPage(
@@ -4532,7 +4640,7 @@ fun SmartDoorCamRoot(
                         val isImeVisible by remember(imeInsets, density) {
                             derivedStateOf { imeInsets.getBottom(density) > 0 }
                         }
-                        if (navOnTop || !isImeVisible) {
+                        if (!roomCameraFullscreen && (navOnTop || !isImeVisible)) {
                         FloatingDockHost(
                             pagerState = pagerState,
                             activePageProvider = activePageProvider,
@@ -4804,6 +4912,25 @@ fun SmartDoorCamRoot(
                         )
                     }
                 }
+            }
+
+            if (roomCameraFullscreen) {
+                RoomCameraFullscreenOverlay(
+                    cfg = serverCfg,
+                    rotationDeg = serverCfg.roomCameraRotationDeg,
+                    isLandscapeFullscreen = isLandscapeFullscreen,
+                    onToggleLandscape = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                    onRotateCamera = {
+                        val nextRot = (serverCfg.roomCameraRotationDeg + 90) % 360
+                        onUpdateConfig(serverCfg.copy(roomCameraRotationDeg = nextRot))
+                    },
+                    onExitFullscreen = {
+                        isLandscapeFullscreen = false
+                        roomCameraFullscreen = false
+                    },
+                    onToast = ::toast,
+                    onSavedMedia = { scope.launch { refreshLocalOnly(force = true) } }
+                )
             }
         }
     }
@@ -5082,7 +5209,7 @@ private fun LazyKeepAlivePageHost(
     bgColor: Color,
     content: @Composable () -> Unit
 ) {
-    val mounted by remember(page) { derivedStateOf { visitedPages[page] == true } }
+    val mounted by remember(page) { derivedStateOf { visitedPages[page] == true || activePageProvider() == page } }
     if (!mounted) {
         Box(modifier = Modifier.fillMaxSize().background(bgColor))
     } else {

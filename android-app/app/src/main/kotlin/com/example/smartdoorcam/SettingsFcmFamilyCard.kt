@@ -171,36 +171,54 @@ internal fun SettingsFcmFamilyCard(
                 shadowElevation = 0.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    DeviceRoleOption(
-                        role = DeviceRole.PRIMARY,
-                        label = "هاتف رئيسي",
-                        icon = AppIcons.ShieldCheck,
-                        selected = deviceRole == DeviceRole.PRIMARY,
-                        onClick = { onSelectDeviceRole(DeviceRole.PRIMARY) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    DeviceRoleOption(
-                        role = DeviceRole.FAMILY_MEMBER,
-                        label = "فرد عائلة",
-                        icon = AppIcons.Bell,
-                        selected = deviceRole == DeviceRole.FAMILY_MEMBER,
-                        onClick = { onSelectDeviceRole(DeviceRole.FAMILY_MEMBER) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    DeviceRoleOption(
-                        role = DeviceRole.HOME_SERVER_CLIENT,
-                        label = "خادم المنزل",
-                        icon = AppIcons.Monitor,
-                        selected = deviceRole == DeviceRole.HOME_SERVER_CLIENT,
-                        onClick = { onSelectDeviceRole(DeviceRole.HOME_SERVER_CLIENT) },
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DeviceRoleOption(
+                            role = DeviceRole.PRIMARY,
+                            label = "هاتف رئيسي",
+                            icon = AppIcons.ShieldCheck,
+                            selected = deviceRole == DeviceRole.PRIMARY,
+                            onClick = { onSelectDeviceRole(DeviceRole.PRIMARY) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        DeviceRoleOption(
+                            role = DeviceRole.FAMILY_MEMBER,
+                            label = "فرد عائلة",
+                            icon = AppIcons.Bell,
+                            selected = deviceRole == DeviceRole.FAMILY_MEMBER,
+                            onClick = { onSelectDeviceRole(DeviceRole.FAMILY_MEMBER) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DeviceRoleOption(
+                            role = DeviceRole.HOME_SERVER_CLIENT,
+                            label = "خادم المنزل",
+                            icon = AppIcons.Monitor,
+                            selected = deviceRole == DeviceRole.HOME_SERVER_CLIENT,
+                            onClick = { onSelectDeviceRole(DeviceRole.HOME_SERVER_CLIENT) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        DeviceRoleOption(
+                            role = DeviceRole.CAMERA_NODE,
+                            label = "جهاز كاميرا",
+                            icon = AppIcons.Video,
+                            selected = deviceRole == DeviceRole.CAMERA_NODE,
+                            onClick = { onSelectDeviceRole(DeviceRole.CAMERA_NODE) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
             val roleFadeSpec = AppMotion.fastEffects<Float>()
@@ -216,6 +234,7 @@ internal fun SettingsFcmFamilyCard(
                         DeviceRole.PRIMARY -> "يتولى الاتصال المباشر بالكاميرا والفحص الذكي الخلفي."
                         DeviceRole.FAMILY_MEMBER -> "يستقبل الرنين والإشعارات المشفّرة فوراً دون سحب جلسة الكاميرا."
                         DeviceRole.HOME_SERVER_CLIENT -> "يتصل عبر خادم المنزل لمزامنة فورية وبدون تعارض مع الكاميرا."
+                        DeviceRole.CAMERA_NODE -> "يحوّل هذا الهاتف إلى كاميرا مراقبة دائمة بالصوت والحركة مع بث مشفّر عند الطلب."
                     },
                     fontSize = 11.5.sp,
                     color = p.textMuted,

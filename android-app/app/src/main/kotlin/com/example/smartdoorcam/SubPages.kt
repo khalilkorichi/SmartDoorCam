@@ -2325,7 +2325,11 @@ fun EventsPage(
     LaunchedEffect(categoryFilter) {
         if (categoryFilter != "face_known") knownRoleFilter = "الكل"
     }
-    LaunchedEffect(events, categoryFilter, knownRoleFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
+    LaunchedEffect(events, loadingState.initialLocalLoaded, categoryFilter, knownRoleFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, filterTimeKey) {
+        if (events.isEmpty() && !loadingState.initialLocalLoaded) {
+            eventsIsFiltering = false
+            return@LaunchedEffect
+        }
         val nextKey = "$categoryFilter|$knownRoleFilter|$dateRange|$selectedDayKey|$timeOfDay|$debouncedQuery|$sortMode|$filterTimeKey"
         val curSig = TabViewSnapshotCache.eventsSignature(events)
         if (TabViewSnapshotCache.eventsSig == curSig &&
@@ -2341,27 +2345,31 @@ fun EventsPage(
         if (eventsFilterReady && eventsLastFilterKey != nextKey && events.size > 24) {
             eventsIsFiltering = true
         }
-        val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
-        val filtered = withContext(Dispatchers.Default) {
-            val base = EventsEngine.filterAndSort(
-                events, categoryFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, snapNow
-            )
-            if (categoryFilter == "face_known" && knownRoleFilter != "الكل") {
-                base.filter { FaceRoles.extractRoleFromKnownEvent(it) == knownRoleFilter }
-            } else {
-                base
+        try {
+            val snapNow = if (filterTimeKey == 0L) nowEpochSec else filterTimeKey
+            val filtered = withContext(Dispatchers.Default) {
+                val base = EventsEngine.filterAndSort(
+                    events, categoryFilter, dateRange, selectedDayKey, timeOfDay, debouncedQuery, sortMode, snapNow
+                )
+                if (categoryFilter == "face_known" && knownRoleFilter != "الكل") {
+                    base.filter { FaceRoles.extractRoleFromKnownEvent(it) == knownRoleFilter }
+                } else {
+                    base
+                }
             }
+            filteredEvents = filtered
+            eventsLastFilterKey = nextKey
+            eventsFilterReady = true
+        } finally {
+            eventsIsFiltering = false
         }
-        filteredEvents = filtered
-        eventsLastFilterKey = nextKey
-        eventsIsFiltering = false
-        eventsFilterReady = true
     }
 
     // 2) Fast O(k) Off-thread Pagination + Day Grouping slice when visibleLimit or groupByDay changes
     var eventsViewState by remember { mutableStateOf(initialEventsView) }
-    LaunchedEffect(filteredEvents, visibleLimit, groupByDay, eventsFilterReady) {
+    LaunchedEffect(events, filteredEvents, visibleLimit, groupByDay, eventsFilterReady, eventsLastFilterKey, todayDayKey, loadingState.initialLocalLoaded) {
         if (!eventsFilterReady) return@LaunchedEffect
+        if (events.isEmpty() && !loadingState.initialLocalLoaded) return@LaunchedEffect
         val curSig = TabViewSnapshotCache.eventsSignature(events)
         if (groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE &&
             TabViewSnapshotCache.eventsSig == curSig &&
@@ -2389,7 +2397,7 @@ fun EventsPage(
                 dayItemIds = idsByDay
             )
         }
-        if (groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE) {
+        if (loadingState.initialLocalLoaded && groupByDay && visibleLimit == EventsEngine.DEFAULT_PAGE_SIZE) {
             TabViewSnapshotCache.eventsSig = curSig
             TabViewSnapshotCache.eventsFilterKey = eventsLastFilterKey
             TabViewSnapshotCache.eventsView = computed
@@ -2545,7 +2553,8 @@ fun EventsPage(
                 .padding(start = 14.dp, end = 14.dp, top = (topPad - 2.dp).coerceAtLeast(4.dp)),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            val showEventsSkeleton = !eventsViewState.ready || eventsIsFiltering || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && events.isEmpty())
+            val hasPendingTimelineSync = filteredEvents.isNotEmpty() && timelineEntries.isEmpty()
+            val showEventsSkeleton = !eventsViewState.ready || eventsIsFiltering || hasPendingTimelineSync || ((!loadingState.initialLocalLoaded || loadingState.isManualRefreshing) && events.isEmpty())
 
             // Busy progress banner (batch export / share / delete — RTL shimmer sweep, zero spinner)
             if (busyActionText != null) {
@@ -4260,77 +4269,111 @@ private fun EventRowCard(
                         )
                     }
 
-                    // Compact bottom row: relative time (+ icon-only edit / unknown actions only when no identity row above)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (!hasIdentityChip && !knownRoleTag.isNullOrBlank()) {
-                            FaceRoleBadge(role = knownRoleTag)
-                        }
-                        Text(
-                            text = relAr,
-                            fontSize = 10.5.sp,
-                            color = p.textSubtle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (!selectionMode && onCorrectPerson != null && !correctMergedIntoIdentityRow) {
-                            CompactCorrectPersonIconButton(
-                                onClick = onCorrectPerson,
-                                buttonSize = 28.dp
+                    // Compact bottom row: relative time (+ icon-only edit / unknown actions)
+                    val hasUnknownActionPills = !selectionMode && (onPromoteUnknown != null || onMergeUnknown != null)
+                    if (hasUnknownActionPills) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!hasIdentityChip && !knownRoleTag.isNullOrBlank()) {
+                                FaceRoleBadge(role = knownRoleTag)
+                            }
+                            Text(
+                                text = relAr,
+                                fontSize = 10.5.sp,
+                                color = p.textSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (!selectionMode && onPromoteUnknown != null) {
-                            Surface(
-                                onClick = onPromoteUnknown,
-                                shape = RoundedCornerShape(999.dp),
-                                color = p.accentEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f),
-                                border = BorderStroke(0.85.dp, p.accentEmerald.copy(alpha = 0.40f)),
-                                shadowElevation = 0.dp,
-                                modifier = Modifier.heightIn(min = 28.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (onCorrectPerson != null && !correctMergedIntoIdentityRow) {
+                                CompactCorrectPersonIconButton(
+                                    onClick = onCorrectPerson,
+                                    buttonSize = 28.dp
+                                )
+                            }
+                            if (onPromoteUnknown != null) {
+                                Surface(
+                                    onClick = onPromoteUnknown,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = p.accentEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                    border = BorderStroke(0.85.dp, p.accentEmerald.copy(alpha = 0.40f)),
+                                    shadowElevation = 0.dp,
+                                    modifier = Modifier.heightIn(min = 28.dp)
                                 ) {
-                                    Icon(AppIcons.Plus, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(11.dp))
-                                    Text(
-                                        text = "شخص جديد",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = p.accentEmerald,
-                                        maxLines = 1
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(AppIcons.Plus, contentDescription = null, tint = p.accentEmerald, modifier = Modifier.size(11.dp))
+                                        Text(
+                                            text = "شخص جديد",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.accentEmerald,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            if (onMergeUnknown != null) {
+                                Surface(
+                                    onClick = onMergeUnknown,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                    border = BorderStroke(0.85.dp, p.accentBlue.copy(alpha = 0.40f)),
+                                    shadowElevation = 0.dp,
+                                    modifier = Modifier.heightIn(min = 28.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(11.dp))
+                                        Text(
+                                            text = "دمج",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.accentBlue,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
-                        if (!selectionMode && onMergeUnknown != null) {
-                            Surface(
-                                onClick = onMergeUnknown,
-                                shape = RoundedCornerShape(999.dp),
-                                color = p.accentBlue.copy(alpha = if (p.isDark) 0.16f else 0.10f),
-                                border = BorderStroke(0.85.dp, p.accentBlue.copy(alpha = 0.40f)),
-                                shadowElevation = 0.dp,
-                                modifier = Modifier.heightIn(min = 28.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(AppIcons.FaceScan, contentDescription = null, tint = p.accentBlue, modifier = Modifier.size(11.dp))
-                                    Text(
-                                        text = "دمج",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = p.accentBlue,
-                                        maxLines = 1
-                                    )
-                                }
+                    } else {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!hasIdentityChip && !knownRoleTag.isNullOrBlank()) {
+                                FaceRoleBadge(role = knownRoleTag)
+                            }
+                            Text(
+                                text = relAr,
+                                fontSize = 10.5.sp,
+                                color = p.textSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!selectionMode && onCorrectPerson != null && !correctMergedIntoIdentityRow) {
+                                CompactCorrectPersonIconButton(
+                                    onClick = onCorrectPerson,
+                                    buttonSize = 28.dp
+                                )
                             }
                         }
                     }

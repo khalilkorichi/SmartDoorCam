@@ -20,6 +20,7 @@ export const PROTOCOL_VERSION = 1;
 export const WIRE_PREFIX = "SDCM1:";
 export const PHOTO_WIRE_PREFIX = "SDCP1:";
 export const FACES_WIRE_PREFIX = "SDCFS1:";
+export const SIG_WIRE_PREFIX = "SDCSIG1:";
 export const WAKE_AAD_STR = "SDCM1:wake:v1";
 export const IV_BYTES_LEN = 12;
 export const KEY_BYTES_LEN = 32;
@@ -27,8 +28,11 @@ export const TAG_BYTES_LEN = 16;
 export const MAX_WIRE_BYTES = 2048;
 export const MAX_PHOTO_WIRE_BYTES = 144 * 1024;
 export const MAX_FACES_WIRE_BYTES = 6 * 1024 * 1024;
+export const MAX_SIG_WIRE_BYTES = 24 * 1024;
 export const PHOTO_TTL_SEC = 120;
-export const MAX_REGISTERED_DEVICES = 4;
+export const SIG_TTL_SEC = 90;
+export const CAM_STATUS_TTL_SEC = 180;
+export const MAX_REGISTERED_DEVICES = 6;
 
 const KV_DEVICE_PREFIX = "fcm_dev_v1:";
 const KV_SEALED_FAMILY_KEY = "fcm_family_key_sealed_v1";
@@ -37,12 +41,15 @@ const KV_PHOTO_PREFIX = "fcm_photo_v1:";
 const KV_PHOTO_LATEST_KEY = "fcm_photo_latest_v1";
 const KV_FACES_VAULT_KEY = "fcm_faces_vault_v1";
 const KV_FACES_META_KEY = "fcm_faces_meta_v1";
+const KV_CAM_SIG_PREFIX = "cam_sig_v1:";
+const KV_CAM_SIG_PENDING_KEY = "cam_sig_pending_v1";
+const KV_CAM_STATUS_KEY = "cam_status_v1";
 const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const SAFE_SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_RATE_BUCKETS = 1024;
 
-const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert", "sync_faces"]);
-const ALLOWED_WAKE_SOURCES = new Set(["relay", "home_server", "test", "fcm"]);
+const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert", "sync_faces", "cam_stream", "cam_alert", "cam_reset"]);
+const ALLOWED_WAKE_SOURCES = new Set(["relay", "home_server", "test", "fcm", "camnode"]);
 const ALLOWED_WAKE_REQUEST_KEYS = new Set(["sdcm", "exclude_token"]);
 const ALLOWED_TUYA_ENDPOINTS = new Set([
   "https://openapi.tuyaeu.com",
@@ -1528,6 +1535,127 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     } finally {
       key32.fill(0);
     }
+  }
+
+  // ==================== ZERO-KNOWLEDGE CAMERA NODE E2EE SIGNALING (SDCSIG1:) ====================
+  const validateOpaqueSdcSig = (wire) => {
+    if (typeof wire !== "string") return false;
+    const trimmed = wire.trim();
+    if (!trimmed.startsWith(SIG_WIRE_PREFIX)) return false;
+    if (textEncoder.encode(trimmed).length > MAX_SIG_WIRE_BYTES) return false;
+    const decoded = base64ToBytes(trimmed.slice(SIG_WIRE_PREFIX.length));
+    return !!(decoded && decoded.length >= IV_BYTES_LEN + 1 + TAG_BYTES_LEN);
+  };
+
+  if (method === "POST" && path === "/api/camnode/signal") {
+    if (!checkRateLimit(clientIp, "camnode_sig_post", 120, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    const bodyRes = await readJsonBodyBounded(request, MAX_SIG_WIRE_BYTES + 1024);
+    if (!bodyRes.ok) {
+      return jsonResponse(bodyRes.status, { ok: false, error: bodyRes.error });
+    }
+    const sid = sanitizeShortToken(bodyRes.data?.session_id, 48);
+    const fromRole = bodyRes.data?.from === "camera" ? "camera" : bodyRes.data?.from === "viewer" ? "viewer" : "";
+    const seq = Number.isInteger(bodyRes.data?.seq) && bodyRes.data.seq >= 0 && bodyRes.data.seq <= 1000 ? bodyRes.data.seq : -1;
+    const sdcsig = typeof bodyRes.data?.sdcsig === "string" ? bodyRes.data.sdcsig.trim() : "";
+    if (!sid || !fromRole || seq < 0 || !validateOpaqueSdcSig(sdcsig)) {
+      return jsonResponse(400, { ok: false, error: "حمولة إشارة غير صالحة" });
+    }
+    const key = `${KV_CAM_SIG_PREFIX}${sid}:${fromRole}:${String(seq).padStart(4, "0")}`;
+    await env.FCM_KV.put(key, sdcsig, { expirationTtl: SIG_TTL_SEC });
+    if (fromRole === "viewer" && seq === 0) {
+      await env.FCM_KV.put(
+        KV_CAM_SIG_PENDING_KEY,
+        JSON.stringify({ session_id: sid, ts: Date.now() }),
+        { expirationTtl: SIG_TTL_SEC }
+      );
+    }
+    return jsonResponse(200, { ok: true, session_id: sid, from: fromRole, seq });
+  }
+
+  if (method === "GET" && path === "/api/camnode/signal") {
+    if (!checkRateLimit(clientIp, "camnode_sig_get", 240, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    const mode = url.searchParams.get("mode") || "";
+    if (mode === "pending") {
+      const rawPending = await env.FCM_KV.get(KV_CAM_SIG_PENDING_KEY);
+      if (!rawPending) return jsonResponse(200, { ok: true, pending: null });
+      try {
+        return jsonResponse(200, { ok: true, pending: JSON.parse(rawPending) });
+      } catch {
+        return jsonResponse(200, { ok: true, pending: null });
+      }
+    }
+    const sid = sanitizeShortToken(url.searchParams.get("session_id") || "", 48);
+    const fromRole = url.searchParams.get("from") === "camera" ? "camera" : url.searchParams.get("from") === "viewer" ? "viewer" : "";
+    const sinceSeq = Math.max(-1, Math.min(1000, parseInt(url.searchParams.get("since_seq") || "-1", 10) || -1));
+    if (!sid || !fromRole) {
+      return jsonResponse(400, { ok: false, error: "معرّف الجلسة مطلوب" });
+    }
+    const prefix = `${KV_CAM_SIG_PREFIX}${sid}:${fromRole}:`;
+    // Direct parallel KV.get(sinceSeq+1 .. sinceSeq+20) avoids Cloudflare KV.list() eventual-consistency lag!
+    const startSeq = sinceSeq + 1;
+    const probeSeqs = [];
+    for (let s = startSeq; s < startSeq + 20 && s <= 1000; s++) {
+      probeSeqs.push(s);
+    }
+    const vals = await Promise.all(
+      probeSeqs.map((s) => env.FCM_KV.get(`${prefix}${String(s).padStart(4, "0")}`))
+    );
+    const items = [];
+    for (let i = 0; i < probeSeqs.length; i++) {
+      if (vals[i]) items.push({ seq: probeSeqs[i], sdcsig: vals[i] });
+    }
+    return jsonResponse(200, { ok: true, session_id: sid, from: fromRole, items });
+  }
+
+  if (method === "POST" && path === "/api/camnode/status") {
+    if (!checkRateLimit(clientIp, "camnode_status_post", 60, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    const bodyRes = await readJsonBodyBounded(request, 8192);
+    if (!bodyRes.ok) {
+      return jsonResponse(bodyRes.status, { ok: false, error: bodyRes.error });
+    }
+    const sdcsig = typeof bodyRes.data?.sdcsig === "string" ? bodyRes.data.sdcsig.trim() : "";
+    if (!validateOpaqueSdcSig(sdcsig)) {
+      return jsonResponse(400, { ok: false, error: "حالة غير صالحة" });
+    }
+    await env.FCM_KV.put(
+      KV_CAM_STATUS_KEY,
+      JSON.stringify({ sdcsig, updated_at: Date.now() }),
+      { expirationTtl: CAM_STATUS_TTL_SEC }
+    );
+    return jsonResponse(200, { ok: true, updated_at: Date.now() });
+  }
+
+  if (method === "GET" && path === "/api/camnode/status") {
+    if (!checkRateLimit(clientIp, "camnode_status_get", 120, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    const raw = await env.FCM_KV.get(KV_CAM_STATUS_KEY);
+    if (!raw) return jsonResponse(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });
+    try {
+      const parsed = JSON.parse(raw);
+      return jsonResponse(200, {
+        ok: true,
+        online: true,
+        sdcsig: parsed.sdcsig || null,
+        updated_at: Number(parsed.updated_at || 0),
+      });
+    } catch {
+      return jsonResponse(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });
+    }
+  }
+
+  if (method === "POST" && path === "/api/camnode/reset") {
+    if (!checkRateLimit(clientIp, "camnode_reset", 20, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    await env.FCM_KV.delete(KV_CAM_SIG_PENDING_KEY);
+    return jsonResponse(200, { ok: true, reset: true, ts: Date.now() });
   }
 
   return jsonResponse(404, { ok: false, error: "المسار غير موجود" });

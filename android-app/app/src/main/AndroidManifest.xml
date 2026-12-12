@@ -3,11 +3,14 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -149,6 +152,12 @@
             android:name=".AlertMonitorService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 24/7 Screen-Off Camera Node Service (Motion + Audio + On-Demand WebRTC Publisher) -->
+        <service
+            android:name=".CameraNodeService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone|dataSync" />
 
         <!-- Non-exported Zero-Knowledge E2EE FCM Wake Receiver (Data-Only SDCM1:) -->
         <service

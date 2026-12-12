@@ -14,12 +14,14 @@ import javax.crypto.spec.SecretKeySpec
 enum class DeviceRole(val wireValue: String, val labelAr: String) {
     PRIMARY("primary", "هاتف رئيسي"),
     FAMILY_MEMBER("family_member", "فرد عائلة"),
-    HOME_SERVER_CLIENT("home_server_client", "خادم المنزل");
+    HOME_SERVER_CLIENT("home_server_client", "خادم المنزل"),
+    CAMERA_NODE("camera_node", "جهاز كاميرا");
 
     companion object {
         fun fromWire(raw: String?): DeviceRole = when (raw?.trim()?.lowercase(Locale.US)) {
             "family_member", "family" -> FAMILY_MEMBER
             "home_server_client", "home_server", "server_client" -> HOME_SERVER_CLIENT
+            "camera_node", "camera", "cam_node" -> CAMERA_NODE
             else -> PRIMARY
         }
     }
@@ -31,7 +33,10 @@ enum class FcmWakeEventKind(val wireValue: String) {
     MOTION("motion"),
     DOOR("door"),
     ALERT("alert"),
-    SYNC_FACES("sync_faces");
+    SYNC_FACES("sync_faces"),
+    CAM_STREAM("cam_stream"),
+    CAM_ALERT("cam_alert"),
+    CAM_RESET("cam_reset");
 
     companion object {
         fun fromWire(raw: String?): FcmWakeEventKind? = when (raw?.trim()?.lowercase(Locale.US)) {
@@ -40,6 +45,9 @@ enum class FcmWakeEventKind(val wireValue: String) {
             "door" -> DOOR
             "alert" -> ALERT
             "sync_faces" -> SYNC_FACES
+            "cam_stream" -> CAM_STREAM
+            "cam_alert" -> CAM_ALERT
+            "cam_reset" -> CAM_RESET
             else -> null
         }
     }
@@ -155,7 +163,7 @@ object FcmPrivacyEngine {
         "title", "details", "body", "avatar", "embedding",
         "notification", "pic", "thumbnail", "img"
     )
-    private val ALLOWED_SOURCES = setOf("relay", "home_server", "test")
+    private val ALLOWED_SOURCES = setOf("relay", "home_server", "test", "camnode")
     private val SAFE_EVENT_ID_RE = Regex("^[A-Za-z0-9_.:-]{1,96}$")
     private val SAFE_PHOTO_ID_RE = Regex("^[A-Za-z0-9._-]{4,64}$")
     private val rng = SecureRandom()
@@ -748,6 +756,18 @@ object MultiDeviceRolePolicy {
                 allowLanSse = true,
                 fetchVisitorFromHomeServer = true,
                 allowManualLiveAndDoor = true
+            )
+
+            DeviceRole.CAMERA_NODE -> DeviceRoleCapabilities(
+                role = DeviceRole.CAMERA_NODE,
+                allowTuyaPulsar = false,
+                allowBackgroundHeadlessBurst = false,
+                allowDoorbellBackgroundBurst = false,
+                allowFallbackCloudPoll = false,
+                allowFcmWake = fcmEnabled, // Receives cam_stream wake signals on demand!
+                allowLanSse = false,
+                fetchVisitorFromHomeServer = false,
+                allowManualLiveAndDoor = false
             )
         }
     }

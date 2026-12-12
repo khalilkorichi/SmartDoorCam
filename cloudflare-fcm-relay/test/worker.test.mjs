@@ -112,14 +112,16 @@ test("KV family key sealing trims CRLF token differences and rejects tampered bl
   assert.equal(await unsealFamilyKeyFromKv(sealed, "wrong-token-0123456789abcdef"), null);
 });
 
-test("Device cap of 4 evicts oldest non-primary first and pruning only removes UNREGISTERED", () => {
+test("Device cap of 6 evicts oldest non-primary first and pruning only removes UNREGISTERED", () => {
   let list = [];
   list = upsertDeviceInList(list, "tok_primary_0000000000000000001", "primary", "Main", 100);
   list = upsertDeviceInList(list, "tok_fam_a_000000000000000000002", "family_member", "Mom", 101);
   list = upsertDeviceInList(list, "tok_fam_b_000000000000000000003", "family_member", "Dad", 102);
   list = upsertDeviceInList(list, "tok_fam_c_000000000000000000004", "family_member", "Sis", 103);
   list = upsertDeviceInList(list, "tok_fam_d_000000000000000000005", "family_member", "Bro", 104);
-  assert.equal(list.length, 4);
+  list = upsertDeviceInList(list, "tok_cam_1_000000000000000000006", "camera_node", "Room", 105);
+  list = upsertDeviceInList(list, "tok_cam_2_000000000000000000007", "camera_node", "Room2", 106);
+  assert.equal(list.length, 6);
   assert.ok(list.some((d) => d.token === "tok_primary_0000000000000000001"));
   assert.ok(!list.some((d) => d.token === "tok_fam_a_000000000000000000002"));
 

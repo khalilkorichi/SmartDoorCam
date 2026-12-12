@@ -32,6 +32,13 @@ class MonitorWatchdogWorker(
             return Result.success()
         }
 
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
+            if (!CameraNodeService.isRunning) {
+                CameraNodeService.startMonitoring(ctx)
+            }
+            return Result.success()
+        }
+
         // Keep Night Watch start/end notifications accurate even if FGS was temporarily paused
         runCatching { NightWatchTransitionTracker.checkAndNotify(ctx) }
 
@@ -103,7 +110,11 @@ class BootReceiver : BroadcastReceiver() {
 
         SmartNotificationCenter.ensureChannels(appCtx)
         MonitorWatchdogWorker.schedule(appCtx)
-        AlertMonitorService.ensureRunning(appCtx)
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
+            CameraNodeService.startMonitoring(appCtx)
+        } else {
+            AlertMonitorService.ensureRunning(appCtx)
+        }
     }
 }
 

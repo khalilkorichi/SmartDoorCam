@@ -228,7 +228,7 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
 
                 FcmWakeEventKind.SYNC_FACES -> {
                     // Silent Zero-Knowledge cloud face pull (no user-facing notification spam!)
-                    if (cfg.cloudFaceSyncEnabled && role != DeviceRole.PRIMARY) {
+                    if (cfg.cloudFaceSyncEnabled && role != DeviceRole.PRIMARY && role != DeviceRole.CAMERA_NODE) {
                         runCatching {
                             FaceSyncManager.pullFacesFromCloudBlocking(
                                 ctx = appCtx,
@@ -237,6 +237,61 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                             )
                         }
                     }
+                    return false
+                }
+
+                FcmWakeEventKind.CAM_STREAM -> {
+                    // On-demand viewer wake directed to the Android Camera Node phone!
+                    if (role == DeviceRole.CAMERA_NODE) {
+                        CameraNodeService.acceptIncomingStream(appCtx, payload.eventId)
+                    }
+                    return false
+                }
+
+                FcmWakeEventKind.CAM_RESET -> {
+                    // Remote session flush directed to the Android Camera Node phone!
+                    if (role == DeviceRole.CAMERA_NODE) {
+                        CameraNodeService.resetStuckSession(appCtx)
+                    }
+                    return false
+                }
+
+                FcmWakeEventKind.CAM_ALERT -> {
+                    // Urgent audio/motion alert from the Android Camera Node -> alert all viewer/family phones!
+                    if (role == DeviceRole.CAMERA_NODE) return false
+                    val camJpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(appCtx, cfg, payload.eventId)
+                    }.getOrNull()
+                    val camSnapUrl = camJpeg?.let { bytes ->
+                        runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, bytes, "camnode").second }.getOrNull()
+                    }
+                    val camName = cfg.roomCameraName.ifBlank { "كاميرا الغرفة" }
+                    val isSound = payload.eventId.contains("sound") || payload.eventId.contains("urgent")
+                    val title = if (isSound) "تنبيه فوري — $camName" else "نشاط في $camName"
+                    val details = if (isSound) "تم رصد صوت مرتفع أو حركة مفاجئة" else "تم رصد حركة في الغرفة"
+                    runCatching {
+                        LocalMediaStore.pushEvent(
+                            ctx = appCtx,
+                            kind = if (isSound) "room_urgent" else "room_motion",
+                            severity = "critical",
+                            title = title,
+                            details = details,
+                            snapshotUrl = camSnapUrl
+                        )
+                    }
+                    SmartNotificationCenter.dispatchSync(
+                        ctx = appCtx,
+                        payload = NotificationEventPayload(
+                            kind = "suspicious_night",
+                            severity = "critical",
+                            title = title,
+                            details = details,
+                            snapshotUrl = camSnapUrl,
+                            inlineJpegBytes = camJpeg,
+                            epochSec = payload.timestampMs / 1000L
+                        ),
+                        cfgOverride = cfg
+                    )
                     return false
                 }
             }

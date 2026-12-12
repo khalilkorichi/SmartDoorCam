@@ -5,7 +5,10 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -54,6 +57,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -419,14 +423,24 @@ private fun RoomCameraVideoSurface(
 ) {
     var rendererRef by remember { mutableStateOf<RoomTextureVideoView?>(null) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val gestureScope = rememberCoroutineScope()
     val animRotation by animateFloatAsState(
         targetValue = rotationDeg.toFloat(),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 650f),
         label = "room_cam_rotation"
     )
-    val animZoom by animateFloatAsState(
-        targetValue = zoomScale,
-        label = "room_cam_zoom"
-    )
+    // Instant 1:1 Animatable for zero-lag pinch tracking + crisp fast spring on double-tap!
+    val zoomAnim = remember { Animatable(zoomScale) }
+    LaunchedEffect(zoomScale) {
+        if (kotlin.math.abs(zoomAnim.value - zoomScale) > 0.001f && !zoomAnim.isRunning) {
+            zoomAnim.snapTo(zoomScale)
+        }
+    }
+    val latestZoom by rememberUpdatedState(zoomScale)
+    val latestPan by rememberUpdatedState(panOffset)
+    val latestBoxSize by rememberUpdatedState(boxSize)
+    val latestOnUpdate by rememberUpdatedState(onUpdateZoomPan)
+    val latestOnTap by rememberUpdatedState(onSingleTap)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -451,32 +465,45 @@ private fun RoomCameraVideoSurface(
         modifier = modifier
             .clipToBounds()
             .onSizeChanged { boxSize = it }
-            .pointerInput(zoomScale, panOffset) {
+            // Constant key Unit so two-finger pinch/pan NEVER cancels or drops frames!
+            .pointerInput(Unit) {
                 detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (zoomScale * zoom).coerceIn(1f, 4f)
-                    val maxX = ((boxSize.width * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
-                    val maxY = ((boxSize.height * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
+                    val curScale = latestZoom
+                    val curPan = latestPan
+                    val sz = latestBoxSize
+                    val nextScale = (curScale * zoom).coerceIn(1f, 5f)
+                    val maxX = ((sz.width * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
+                    val maxY = ((sz.height * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
                     val nextOffset = if (nextScale <= 1.01f) {
                         Offset.Zero
                     } else {
                         Offset(
-                            x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
-                            y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                            x = (curPan.x + pan.x).coerceIn(-maxX, maxX),
+                            y = (curPan.y + pan.y).coerceIn(-maxY, maxY)
                         )
                     }
-                    onUpdateZoomPan(nextScale, nextOffset)
+                    gestureScope.launch { zoomAnim.snapTo(nextScale) }
+                    latestOnUpdate(nextScale, nextOffset)
                 }
             }
-            .pointerInput(zoomScale) {
+            .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
-                        if (zoomScale > 1.15f) {
-                            onUpdateZoomPan(1f, Offset.Zero)
-                        } else {
-                            onUpdateZoomPan(2.2f, Offset.Zero)
+                        val target = if (latestZoom > 1.15f) 1f else 2.5f
+                        gestureScope.launch {
+                            zoomAnim.animateTo(
+                                targetValue = target,
+                                animationSpec = spring(
+                                    dampingRatio = 0.86f,
+                                    stiffness = Spring.StiffnessMedium
+                                )
+                            ) {
+                                latestOnUpdate(value, if (target <= 1.01f) Offset.Zero else latestPan)
+                            }
+                            latestOnUpdate(target, if (target <= 1.01f) Offset.Zero else latestPan)
                         }
                     },
-                    onTap = { onSingleTap() }
+                    onTap = { latestOnTap() }
                 )
             }
     ) {
@@ -538,8 +565,9 @@ private fun RoomCameraVideoSurface(
             },
             modifier = texModifier.graphicsLayer {
                 rotationZ = animRotation
-                scaleX = animZoom
-                scaleY = animZoom
+                val sc = zoomAnim.value
+                scaleX = sc
+                scaleY = sc
                 translationX = panOffset.x
                 translationY = panOffset.y
             }

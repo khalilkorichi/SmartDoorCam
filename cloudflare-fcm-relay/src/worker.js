@@ -28,7 +28,7 @@ export const TAG_BYTES_LEN = 16;
 export const MAX_WIRE_BYTES = 2048;
 export const MAX_PHOTO_WIRE_BYTES = 144 * 1024;
 export const MAX_FACES_WIRE_BYTES = 6 * 1024 * 1024;
-export const MAX_SIG_WIRE_BYTES = 24 * 1024;
+export const MAX_SIG_WIRE_BYTES = 36 * 1024;
 export const PHOTO_TTL_SEC = 120;
 export const SIG_TTL_SEC = 90;
 export const CAM_STATUS_TTL_SEC = 180;
@@ -1583,7 +1583,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       const rawPending = await env.FCM_KV.get(KV_CAM_SIG_PENDING_KEY);
       if (!rawPending) return jsonResponse(200, { ok: true, pending: null });
       try {
-        return jsonResponse(200, { ok: true, pending: JSON.parse(rawPending) });
+        const parsed = JSON.parse(rawPending);
+        const ageMs = Math.max(0, Date.now() - Number(parsed?.ts || 0));
+        return jsonResponse(200, { ok: true, pending: { ...parsed, age_ms: ageMs } });
       } catch {
         return jsonResponse(200, { ok: true, pending: null });
       }

@@ -25,6 +25,7 @@ import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -138,6 +139,7 @@ class CameraNodeService : Service() {
 
     private var activePublisher: CameraNodeWebRtcPublisher? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile private var frontCamera = false
     @Volatile private var torchOn = false
@@ -243,6 +245,19 @@ class CameraNodeService : Service() {
             if (wakeLock?.isHeld != true) {
                 // Bounded 12-hour lock refreshed in heartbeat so screen-off monitoring never freezes on MIUI
                 wakeLock?.acquire(12 * 60 * 60_000L)
+            }
+        }
+        // Keep Wi-Fi radio awake on unplugged screen-off MIUI devices so on-demand viewer requests connect in ~2s!
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (wifiLock == null) {
+                @Suppress("DEPRECATION")
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SmartDoorCam:CameraNodeWifi").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                wifiLock?.acquire()
             }
         }
     }
@@ -558,12 +573,11 @@ class CameraNodeService : Service() {
                     CameraNodeRelayClient.publishEncryptedStatusSync(applicationContext, cfg, statusSnap)
                 }
 
-                // Always check for a newer viewer session (preempts stale sessions if a previous viewer crashed/restarted!)
+                // Always check for a newer viewer session (uses Cloudflare server-side age_ms -> 100% clock-skew proof!)
                 val pending = CameraNodeRelayClient.pollPendingStreamSessionSync(applicationContext, cfg)
                 if (pending != null) {
-                    val (sid, ts) = pending
-                    val fresh = (System.currentTimeMillis() - ts) <= 45_000L
-                    if (fresh && sid != lastHandledSessionId.get()) {
+                    val (sid, ageMs) = pending
+                    if (ageMs <= 65_000L && sid != lastHandledSessionId.get()) {
                         startOnDemandStream(sid)
                     }
                 }
@@ -695,6 +709,8 @@ class CameraNodeService : Service() {
         stopLocalDetectors()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
         _state.value = CameraNodeRuntimeState(running = false, statusTextAr = "المراقبة متوقفة")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

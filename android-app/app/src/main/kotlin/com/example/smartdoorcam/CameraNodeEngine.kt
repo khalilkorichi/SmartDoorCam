@@ -84,7 +84,7 @@ data class CameraNodeStatusSnapshot(
  */
 object CameraNodeCrypto {
     const val WIRE_PREFIX = "SDCSIG1:"
-    const val MAX_WIRE_BYTES = 24 * 1024
+    const val MAX_WIRE_BYTES = 36 * 1024
     private const val IV_LEN = 12
     private const val TAG_LEN = 16
     private const val TAG_BITS = 128
@@ -94,7 +94,7 @@ object CameraNodeCrypto {
     fun encryptJson(plaintextJson: String, key32: ByteArray): String? {
         if (key32.size != FcmPrivacyEngine.KEY_BYTES_LEN) return null
         val plain = plaintextJson.toByteArray(Charsets.UTF_8)
-        if (plain.isEmpty() || plain.size > 16 * 1024) return null
+        if (plain.isEmpty() || plain.size > 26 * 1024) return null
         return try {
             val iv = ByteArray(IV_LEN).also { rng.nextBytes(it) }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")

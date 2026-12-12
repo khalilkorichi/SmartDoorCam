@@ -126,7 +126,7 @@ object CameraNodeRelayClient {
         }
     }
 
-    /** Checks if a viewer recently posted a fresh stream session request (`mode=pending`). */
+    /** Checks if a viewer recently posted a fresh stream session request (`mode=pending`), returning `(sessionId, ageMs)`. */
     fun pollPendingStreamSessionSync(
         ctx: Context,
         cfg: ServerConfig
@@ -135,9 +135,14 @@ object CameraNodeRelayClient {
         val res = httpRequest("$baseUrl/api/camnode/signal?mode=pending", "GET", authTok) ?: return null
         val pending = res.optJSONObject("pending") ?: return null
         val sid = pending.optString("session_id", "").trim()
-        val ts = pending.optLong("ts", 0L)
-        if (sid.isBlank() || ts <= 0L) return null
-        return sid to ts
+        if (sid.isBlank()) return null
+        // Prefer Cloudflare server-computed age_ms (100% immune to phone clock skew!)
+        val ageMs = if (pending.has("age_ms")) {
+            pending.optLong("age_ms", 0L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return sid to ageMs
     }
 
     /** Publishes encrypted Camera Node status heartbeat (`SDCSIG1:`) to `/api/camnode/status`. */

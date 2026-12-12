@@ -1547,6 +1547,20 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     return !!(decoded && decoded.length >= IV_BYTES_LEN + 1 + TAG_BYTES_LEN);
   };
 
+  // Prefer Durable Object hub (in-memory signaling, zero KV writes) when bound; KV path kept as legacy fallback.
+  const camHub = env?.CAMNODE_HUB
+    ? env.CAMNODE_HUB.get(env.CAMNODE_HUB.idFromName("camnode-main"))
+    : null;
+  const camHubCall = async (op, payload) => {
+    const resp = await camHub.fetch("https://camnode-hub.internal/" + op, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await resp.json();
+    return jsonResponse(resp.status, data);
+  };
+
   if (method === "POST" && path === "/api/camnode/signal") {
     if (!checkRateLimit(clientIp, "camnode_sig_post", 120, 60_000)) {
       return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
@@ -1561,6 +1575,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     const sdcsig = typeof bodyRes.data?.sdcsig === "string" ? bodyRes.data.sdcsig.trim() : "";
     if (!sid || !fromRole || seq < 0 || !validateOpaqueSdcSig(sdcsig)) {
       return jsonResponse(400, { ok: false, error: "حمولة إشارة غير صالحة" });
+    }
+    if (camHub) {
+      return camHubCall("signal_put", { session_id: sid, from: fromRole, seq, sdcsig });
     }
     const key = `${KV_CAM_SIG_PREFIX}${sid}:${fromRole}:${String(seq).padStart(4, "0")}`;
     await env.FCM_KV.put(key, sdcsig, { expirationTtl: SIG_TTL_SEC });
@@ -1579,6 +1596,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
     }
     const mode = url.searchParams.get("mode") || "";
+    if (mode === "pending" && camHub) {
+      return camHubCall("pending_get", {});
+    }
     if (mode === "pending") {
       const rawPending = await env.FCM_KV.get(KV_CAM_SIG_PENDING_KEY);
       if (!rawPending) return jsonResponse(200, { ok: true, pending: null });
@@ -1592,9 +1612,13 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     }
     const sid = sanitizeShortToken(url.searchParams.get("session_id") || "", 48);
     const fromRole = url.searchParams.get("from") === "camera" ? "camera" : url.searchParams.get("from") === "viewer" ? "viewer" : "";
-    const sinceSeq = Math.max(-1, Math.min(1000, parseInt(url.searchParams.get("since_seq") || "-1", 10) || -1));
+    const parsedSince = parseInt(url.searchParams.get("since_seq") || "-1", 10);
+    const sinceSeq = Math.max(-1, Math.min(1000, Number.isNaN(parsedSince) ? -1 : parsedSince));
     if (!sid || !fromRole) {
       return jsonResponse(400, { ok: false, error: "معرّف الجلسة مطلوب" });
+    }
+    if (camHub) {
+      return camHubCall("signal_get", { session_id: sid, from: fromRole, since_seq: sinceSeq });
     }
     const prefix = `${KV_CAM_SIG_PREFIX}${sid}:${fromRole}:`;
     // Direct parallel KV.get(sinceSeq+1 .. sinceSeq+20) avoids Cloudflare KV.list() eventual-consistency lag!
@@ -1625,6 +1649,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     if (!validateOpaqueSdcSig(sdcsig)) {
       return jsonResponse(400, { ok: false, error: "حالة غير صالحة" });
     }
+    if (camHub) {
+      return camHubCall("status_put", { sdcsig });
+    }
     await env.FCM_KV.put(
       KV_CAM_STATUS_KEY,
       JSON.stringify({ sdcsig, updated_at: Date.now() }),
@@ -1636,6 +1663,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
   if (method === "GET" && path === "/api/camnode/status") {
     if (!checkRateLimit(clientIp, "camnode_status_get", 120, 60_000)) {
       return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
+    }
+    if (camHub) {
+      return camHubCall("status_get", {});
     }
     const raw = await env.FCM_KV.get(KV_CAM_STATUS_KEY);
     if (!raw) return jsonResponse(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });
@@ -1659,11 +1689,166 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     if (!checkRateLimit(clientIp, "camnode_reset", 20, 60_000)) {
       return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير" });
     }
+    if (camHub) {
+      return camHubCall("reset", {});
+    }
     await env.FCM_KV.delete(KV_CAM_SIG_PENDING_KEY);
     return jsonResponse(200, { ok: true, reset: true, ts: Date.now() });
   }
 
   return jsonResponse(404, { ok: false, error: "المسار غير موجود" });
+}
+
+/**
+ * Single-instance SQLite-backed Durable Object hub for Camera Node E2EE signaling & status.
+ * - Signals (opaque SDCSIG1 blobs) live ONLY in memory with a 90s TTL (zero storage writes).
+ * - Status heartbeat is served from memory; persisted at most every 5 min to survive eviction.
+ * - Never decrypts anything: payloads stay opaque end-to-end.
+ */
+export class CamNodeHub {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.signals = new Map(); // key -> { sdcsig, exp }
+    this.pending = null; // { session_id, ts }
+    this.status = null; // { sdcsig, updated_at }
+    this.lastStatusPersistAt = 0;
+    this.loaded = false;
+  }
+
+  async ensureLoaded() {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const [p, s] = await Promise.all([
+        this.ctx.storage.get("pending"),
+        this.ctx.storage.get("status"),
+      ]);
+      if (p && typeof p === "object") this.pending = p;
+      if (s && typeof s === "object") {
+        this.status = s;
+        this.lastStatusPersistAt = Number(s.updated_at || 0);
+      }
+    } catch {
+      // Storage unavailable — continue purely in memory
+    }
+  }
+
+  pruneSignals(now) {
+    for (const [k, v] of this.signals) {
+      if (v.exp <= now) this.signals.delete(k);
+    }
+    // Hard cap so a misbehaving client can never exhaust memory
+    if (this.signals.size > 600) {
+      const overflow = this.signals.size - 600;
+      let i = 0;
+      for (const k of this.signals.keys()) {
+        if (i++ >= overflow) break;
+        this.signals.delete(k);
+      }
+    }
+  }
+
+  reply(status, obj) {
+    return new Response(JSON.stringify(obj), {
+      status,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    });
+  }
+
+  async fetch(request) {
+    await this.ensureLoaded();
+    const op = new URL(request.url).pathname.replace(/^\/+/, "");
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+    const now = Date.now();
+    this.pruneSignals(now);
+
+    if (op === "signal_put") {
+      const { session_id: sid, from, seq, sdcsig } = body;
+      const key = `${sid}:${from}:${String(seq).padStart(4, "0")}`;
+      this.signals.set(key, { sdcsig, exp: now + SIG_TTL_SEC * 1000 });
+      if (from === "viewer" && seq === 0) {
+        this.pending = { session_id: sid, ts: now };
+        try {
+          await this.ctx.storage.put("pending", this.pending);
+        } catch {
+          // memory copy is enough while the hub is hot
+        }
+      }
+      return this.reply(200, { ok: true, session_id: sid, from, seq });
+    }
+
+    if (op === "signal_get") {
+      const { session_id: sid, from } = body;
+      const sinceSeq = Number(body.since_seq ?? -1);
+      const prefix = `${sid}:${from}:`;
+      const items = [];
+      for (const [k, v] of this.signals) {
+        if (!k.startsWith(prefix)) continue;
+        const seq = parseInt(k.slice(prefix.length), 10);
+        if (Number.isInteger(seq) && seq > sinceSeq) items.push({ seq, sdcsig: v.sdcsig });
+      }
+      items.sort((a, b) => a.seq - b.seq);
+      return this.reply(200, { ok: true, session_id: sid, from, items: items.slice(0, 40) });
+    }
+
+    if (op === "pending_get") {
+      const p = this.pending;
+      if (!p || now - Number(p.ts || 0) > SIG_TTL_SEC * 1000) {
+        return this.reply(200, { ok: true, pending: null });
+      }
+      return this.reply(200, {
+        ok: true,
+        pending: { ...p, age_ms: Math.max(0, now - Number(p.ts || 0)) },
+      });
+    }
+
+    if (op === "status_put") {
+      this.status = { sdcsig: body.sdcsig, updated_at: now };
+      if (now - this.lastStatusPersistAt >= 300_000) {
+        this.lastStatusPersistAt = now;
+        try {
+          await this.ctx.storage.put("status", this.status);
+        } catch {
+          // non-fatal
+        }
+      }
+      return this.reply(200, { ok: true, updated_at: now });
+    }
+
+    if (op === "status_get") {
+      const s = this.status;
+      const ageMs = s ? Math.max(0, now - Number(s.updated_at || 0)) : Infinity;
+      if (!s || ageMs > CAM_STATUS_TTL_SEC * 1000) {
+        return this.reply(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });
+      }
+      return this.reply(200, {
+        ok: true,
+        online: true,
+        sdcsig: s.sdcsig || null,
+        updated_at: Number(s.updated_at || 0),
+        age_ms: ageMs,
+      });
+    }
+
+    if (op === "reset") {
+      this.pending = null;
+      this.signals.clear();
+      try {
+        await this.ctx.storage.delete("pending");
+      } catch {
+        // non-fatal
+      }
+      return this.reply(200, { ok: true, reset: true, ts: now });
+    }
+
+    return this.reply(404, { ok: false, error: "unknown op" });
+  }
 }
 
 export default {

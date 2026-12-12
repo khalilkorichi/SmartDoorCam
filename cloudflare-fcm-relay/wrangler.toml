@@ -12,3 +12,12 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 # otherwise exits in <1ms with zero external calls while PRIMARY phone relays wakes in 1-2s via POST /api/fcm/wake).
 [triggers]
 crons = ["* * * * *"]
+
+# Camera Node signaling hub (SQLite-backed Durable Object, available on Workers Free plan)
+[[durable_objects.bindings]]
+name = "CAMNODE_HUB"
+class_name = "CamNodeHub"
+
+[[migrations]]
+tag = "v1-camnode-hub"
+new_sqlite_classes = ["CamNodeHub"]

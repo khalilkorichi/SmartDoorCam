@@ -17,6 +17,7 @@ import {
   resetIsolateCachesForTests,
   keyFingerprintShort,
   bytesToBase64,
+  CamNodeHub,
 } from "../src/worker.js";
 
 function createMemoryKv() {
@@ -706,4 +707,70 @@ test("Zero-Knowledge persistent /api/fcm/faces vault rejects PII/plaintext, serv
     env
   );
   assert.equal(rAfterDel.status, 404);
+});
+
+test("Camera Node signaling routes through the Durable Object hub with ZERO KV writes", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  let kvWrites = 0;
+  const origPut = kv.put.bind(kv);
+  kv.put = async (...a) => { kvWrites++; return origPut(...a); };
+  const storageMap = new Map();
+  const hub = new CamNodeHub(
+    {
+      storage: {
+        async get(k) { return storageMap.get(k); },
+        async put(k, v) { storageMap.set(k, v); },
+        async delete(k) { storageMap.delete(k); },
+      },
+    },
+    {}
+  );
+  const relayToken = "relay-auth-secret-256-bit-abcdef0123456789";
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: relayToken,
+    CAMNODE_HUB: {
+      idFromName: (n) => n,
+      get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }),
+    },
+  };
+  const h = { authorization: `Bearer ${relayToken}`, "content-type": "application/json" };
+  const blob = "SDCSIG1:" + bytesToBase64(crypto.randomBytes(64));
+  const base = "https://relay.example.workers.dev";
+
+  let r = await handleRequest(new Request(`${base}/api/camnode/status`), { ...env, CAMNODE_HUB: env.CAMNODE_HUB });
+  assert.equal(r.status, 401);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/status`, { headers: h }), env);
+  assert.equal((await r.json()).online, false);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/status`, { method: "POST", headers: h, body: JSON.stringify({ sdcsig: blob }) }), env);
+  assert.equal(r.status, 200);
+  r = await handleRequest(new Request(`${base}/api/camnode/status`, { headers: h }), env);
+  const st = await r.json();
+  assert.equal(st.online, true);
+  assert.equal(st.sdcsig, blob);
+  assert.ok(st.age_ms >= 0 && st.age_ms < 5000);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/signal`, { method: "POST", headers: h, body: JSON.stringify({ session_id: "sess_abc123", from: "viewer", seq: 0, sdcsig: blob }) }), env);
+  assert.equal(r.status, 200);
+  r = await handleRequest(new Request(`${base}/api/camnode/signal`, { method: "POST", headers: h, body: JSON.stringify({ session_id: "sess_abc123", from: "viewer", seq: 1, sdcsig: blob }) }), env);
+  assert.equal(r.status, 200);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/signal?mode=pending`, { headers: h }), env);
+  const pend = (await r.json()).pending;
+  assert.equal(pend.session_id, "sess_abc123");
+  assert.ok(pend.age_ms >= 0);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/signal?session_id=sess_abc123&from=viewer&since_seq=0`, { headers: h }), env);
+  const items = (await r.json()).items;
+  assert.deepEqual(items.map((i) => i.seq), [1]);
+
+  r = await handleRequest(new Request(`${base}/api/camnode/reset`, { method: "POST", headers: h, body: "{}" }), env);
+  assert.equal(r.status, 200);
+  r = await handleRequest(new Request(`${base}/api/camnode/signal?mode=pending`, { headers: h }), env);
+  assert.equal((await r.json()).pending, null);
+
+  assert.equal(kvWrites, 0, "camnode routes must never write to KV when the hub is bound");
 });

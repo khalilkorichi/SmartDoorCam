@@ -723,7 +723,7 @@ class CameraNodeService : Service() {
                 }
 
                 try {
-                    Thread.sleep(if (streamingActive.get()) 3_500L else 2_500L)
+                    Thread.sleep(if (streamingActive.get()) 3_500L else 4_000L)
                 } catch (_: InterruptedException) {
                     break
                 }

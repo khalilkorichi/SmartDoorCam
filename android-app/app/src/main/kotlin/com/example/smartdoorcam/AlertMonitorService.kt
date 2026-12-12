@@ -35,8 +35,19 @@ import kotlin.concurrent.thread
  */
 class BackgroundPollReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != AlertMonitorService.ACTION_ALARM_WAKE_POLL) return
         val appCtx = context.applicationContext
+        if (intent.action == CameraNodeService.ACTION_KEEPALIVE_ALARM) {
+            val cfgFast = runCatching { AppPrefs.loadFastUiOnly(appCtx) }.getOrNull() ?: return
+            if (!cfgFast.alertsEnabled || cfgFast.resolvedDeviceRole() != DeviceRole.CAMERA_NODE) {
+                CameraNodeService.cancelKeepAliveAlarm(appCtx)
+                return
+            }
+            AlertMonitorService.acquireShortPollWakeLock(appCtx, 10_000L)
+            CameraNodeService.scheduleKeepAliveAlarm(appCtx)
+            CameraNodeService.keepAlivePulse(appCtx)
+            return
+        }
+        if (intent.action != AlertMonitorService.ACTION_ALARM_WAKE_POLL) return
         val cfgFast = runCatching { AppPrefs.loadFastUiOnly(appCtx) }.getOrNull() ?: return
         val roleCaps = MultiDeviceRolePolicy.capabilitiesFor(cfgFast.resolvedDeviceRole(), cfgFast.operationMode, cfgFast.fcmEnabled)
         val effectivePollSec = if (roleCaps.allowFallbackCloudPoll) {

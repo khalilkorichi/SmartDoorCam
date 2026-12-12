@@ -2,6 +2,7 @@ package com.example.smartdoorcam
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -32,6 +33,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -75,7 +77,10 @@ class CameraNodeService : Service() {
         const val ACTION_STOP = "com.example.smartdoorcam.CAMNODE_STOP"
         const val ACTION_ACCEPT_STREAM = "com.example.smartdoorcam.CAMNODE_ACCEPT_STREAM"
         const val ACTION_RESET_SESSION = "com.example.smartdoorcam.CAMNODE_RESET_SESSION"
+        const val ACTION_KEEPALIVE_ALARM = "com.example.smartdoorcam.CAMNODE_KEEPALIVE"
         const val EXTRA_SESSION_ID = "session_id"
+        private const val KEEPALIVE_ALARM_INTERVAL_MS = 90_000L
+        private const val KEEPALIVE_REQ_CODE = 4911
 
         private val _state = MutableStateFlow(CameraNodeRuntimeState())
         val state: StateFlow<CameraNodeRuntimeState> = _state.asStateFlow()
@@ -84,12 +89,28 @@ class CameraNodeService : Service() {
         var isRunning: Boolean = false
             private set
 
+        @Volatile
+        var lastHeartbeatElapsedMs: Long = 0L
+            private set
+
+        fun isHealthy(): Boolean {
+            if (!isRunning) return false
+            val last = lastHeartbeatElapsedMs
+            return last == 0L || (SystemClock.elapsedRealtime() - last) < 240_000L
+        }
+
         fun startMonitoring(ctx: Context) {
             val intent = Intent(ctx, CameraNodeService::class.java).apply { action = ACTION_START }
             runCatching { ContextCompat.startForegroundService(ctx, intent) }
         }
 
+        fun keepAlivePulse(ctx: Context) {
+            val intent = Intent(ctx, CameraNodeService::class.java).apply { action = ACTION_KEEPALIVE_ALARM }
+            runCatching { ContextCompat.startForegroundService(ctx, intent) }
+        }
+
         fun stopMonitoring(ctx: Context) {
+            cancelKeepAliveAlarm(ctx)
             val intent = Intent(ctx, CameraNodeService::class.java).apply { action = ACTION_STOP }
             runCatching { ctx.startService(intent) }
         }
@@ -107,6 +128,41 @@ class CameraNodeService : Service() {
                 action = ACTION_RESET_SESSION
             }
             runCatching { ContextCompat.startForegroundService(ctx, intent) }
+        }
+
+        internal fun scheduleKeepAliveAlarm(ctx: Context, delayMs: Long = KEEPALIVE_ALARM_INTERVAL_MS) {
+            runCatching {
+                val appCtx = ctx.applicationContext
+                val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                val pi = buildKeepAlivePendingIntent(appCtx)
+                val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(30_000L)
+                val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+                if (canExact) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                }
+            }
+        }
+
+        internal fun cancelKeepAliveAlarm(ctx: Context) {
+            runCatching {
+                val appCtx = ctx.applicationContext
+                val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                am.cancel(buildKeepAlivePendingIntent(appCtx))
+            }
+        }
+
+        private fun buildKeepAlivePendingIntent(appCtx: Context): PendingIntent {
+            val intent = Intent(appCtx, BackgroundPollReceiver::class.java).apply {
+                action = ACTION_KEEPALIVE_ALARM
+            }
+            return PendingIntent.getBroadcast(
+                appCtx,
+                KEEPALIVE_REQ_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
         }
     }
 
@@ -155,29 +211,51 @@ class CameraNodeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
         if (action == ACTION_STOP) {
+            cancelKeepAliveAlarm(applicationContext)
             stopSelfCleanly()
             return START_NOT_STICKY
         }
 
         promoteToForeground()
+        val directStreamSid = if (action == ACTION_ACCEPT_STREAM) {
+            intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty().trim()
+        } else {
+            ""
+        }
+        val isDirectStreamWake = directStreamSid.isNotBlank()
+
         if (!isRunning) {
             isRunning = true
             destroyed.set(false)
             acquireMonitoringWakeLock()
+            scheduleKeepAliveAlarm(applicationContext)
             val cfg = AppPrefs.load(applicationContext)
             frontCamera = cfg.roomCameraFrontDefault
-            startLocalDetectors()
+            // Skip opening local Camera2 motion on cold FCM stream wake to avoid racing WebRTC Camera2!
+            if (!isDirectStreamWake) {
+                startLocalDetectors()
+            }
             startHeartbeatAndSignalWatcher()
-            updateUiState(status = "المراقبة نشطة — وضع الاستعداد")
+            updateUiState(status = if (isDirectStreamWake) "جاري ربط البث المباشر..." else "المراقبة نشطة — وضع الاستعداد")
         }
 
-        if (action == ACTION_ACCEPT_STREAM) {
-            val sid = intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty().trim()
-            if (sid.isNotBlank()) {
-                ioExecutor.execute { startOnDemandStream(sid) }
+        when (action) {
+            ACTION_ACCEPT_STREAM -> {
+                if (isDirectStreamWake) {
+                    ioExecutor.execute { runCatching { startOnDemandStream(directStreamSid) } }
+                }
             }
-        } else if (action == ACTION_RESET_SESSION) {
-            ioExecutor.execute { flushStuckSessionNow() }
+            ACTION_RESET_SESSION -> {
+                ioExecutor.execute { runCatching { flushStuckSessionNow() } }
+            }
+            ACTION_KEEPALIVE_ALARM -> {
+                acquireMonitoringWakeLock()
+                scheduleKeepAliveAlarm(applicationContext)
+                if (heartbeatThread?.isAlive != true && !destroyed.get()) {
+                    startHeartbeatAndSignalWatcher()
+                }
+                ioExecutor.execute { runCatching { publishImmediateHeartbeatAndCheckPending() } }
+            }
         }
         return START_STICKY
     }
@@ -543,43 +621,105 @@ class CameraNodeService : Service() {
         }
     }
 
+    private fun publishImmediateHeartbeatAndCheckPending() {
+        if (destroyed.get()) return
+        val cfg = AppPrefs.load(applicationContext)
+        val (batt, chg) = readBatteryInfo()
+        _state.value = _state.value.copy(batteryPct = batt, charging = chg)
+        val statusSnap = CameraNodeStatusSnapshot(
+            online = true,
+            monitoring = true,
+            streaming = streamingActive.get(),
+            cameraName = cfg.roomCameraName,
+            batteryPct = batt,
+            charging = chg,
+            torchOn = torchOn,
+            frontCamera = frontCamera,
+            hdQuality = hdQuality,
+            motionEnabled = cfg.roomCameraMotionEnabled,
+            audioEnabled = cfg.roomCameraAudioEnabled,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        if (CameraNodeRelayClient.publishEncryptedStatusSync(applicationContext, cfg, statusSnap)) {
+            lastHeartbeatElapsedMs = SystemClock.elapsedRealtime()
+        }
+        val pending = CameraNodeRelayClient.pollPendingStreamSessionSync(applicationContext, cfg)
+        if (pending != null) {
+            val (sid, ageMs) = pending
+            if (ageMs <= 65_000L && sid != lastHandledSessionId.get()) {
+                startOnDemandStream(sid)
+            }
+        }
+    }
+
     private fun startHeartbeatAndSignalWatcher() {
         heartbeatStopFlag.set(false)
         heartbeatThread = Thread({
-            var lastHeartbeatAt = 0L
+            var lastHeartbeatOkAt = 0L
+            var lastHeartbeatAttemptAt = 0L
+            var lastFcmSyncOkAt = 0L
+            var lastFcmSyncAttemptAt = 0L
             while (!heartbeatStopFlag.get() && !destroyed.get()) {
-                val now = System.currentTimeMillis()
-                val cfg = AppPrefs.load(applicationContext)
-                val (batt, chg) = readBatteryInfo()
-                _state.value = _state.value.copy(batteryPct = batt, charging = chg)
+                try {
+                    val now = System.currentTimeMillis()
+                    val cfg = AppPrefs.load(applicationContext)
+                    val (batt, chg) = readBatteryInfo()
+                    _state.value = _state.value.copy(batteryPct = batt, charging = chg)
 
-                if (now - lastHeartbeatAt >= 40_000L) {
-                    lastHeartbeatAt = now
-                    acquireMonitoringWakeLock()
-                    val statusSnap = CameraNodeStatusSnapshot(
-                        online = true,
-                        monitoring = true,
-                        streaming = streamingActive.get(),
-                        cameraName = cfg.roomCameraName,
-                        batteryPct = batt,
-                        charging = chg,
-                        torchOn = torchOn,
-                        frontCamera = frontCamera,
-                        hdQuality = hdQuality,
-                        motionEnabled = cfg.roomCameraMotionEnabled,
-                        audioEnabled = cfg.roomCameraAudioEnabled,
-                        updatedAtMs = now
-                    )
-                    CameraNodeRelayClient.publishEncryptedStatusSync(applicationContext, cfg, statusSnap)
-                }
-
-                // Always check for a newer viewer session (uses Cloudflare server-side age_ms -> 100% clock-skew proof!)
-                val pending = CameraNodeRelayClient.pollPendingStreamSessionSync(applicationContext, cfg)
-                if (pending != null) {
-                    val (sid, ageMs) = pending
-                    if (ageMs <= 65_000L && sid != lastHandledSessionId.get()) {
-                        startOnDemandStream(sid)
+                    // Ensure this Camera Node's FCM token is registered so viewers can wake it from deep MIUI Doze!
+                    val needFcmSync = cfg.fcmEnabled && (
+                        (lastFcmSyncOkAt == 0L && now - lastFcmSyncAttemptAt >= 60_000L) ||
+                            (lastFcmSyncOkAt > 0L && now - lastFcmSyncOkAt >= 6 * 3600_000L && now - lastFcmSyncAttemptAt >= 300_000L)
+                        )
+                    if (needFcmSync) {
+                        lastFcmSyncAttemptAt = now
+                        val (syncOk, _) = runCatching {
+                            FcmFamilyKeyManager.syncRegistrationBlocking(
+                                context = applicationContext,
+                                cfg = cfg,
+                                syncFamilyKeyIfPrimary = false
+                            )
+                        }.getOrDefault(false to "")
+                        if (syncOk) lastFcmSyncOkAt = now
                     }
+
+                    // Send heartbeat every 40s (or retry after 10s if a transient Wi-Fi blip failed)
+                    val heartbeatDue = (now - lastHeartbeatOkAt >= 40_000L) &&
+                        (now - lastHeartbeatAttemptAt >= 10_000L)
+                    if (heartbeatDue) {
+                        lastHeartbeatAttemptAt = now
+                        acquireMonitoringWakeLock()
+                        val statusSnap = CameraNodeStatusSnapshot(
+                            online = true,
+                            monitoring = true,
+                            streaming = streamingActive.get(),
+                            cameraName = cfg.roomCameraName,
+                            batteryPct = batt,
+                            charging = chg,
+                            torchOn = torchOn,
+                            frontCamera = frontCamera,
+                            hdQuality = hdQuality,
+                            motionEnabled = cfg.roomCameraMotionEnabled,
+                            audioEnabled = cfg.roomCameraAudioEnabled,
+                            updatedAtMs = now
+                        )
+                        val sent = CameraNodeRelayClient.publishEncryptedStatusSync(applicationContext, cfg, statusSnap)
+                        if (sent) {
+                            lastHeartbeatOkAt = now
+                            lastHeartbeatElapsedMs = SystemClock.elapsedRealtime()
+                        }
+                    }
+
+                    // Always check for a newer viewer session (uses Cloudflare server-side age_ms -> 100% clock-skew proof!)
+                    val pending = CameraNodeRelayClient.pollPendingStreamSessionSync(applicationContext, cfg)
+                    if (pending != null) {
+                        val (sid, ageMs) = pending
+                        if (ageMs <= 65_000L && sid != lastHandledSessionId.get()) {
+                            ioExecutor.execute { runCatching { startOnDemandStream(sid) } }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Heartbeat loop iteration error: ${t.message}")
                 }
 
                 try {
@@ -701,6 +841,7 @@ class CameraNodeService : Service() {
     private fun stopSelfCleanly() {
         destroyed.set(true)
         isRunning = false
+        lastHeartbeatElapsedMs = 0L
         heartbeatStopFlag.set(true)
         runCatching { heartbeatThread?.interrupt() }
         runCatching { activePublisher?.close() }

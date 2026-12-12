@@ -190,7 +190,12 @@ object CameraNodeRelayClient {
             val updatedAt = res.optLong("updated_at", 0L)
             val plain = CameraNodeCrypto.decryptJson(wire, key) ?: return CameraNodeStatusSnapshot(online = false)
             val j = JSONObject(plain)
-            val fresh = (System.currentTimeMillis() - updatedAt) <= 185_000L
+            // Prefer server-computed age_ms (100% immune to phone clock skew); KV TTL already guarantees freshness
+            val fresh = if (res.has("age_ms")) {
+                res.optLong("age_ms", 0L).coerceAtLeast(0L) <= 305_000L
+            } else {
+                true
+            }
             CameraNodeStatusSnapshot(
                 online = fresh,
                 monitoring = j.optBoolean("monitoring", false),

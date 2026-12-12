@@ -31,7 +31,7 @@ export const MAX_FACES_WIRE_BYTES = 6 * 1024 * 1024;
 export const MAX_SIG_WIRE_BYTES = 36 * 1024;
 export const PHOTO_TTL_SEC = 120;
 export const SIG_TTL_SEC = 90;
-export const CAM_STATUS_TTL_SEC = 180;
+export const CAM_STATUS_TTL_SEC = 300;
 export const MAX_REGISTERED_DEVICES = 6;
 
 const KV_DEVICE_PREFIX = "fcm_dev_v1:";
@@ -312,7 +312,7 @@ export function classifyFcmError(status, bodyText) {
 
 export function normalizeRole(raw) {
   const c = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (c === "primary" || c === "family_member" || c === "home_server_client") {
+  if (c === "primary" || c === "family_member" || c === "home_server_client" || c === "camera_node") {
     return c;
   }
   return "family_member";
@@ -1641,11 +1641,14 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     if (!raw) return jsonResponse(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });
     try {
       const parsed = JSON.parse(raw);
+      const updatedAt = Number(parsed.updated_at || 0);
+      const ageMs = updatedAt > 0 ? Math.max(0, Date.now() - updatedAt) : 0;
       return jsonResponse(200, {
         ok: true,
         online: true,
         sdcsig: parsed.sdcsig || null,
-        updated_at: Number(parsed.updated_at || 0),
+        updated_at: updatedAt,
+        age_ms: ageMs,
       });
     } catch {
       return jsonResponse(200, { ok: true, online: false, sdcsig: null, updated_at: 0 });

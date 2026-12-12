@@ -33,8 +33,10 @@ class MonitorWatchdogWorker(
         }
 
         if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
-            if (!CameraNodeService.isRunning) {
+            if (!CameraNodeService.isHealthy()) {
                 CameraNodeService.startMonitoring(ctx)
+            } else {
+                CameraNodeService.keepAlivePulse(ctx)
             }
             return Result.success()
         }

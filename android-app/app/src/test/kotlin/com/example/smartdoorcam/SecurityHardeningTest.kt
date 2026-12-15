@@ -1594,11 +1594,16 @@ class SecurityHardeningTest {
         assertEquals(PulsarEventKind.MOTION, parsedMot!!.kind)
         assertEquals("/a1b2c3-dev/detect/1796712795.jpeg", parsedMot.alarmPayload?.encryptedRef?.objectPath)
 
-        // 7. Permanent permission error classification & capability cache TTL eviction
+        // 7. Permanent permission & quota error classification & capability cache TTL eviction
         assertTrue(TuyaAlarmSnapshotProtocol.isPermanentPermissionError(28841106))
         assertTrue(TuyaAlarmSnapshotProtocol.isPermanentPermissionError(1106))
         assertFalse(TuyaAlarmSnapshotProtocol.isPermanentPermissionError(1004))
         assertFalse(TuyaAlarmSnapshotProtocol.isPermanentPermissionError(0))
+        assertTrue(TuyaAlarmSnapshotProtocol.isQuotaError(28841004))
+        assertTrue(TuyaAlarmSnapshotProtocol.isQuotaError(28841002))
+        assertTrue(TuyaAlarmSnapshotProtocol.isQuotaError(28841006))
+        assertFalse(TuyaAlarmSnapshotProtocol.isQuotaError(28841106))
+        assertFalse(TuyaAlarmSnapshotProtocol.isQuotaError(0))
 
         val testCreds = TuyaCredentials(
             endpoint = "https://openapi.tuyaeu.com",

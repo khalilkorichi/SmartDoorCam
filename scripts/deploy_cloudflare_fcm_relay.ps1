@@ -146,7 +146,15 @@ binding = "FCM_KV"
 id = "$kvId"
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/10 * * * *"]
+
+[[durable_objects.bindings]]
+name = "CAMNODE_HUB"
+class_name = "CamNodeHub"
+
+[[migrations]]
+tag = "v1-camnode-hub"
+new_sqlite_classes = ["CamNodeHub"]
 "@
     [System.IO.File]::WriteAllText($localConfig, $toml, (New-Object System.Text.UTF8Encoding($false)))
 

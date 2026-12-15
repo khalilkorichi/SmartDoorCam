@@ -39,6 +39,7 @@ const KV_SEALED_FAMILY_KEY = "fcm_family_key_sealed_v1";
 const KV_TUYA_WATERMARK_KEY = "tuya_cron_watermark_v1";
 const KV_PHOTO_PREFIX = "fcm_photo_v1:";
 const KV_PHOTO_LATEST_KEY = "fcm_photo_latest_v1";
+const KV_PHOTO_LATEST_CAM_KEY = "fcm_photo_latest_cam_v1";
 const KV_FACES_VAULT_KEY = "fcm_faces_vault_v1";
 const KV_FACES_META_KEY = "fcm_faces_meta_v1";
 const KV_CAM_SIG_PREFIX = "cam_sig_v1:";
@@ -47,10 +48,17 @@ const KV_CAM_STATUS_KEY = "cam_status_v1";
 const SAFE_PHOTO_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const SAFE_SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_RATE_BUCKETS = 1024;
+const DEVICES_CACHE_TTL_MS = 60_000;
+const PHOTO_LATEST_MAX_AGE_MS = 95_000;
+const TUYA_QUOTA_ERROR_CODES = new Set([28841004, 28841002, 28841006]);
+const TUYA_QUOTA_BACKOFF_MS = 60 * 60 * 1000;
+const TUYA_CRON_TRIGGER_WINDOW_MS = 12 * 60 * 1000;
+const CAM_STATUS_PERSIST_INTERVAL_MS = 90_000;
 
 const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert", "sync_faces", "cam_stream", "cam_alert", "cam_reset"]);
 const ALLOWED_WAKE_SOURCES = new Set(["relay", "home_server", "test", "fcm", "camnode"]);
-const ALLOWED_WAKE_REQUEST_KEYS = new Set(["sdcm", "exclude_token"]);
+const ALLOWED_WAKE_REQUEST_KEYS = new Set(["sdcm", "exclude_token", "target_role"]);
+const ALLOWED_TARGET_ROLES = new Set(["all", "viewers", "camera_node"]);
 const ALLOWED_TUYA_ENDPOINTS = new Set([
   "https://openapi.tuyaeu.com",
   "https://openapi.tuyaus.com",
@@ -86,7 +94,30 @@ const textDecoder = new TextDecoder();
 let cachedOAuth = null; // { token: string, expiresAtMs: number, cacheKey: string }
 let cachedServiceAccount = null; // { rawHash: string, account: object | null }
 let cachedTuyaToken = null; // { token: string, expiresAtMs: number, cacheKey: string }
+let cachedDevices = null; // { kv: object, devices: Array, expiresAtMs: number }
 const rateBuckets = new Map(); // key -> number[] epochMs
+
+function isCamNodePhotoId(id) {
+  return typeof id === "string" && id.trim().toLowerCase().startsWith("cam_");
+}
+
+function getCamHubStub(env) {
+  return env?.CAMNODE_HUB
+    ? env.CAMNODE_HUB.get(env.CAMNODE_HUB.idFromName("camnode-main"))
+    : null;
+}
+
+async function callCamHub(env, op, payload = {}) {
+  const hub = getCamHubStub(env);
+  if (!hub) return null;
+  const resp = await hub.fetch("https://camnode-hub.internal/" + op, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await resp.json();
+  return { status: resp.status, data };
+}
 
 // ==================== BASE64 / UTF-8 / CONSTANT-TIME HELPERS ====================
 
@@ -346,7 +377,13 @@ export function validateWakeRequestObject(obj) {
   if (excludeToken && !isValidFcmDeviceToken(excludeToken)) {
     return { ok: false, error: "معرّف الاستثناء غير صالح" };
   }
-  return { ok: true, sdcm: obj.sdcm.trim(), excludeToken };
+  const rawTargetRole =
+    typeof obj.target_role === "string" ? obj.target_role.trim().toLowerCase() : "all";
+  const targetRole = rawTargetRole || "all";
+  if (!ALLOWED_TARGET_ROLES.has(targetRole)) {
+    return { ok: false, error: "فئة الاستهداف غير صالحة" };
+  }
+  return { ok: true, sdcm: obj.sdcm.trim(), excludeToken, targetRole };
 }
 
 // ==================== DEFENSE-IN-DEPTH KV FAMILY KEY SEALING ====================
@@ -541,6 +578,7 @@ export function resetIsolateCachesForTests() {
   cachedOAuth = null;
   cachedServiceAccount = null;
   cachedTuyaToken = null;
+  cachedDevices = null;
   rateBuckets.clear();
 }
 
@@ -553,12 +591,19 @@ async function deviceKvKeyForToken(token) {
   return `${KV_DEVICE_PREFIX}${hashHex}`;
 }
 
-export async function loadDevices(kv) {
+export async function loadDevices(kv, { forceRefresh = false } = {}) {
   if (!kv) return [];
+  const nowMs = Date.now();
+  if (!forceRefresh && cachedDevices && cachedDevices.kv === kv && nowMs < cachedDevices.expiresAtMs) {
+    return cachedDevices.devices;
+  }
   try {
     const listed = await kv.list({ prefix: KV_DEVICE_PREFIX, limit: 32 });
     const keys = Array.isArray(listed?.keys) ? listed.keys : [];
-    if (keys.length === 0) return [];
+    if (keys.length === 0) {
+      cachedDevices = { kv, devices: [], expiresAtMs: nowMs + DEVICES_CACHE_TTL_MS };
+      return [];
+    }
     const entries = await Promise.all(
       keys.map(async (k) => {
         try {
@@ -574,9 +619,11 @@ export async function loadDevices(kv) {
         }
       })
     );
-    return entries.filter(Boolean);
+    const devices = entries.filter(Boolean);
+    cachedDevices = { kv, devices, expiresAtMs: nowMs + DEVICES_CACHE_TTL_MS };
+    return devices;
   } catch {
-    return [];
+    return cachedDevices && cachedDevices.kv === kv ? cachedDevices.devices : [];
   }
 }
 
@@ -644,11 +691,12 @@ async function registerDeviceInKv(kv, token, role, label, nowSec) {
     registered_at: nowSec,
   };
   await kv.put(kvKey, JSON.stringify(record));
+  cachedDevices = null;
 
   // Enforce MAX_REGISTERED_DEVICES cap by deleting only the oldest non-primary key(s),
   // and compute accurate counts in one KV pass merged with the just-written record
   // to avoid eventual-consistency stale primary_count=0 right after kv.put.
-  const loaded = await loadDevices(kv);
+  const loaded = await loadDevices(kv, { forceRefresh: true });
   const merged = loaded.filter((d) => d._kvKey !== kvKey && d.token !== cleanTok);
   merged.push({ ...record, _kvKey: kvKey });
   const evicted = selectEvictionTargets(merged, MAX_REGISTERED_DEVICES);
@@ -660,6 +708,7 @@ async function registerDeviceInKv(kv, token, role, label, nowSec) {
     }
   }
   const surviving = merged.filter((d) => !evictedKeys.has(d._kvKey));
+  cachedDevices = { kv, devices: surviving, expiresAtMs: Date.now() + DEVICES_CACHE_TTL_MS };
   const primaryCount = surviving.filter((d) => d.role === "primary").length;
   return { count: Math.max(1, surviving.length), primaryCount };
 }
@@ -669,6 +718,7 @@ async function unregisterDeviceInKv(kv, token) {
   const existed = (await kv.get(kvKey)) !== null;
   if (existed) {
     await kv.delete(kvKey);
+    cachedDevices = null;
   }
   return existed;
 }
@@ -696,6 +746,7 @@ export async function broadcastOpaqueSdcm({
   kv,
   wireSdcm,
   excludeToken = "",
+  targetRole = "all",
   fetchFn = fetch,
 }) {
   if (!account) {
@@ -719,9 +770,16 @@ export async function broadcastOpaqueSdcm({
     };
   }
   const devices = await loadDevices(kv);
-  const targets = devices
-    .map((d) => d.token)
-    .filter((tok) => tok && tok !== excludeToken);
+  const nonExcluded = devices.filter((d) => d.token && d.token !== excludeToken);
+  let selectedDevices = nonExcluded;
+  if (targetRole === "viewers") {
+    selectedDevices = nonExcluded.filter((d) => d.role !== "camera_node");
+  } else if (targetRole === "camera_node") {
+    const camOnly = nonExcluded.filter((d) => d.role === "camera_node");
+    // Backward-compatible rollout fallback if the Camera Node hasn't re-synced its role from family_member yet
+    selectedDevices = camOnly.length > 0 ? camOnly : nonExcluded;
+  }
+  const targets = selectedDevices.map((d) => d.token);
 
   if (targets.length === 0) {
     if (excludeToken && devices.length > 0) {
@@ -974,7 +1032,77 @@ async function fetchTuyaAccessToken(endpoint, accessId, accessSecret, forceRefre
   return token;
 }
 
+async function loadTuyaCronState(env) {
+  const hubRes = await callCamHub(env, "cron_state_get").catch(() => null);
+  if (hubRes?.status === 200 && hubRes.data?.state) {
+    const st = hubRes.data.state;
+    if (Number(st.lastTsMs || 0) > 0 || Number(st.quotaBackoffUntilMs || 0) > 0) {
+      return {
+        lastTsMs: Number(st.lastTsMs || 0) || 0,
+        quotaBackoffUntilMs: Number(st.quotaBackoffUntilMs || 0) || 0,
+        lastErrCode: Number(st.lastErrCode || 0) || 0,
+        lastErrAtMs: Number(st.lastErrAtMs || 0) || 0,
+        viaHub: true,
+      };
+    }
+    // One-time seed from legacy KV watermark when DO is fresh
+    try {
+      const raw = await env?.FCM_KV?.get(KV_TUYA_WATERMARK_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          lastTsMs: Number(parsed?.lastTsMs || 0) || 0,
+          quotaBackoffUntilMs: Number(parsed?.quotaBackoffUntilMs || 0) || 0,
+          lastErrCode: Number(parsed?.lastErrCode || 0) || 0,
+          lastErrAtMs: Number(parsed?.lastErrAtMs || 0) || 0,
+          viaHub: true,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, viaHub: true };
+  }
+  try {
+    const raw = await env?.FCM_KV?.get(KV_TUYA_WATERMARK_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        lastTsMs: Number(parsed?.lastTsMs || 0) || 0,
+        quotaBackoffUntilMs: Number(parsed?.quotaBackoffUntilMs || 0) || 0,
+        lastErrCode: Number(parsed?.lastErrCode || 0) || 0,
+        lastErrAtMs: Number(parsed?.lastErrAtMs || 0) || 0,
+        viaHub: false,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, viaHub: false };
+}
+
+async function saveTuyaCronState(env, state) {
+  const payload = {
+    lastTsMs: Number(state.lastTsMs || 0) || 0,
+    quotaBackoffUntilMs: Number(state.quotaBackoffUntilMs || 0) || 0,
+    lastErrCode: Number(state.lastErrCode || 0) || 0,
+    lastErrAtMs: Number(state.lastErrAtMs || 0) || 0,
+  };
+  if (state.viaHub || getCamHubStub(env)) {
+    const hubRes = await callCamHub(env, "cron_state_put", payload).catch(() => null);
+    if (hubRes?.status === 200) return;
+  }
+  try {
+    await env?.FCM_KV?.put(KV_TUYA_WATERMARK_KEY, JSON.stringify(payload));
+  } catch {
+    // Never throw unhandled scriptThrewException if KV free-tier write limit is exhausted
+  }
+}
+
 export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
+  if (String(env?.TUYA_CRON_ENABLED ?? "1").trim() === "0") {
+    return { ran: false, triggered: false, reason: "tuya_cron_disabled" };
+  }
   const accessId = (env?.TUYA_ACCESS_ID || "").trim();
   const accessSecret = (env?.TUYA_ACCESS_SECRET || "").trim();
   const deviceId = (env?.TUYA_DEVICE_ID || "").trim();
@@ -994,14 +1122,18 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
   }
 
   try {
-    // Store ONLY non-sensitive lastTsMs watermark in KV (never store Tuya accessToken in KV!)
-    let lastTsMs = 0;
-    try {
-      const raw = await env.FCM_KV.get(KV_TUYA_WATERMARK_KEY);
-      if (raw) lastTsMs = Number(JSON.parse(raw)?.lastTsMs || 0) || 0;
-    } catch {
-      lastTsMs = 0;
+    // Store ONLY non-sensitive watermark/backoff state (never store Tuya accessToken!)
+    const cronState = await loadTuyaCronState(env);
+    const nowStartMs = Date.now();
+    if (cronState.quotaBackoffUntilMs > nowStartMs) {
+      return {
+        ran: false,
+        triggered: false,
+        reason: "tuya_quota_backoff",
+        code: cronState.lastErrCode,
+      };
     }
+    const lastTsMs = cronState.lastTsMs;
 
     let token = await fetchTuyaAccessToken(endpoint, accessId, accessSecret, false, fetchFn);
     if (!token) {
@@ -1021,7 +1153,18 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
     }
 
     if (shadowResp?.success === false) {
-      return { ran: true, triggered: false, reason: "tuya_shadow_error" };
+      const errCode = Number(shadowResp?.code || 0) || 0;
+      const nowErrMs = Date.now();
+      if (TUYA_QUOTA_ERROR_CODES.has(errCode)) {
+        await saveTuyaCronState(env, {
+          ...cronState,
+          quotaBackoffUntilMs: nowErrMs + TUYA_QUOTA_BACKOFF_MS,
+          lastErrCode: errCode,
+          lastErrAtMs: nowErrMs,
+        });
+        return { ran: true, triggered: false, reason: "tuya_quota_exhausted", code: errCode };
+      }
+      return { ran: true, triggered: false, reason: "tuya_shadow_error", code: errCode };
     }
 
     const nowMs = Date.now();
@@ -1032,7 +1175,7 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
     // On first run, seed watermark without firing a stale historical alert
     if (trigger && lastTsMs === 0) {
       nextLastTs = trigger.tsMs;
-    } else if (trigger && trigger.tsMs > lastTsMs && nowMs - trigger.tsMs <= 120_000) {
+    } else if (trigger && trigger.tsMs > lastTsMs && nowMs - trigger.tsMs <= TUYA_CRON_TRIGGER_WINDOW_MS) {
       nextLastTs = trigger.tsMs;
       // Preserve true trigger timestamp so phones dedup accurately against Mode A Pulsar wakes
       const wakeTs = Math.abs(nowMs - trigger.tsMs) <= 85_000 ? trigger.tsMs : nowMs;
@@ -1043,14 +1186,27 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
         "relay",
         key32
       );
-      await broadcastOpaqueSdcm({ account, kv: env.FCM_KV, wireSdcm: wire, fetchFn });
+      await broadcastOpaqueSdcm({
+        account,
+        kv: env.FCM_KV,
+        wireSdcm: wire,
+        targetRole: "viewers",
+        fetchFn,
+      });
       triggered = true;
     } else if (trigger && trigger.tsMs > lastTsMs) {
       nextLastTs = trigger.tsMs;
     }
 
-    if (nextLastTs !== lastTsMs) {
-      await env.FCM_KV.put(KV_TUYA_WATERMARK_KEY, JSON.stringify({ lastTsMs: nextLastTs }));
+    const hadErrorState = cronState.quotaBackoffUntilMs > 0 || cronState.lastErrCode !== 0;
+    if (nextLastTs !== lastTsMs || hadErrorState) {
+      await saveTuyaCronState(env, {
+        ...cronState,
+        lastTsMs: nextLastTs,
+        quotaBackoffUntilMs: 0,
+        lastErrCode: 0,
+        lastErrAtMs: 0,
+      });
     }
     return { ran: true, triggered };
   } finally {
@@ -1189,6 +1345,10 @@ export async function handleRequest(request, env, fetchFn = fetch) {
         // ignore corrupt meta
       }
     }
+    const cronState = await loadTuyaCronState(env);
+    const tuyaQuotaExhausted =
+      cronState.quotaBackoffUntilMs > Date.now() &&
+      TUYA_QUOTA_ERROR_CODES.has(cronState.lastErrCode);
     return jsonResponse(200, {
       ok: true,
       configured: account !== null,
@@ -1198,6 +1358,9 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       device_count: devices.length,
       primary_count: primaryCount,
       tuya_cron_configured: tuyaCronConfigured,
+      tuya_quota_exhausted: tuyaQuotaExhausted,
+      tuya_last_error_code: cronState.lastErrCode,
+      tuya_quota_backoff_until_ms: cronState.quotaBackoffUntilMs,
       faces_vault_ready: facesVaultReady,
       faces_vault_updated_at: facesVaultUpdatedAt,
       relay_only: true,
@@ -1318,10 +1481,20 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64Part) || b64Part.length % 4 !== 0) {
       return jsonResponse(400, { ok: false, error: "ترميز اللقطة المشفّرة غير صالح" });
     }
-    // Store ONLY opaque AES-256-GCM ciphertext with short 120s auto-expiration TTL (Worker NEVER decrypts!)
+    // Store ONLY opaque AES-256-GCM ciphertext with short 120s auto-expiration TTL (Worker NEVER decrypts!).
+    // Prefer Durable Object RAM store (ZERO KV/SQLite writes) so bursty room/door photos never hit KV's 1k/day cap.
+    const hubPut = await callCamHub(env, "photo_put", { id, sdcp }).catch(() => null);
+    if (hubPut?.status === 200) {
+      return jsonResponse(200, hubPut.data);
+    }
     const entry = JSON.stringify({ id, sdcp, ts: Date.now() });
-    await env.FCM_KV.put(`${KV_PHOTO_PREFIX}${id}`, entry, { expirationTtl: PHOTO_TTL_SEC });
-    await env.FCM_KV.put(KV_PHOTO_LATEST_KEY, entry, { expirationTtl: PHOTO_TTL_SEC });
+    const latestKey = isCamNodePhotoId(id) ? KV_PHOTO_LATEST_CAM_KEY : KV_PHOTO_LATEST_KEY;
+    try {
+      await env.FCM_KV.put(`${KV_PHOTO_PREFIX}${id}`, entry, { expirationTtl: PHOTO_TTL_SEC });
+      await env.FCM_KV.put(latestKey, entry, { expirationTtl: PHOTO_TTL_SEC });
+    } catch {
+      return jsonResponse(503, { ok: false, error: "تعذر حفظ اللقطة مؤقتاً — حاول لاحقاً" });
+    }
     return jsonResponse(200, { ok: true, id, ttl_sec: PHOTO_TTL_SEC });
   }
 
@@ -1331,19 +1504,27 @@ export async function handleRequest(request, env, fetchFn = fetch) {
     }
     const rawId = (url.searchParams.get("id") || "").trim();
     const allowLatest = url.searchParams.get("allow_latest") === "1";
+    if (rawId && rawId !== "latest" && !SAFE_PHOTO_ID_RE.test(rawId)) {
+      return jsonResponse(400, { ok: false, error: "معرّف الحدث غير صالح" });
+    }
+    const hubGet = await callCamHub(env, "photo_get", {
+      id: rawId,
+      allow_latest: allowLatest,
+    }).catch(() => null);
+    if (hubGet?.status === 200) {
+      return jsonResponse(200, hubGet.data);
+    }
     let rawRecord = null;
     if (rawId && rawId !== "latest") {
-      if (!SAFE_PHOTO_ID_RE.test(rawId)) {
-        return jsonResponse(400, { ok: false, error: "معرّف الحدث غير صالح" });
-      }
       rawRecord = await env.FCM_KV.get(`${KV_PHOTO_PREFIX}${rawId}`);
     }
     if (!rawRecord && (allowLatest || rawId === "latest")) {
-      const latestRaw = await env.FCM_KV.get(KV_PHOTO_LATEST_KEY);
+      const latestKey = isCamNodePhotoId(rawId) ? KV_PHOTO_LATEST_CAM_KEY : KV_PHOTO_LATEST_KEY;
+      const latestRaw = await env.FCM_KV.get(latestKey);
       if (latestRaw) {
         try {
           const parsedLatest = JSON.parse(latestRaw);
-          if (parsedLatest?.ts && Date.now() - Number(parsedLatest.ts) <= 95_000) {
+          if (parsedLatest?.ts && Date.now() - Number(parsedLatest.ts) <= PHOTO_LATEST_MAX_AGE_MS) {
             rawRecord = latestRaw;
           }
         } catch {
@@ -1497,6 +1678,7 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       kv: env.FCM_KV,
       wireSdcm: checked.sdcm,
       excludeToken: checked.excludeToken,
+      targetRole: checked.targetRole,
       fetchFn,
     });
     const code = summary.ok ? 200 : summary.upstream_error ? 502 : 400;
@@ -1548,17 +1730,10 @@ export async function handleRequest(request, env, fetchFn = fetch) {
   };
 
   // Prefer Durable Object hub (in-memory signaling, zero KV writes) when bound; KV path kept as legacy fallback.
-  const camHub = env?.CAMNODE_HUB
-    ? env.CAMNODE_HUB.get(env.CAMNODE_HUB.idFromName("camnode-main"))
-    : null;
+  const camHub = getCamHubStub(env);
   const camHubCall = async (op, payload) => {
-    const resp = await camHub.fetch("https://camnode-hub.internal/" + op, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload || {}),
-    });
-    const data = await resp.json();
-    return jsonResponse(resp.status, data);
+    const res = await callCamHub(env, op, payload);
+    return jsonResponse(res.status, res.data);
   };
 
   if (method === "POST" && path === "/api/camnode/signal") {
@@ -1700,9 +1875,8 @@ export async function handleRequest(request, env, fetchFn = fetch) {
 }
 
 /**
- * Single-instance SQLite-backed Durable Object hub for Camera Node E2EE signaling & status.
- * - Signals (opaque SDCSIG1 blobs) live ONLY in memory with a 90s TTL (zero storage writes).
- * - Status heartbeat is served from memory; persisted at most every 5 min to survive eviction.
+ * Single-instance SQLite-backed Durable Object hub for Camera Node E2EE signaling, status,
+ * ephemeral SDCP1 photo relay (RAM-only, 0 KV/SQLite writes), and Tuya cron watermark/backoff.
  * - Never decrypts anything: payloads stay opaque end-to-end.
  */
 export class CamNodeHub {
@@ -1710,27 +1884,75 @@ export class CamNodeHub {
     this.ctx = ctx;
     this.env = env;
     this.signals = new Map(); // key -> { sdcsig, exp }
-    this.pending = null; // { session_id, ts }
+    this.photos = new Map(); // id -> { id, sdcp, ts, exp }
+    this.latestDoorPhoto = null;
+    this.latestCamPhoto = null;
+    this.pending = null; // { session_id, ts, offer_sdcsig? }
     this.status = null; // { sdcsig, updated_at }
+    this.cronState = { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0 };
     this.lastStatusPersistAt = 0;
-    this.loaded = false;
+    this.loadPromise = null;
+    if (typeof ctx?.blockConcurrencyWhile === "function") {
+      this.loadPromise = ctx.blockConcurrencyWhile(() => this.loadFromStorage());
+    }
   }
 
-  async ensureLoaded() {
-    if (this.loaded) return;
-    this.loaded = true;
+  async loadFromStorage() {
     try {
-      const [p, s] = await Promise.all([
+      const [p, s, c] = await Promise.all([
         this.ctx.storage.get("pending"),
         this.ctx.storage.get("status"),
+        this.ctx.storage.get("cron_state"),
       ]);
-      if (p && typeof p === "object") this.pending = p;
+      if (p && typeof p === "object") {
+        this.pending = p;
+        // Restore viewer's initial seq=0 offer after DO eviction so waking camera still receives it
+        if (p.session_id && p.offer_sdcsig && Number(p.ts || 0) > 0) {
+          const key = `${p.session_id}:viewer:0000`;
+          this.signals.set(key, {
+            sdcsig: p.offer_sdcsig,
+            exp: Number(p.ts) + SIG_TTL_SEC * 1000,
+          });
+        }
+      }
       if (s && typeof s === "object") {
         this.status = s;
         this.lastStatusPersistAt = Number(s.updated_at || 0);
       }
+      if (c && typeof c === "object") {
+        this.cronState = {
+          lastTsMs: Number(c.lastTsMs || 0) || 0,
+          quotaBackoffUntilMs: Number(c.quotaBackoffUntilMs || 0) || 0,
+          lastErrCode: Number(c.lastErrCode || 0) || 0,
+          lastErrAtMs: Number(c.lastErrAtMs || 0) || 0,
+        };
+      }
     } catch {
       // Storage unavailable — continue purely in memory
+    }
+  }
+
+  async ensureLoaded() {
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromStorage();
+    }
+    await this.loadPromise;
+  }
+
+  prunePhotos(now) {
+    for (const [k, v] of this.photos) {
+      if (v.exp <= now) this.photos.delete(k);
+    }
+    if (this.latestDoorPhoto && this.latestDoorPhoto.exp <= now) this.latestDoorPhoto = null;
+    if (this.latestCamPhoto && this.latestCamPhoto.exp <= now) this.latestCamPhoto = null;
+    // Cap RAM at 24 ephemeral photos (~3.4 MB worst case)
+    if (this.photos.size > 24) {
+      const overflow = this.photos.size - 24;
+      let i = 0;
+      for (const k of this.photos.keys()) {
+        if (i++ >= overflow) break;
+        this.photos.delete(k);
+      }
     }
   }
 
@@ -1767,13 +1989,62 @@ export class CamNodeHub {
     }
     const now = Date.now();
     this.pruneSignals(now);
+    this.prunePhotos(now);
+
+    if (op === "photo_put") {
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      const sdcp = typeof body.sdcp === "string" ? body.sdcp.trim() : "";
+      const entry = { id, sdcp, ts: now, exp: now + PHOTO_TTL_SEC * 1000 };
+      this.photos.set(id, entry);
+      if (isCamNodePhotoId(id)) {
+        this.latestCamPhoto = entry;
+      } else {
+        this.latestDoorPhoto = entry;
+      }
+      return this.reply(200, { ok: true, id, ttl_sec: PHOTO_TTL_SEC });
+    }
+
+    if (op === "photo_get") {
+      const rawId = typeof body.id === "string" ? body.id.trim() : "";
+      const allowLatest = Boolean(body.allow_latest);
+      let entry = rawId && rawId !== "latest" ? this.photos.get(rawId) || null : null;
+      if (!entry && (allowLatest || rawId === "latest")) {
+        const candidate = isCamNodePhotoId(rawId) ? this.latestCamPhoto : this.latestDoorPhoto;
+        if (candidate && now - candidate.ts <= PHOTO_LATEST_MAX_AGE_MS) {
+          entry = candidate;
+        }
+      }
+      if (!entry) {
+        return this.reply(404, { ok: false, error: "not_found" });
+      }
+      return this.reply(200, { ok: true, id: entry.id, sdcp: entry.sdcp, ts: entry.ts });
+    }
+
+    if (op === "cron_state_get") {
+      return this.reply(200, { ok: true, state: this.cronState });
+    }
+
+    if (op === "cron_state_put") {
+      this.cronState = {
+        lastTsMs: Number(body.lastTsMs || 0) || 0,
+        quotaBackoffUntilMs: Number(body.quotaBackoffUntilMs || 0) || 0,
+        lastErrCode: Number(body.lastErrCode || 0) || 0,
+        lastErrAtMs: Number(body.lastErrAtMs || 0) || 0,
+      };
+      try {
+        await this.ctx.storage.put("cron_state", this.cronState);
+      } catch {
+        // non-fatal
+      }
+      return this.reply(200, { ok: true });
+    }
 
     if (op === "signal_put") {
       const { session_id: sid, from, seq, sdcsig } = body;
       const key = `${sid}:${from}:${String(seq).padStart(4, "0")}`;
       this.signals.set(key, { sdcsig, exp: now + SIG_TTL_SEC * 1000 });
       if (from === "viewer" && seq === 0) {
-        this.pending = { session_id: sid, ts: now };
+        this.pending = { session_id: sid, ts: now, offer_sdcsig: sdcsig };
         try {
           await this.ctx.storage.put("pending", this.pending);
         } catch {
@@ -1804,13 +2075,17 @@ export class CamNodeHub {
       }
       return this.reply(200, {
         ok: true,
-        pending: { ...p, age_ms: Math.max(0, now - Number(p.ts || 0)) },
+        pending: {
+          session_id: p.session_id,
+          ts: Number(p.ts || 0),
+          age_ms: Math.max(0, now - Number(p.ts || 0)),
+        },
       });
     }
 
     if (op === "status_put") {
       this.status = { sdcsig: body.sdcsig, updated_at: now };
-      if (now - this.lastStatusPersistAt >= 300_000) {
+      if (now - this.lastStatusPersistAt >= CAM_STATUS_PERSIST_INTERVAL_MS) {
         this.lastStatusPersistAt = now;
         try {
           await this.ctx.storage.put("status", this.status);
@@ -1853,9 +2128,13 @@ export class CamNodeHub {
 
 export default {
   async fetch(request, env, _ctx) {
-    return handleRequest(request, env, fetch);
+    try {
+      return await handleRequest(request, env, fetch);
+    } catch {
+      return jsonResponse(503, { ok: false, error: "الوسيط السحابي مشغول مؤقتاً — حاول لاحقاً" });
+    }
   },
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(runOptionalTuyaShadowCron(env, fetch));
+    ctx.waitUntil(runOptionalTuyaShadowCron(env, fetch).catch(() => {}));
   },
 };

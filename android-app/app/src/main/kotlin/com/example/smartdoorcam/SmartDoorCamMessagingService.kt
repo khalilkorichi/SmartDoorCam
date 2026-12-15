@@ -259,21 +259,50 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 FcmWakeEventKind.CAM_ALERT -> {
                     // Urgent audio/motion alert from the Android Camera Node -> alert all viewer/family phones!
                     if (role == DeviceRole.CAMERA_NODE) return false
-                    val camJpeg = runCatching {
-                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(appCtx, cfg, payload.eventId)
+                    var camJpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = payload.eventId,
+                            allowLatestFallback = false
+                        )
                     }.getOrNull()
+                    if (camJpeg == null) {
+                        // Brief single retry if FCM wake beat the photo upload completion
+                        runCatching { Thread.sleep(1_200L) }
+                        camJpeg = runCatching {
+                            FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                                context = appCtx,
+                                cfg = cfg,
+                                eventId = payload.eventId,
+                                allowLatestFallback = false
+                            )
+                        }.getOrNull()
+                    }
                     val camSnapUrl = camJpeg?.let { bytes ->
                         runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, bytes, "camnode").second }.getOrNull()
                     }
                     val camName = cfg.roomCameraName.ifBlank { "كاميرا الغرفة" }
-                    val isSound = payload.eventId.contains("sound") || payload.eventId.contains("urgent")
-                    val title = if (isSound) "تنبيه فوري — $camName" else "نشاط في $camName"
-                    val details = if (isSound) "تم رصد صوت مرتفع أو حركة مفاجئة" else "تم رصد حركة في الغرفة"
+                    val evIdLower = payload.eventId.lowercase(java.util.Locale.ROOT)
+                    val (roomKind, severity, title, details) = when {
+                        evIdLower.contains("urgent") -> arrayOf(
+                            "room_urgent", "critical", "تنبيه فوري — $camName", "رصد صوت مرتفع وحركة مفاجئة"
+                        )
+                        evIdLower.contains("sound") -> arrayOf(
+                            "room_sound", "critical", "صوت مرتفع — $camName", "رصد صوت مرتفع في الغرفة"
+                        )
+                        evIdLower.contains("intense") -> arrayOf(
+                            "room_intense_motion", "critical", "حركة مفاجئة — $camName", "رصد حركة قوية في الغرفة"
+                        )
+                        else -> arrayOf(
+                            "room_motion", "warning", "حركة في $camName", "رصد حركة داخل الغرفة"
+                        )
+                    }
                     runCatching {
                         LocalMediaStore.pushEvent(
                             ctx = appCtx,
-                            kind = if (isSound) "room_urgent" else "room_motion",
-                            severity = "critical",
+                            kind = roomKind,
+                            severity = severity,
                             title = title,
                             details = details,
                             snapshotUrl = camSnapUrl
@@ -282,8 +311,8 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                     SmartNotificationCenter.dispatchSync(
                         ctx = appCtx,
                         payload = NotificationEventPayload(
-                            kind = "suspicious_night",
-                            severity = "critical",
+                            kind = roomKind,
+                            severity = severity,
                             title = title,
                             details = details,
                             snapshotUrl = camSnapUrl,

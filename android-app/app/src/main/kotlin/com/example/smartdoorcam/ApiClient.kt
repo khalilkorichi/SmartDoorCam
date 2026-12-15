@@ -195,6 +195,7 @@ object AppPrefs {
     private const val KEY_CONFIRM_CELL = "confirm_on_cellular"
     private const val KEY_ONDEVICE_AI = "on_device_ai_enabled"
     private const val KEY_CLOUD_POLL = "cloud_poll_seconds"
+    private const val KEY_CLOUD_POLL_V3405_MIG = "cloud_poll_v3405_migrated"
     private const val KEY_SILENT_CLOSE = "silent_close_enabled"
     private const val KEY_SILENT_V316_MIG = "silent_close_v316_migrated"
     private const val KEY_NOTIFY_PEOPLE = "notify_people_faces"
@@ -259,7 +260,9 @@ object AppPrefs {
             },
             confirmOnCellular = sp.getBoolean(KEY_CONFIRM_CELL, true),
             onDeviceAiEnabled = sp.getBoolean(KEY_ONDEVICE_AI, true),
-            cloudPollSeconds = sp.getInt(KEY_CLOUD_POLL, 0),
+            cloudPollSeconds = sp.getInt(KEY_CLOUD_POLL, 0).let { raw ->
+                if (!sp.getBoolean(KEY_CLOUD_POLL_V3405_MIG, false) && raw in 1..179) 0 else raw
+            },
             silentCloseEnabled = if (sp.getBoolean(KEY_SILENT_V316_MIG, false)) sp.getBoolean(KEY_SILENT_CLOSE, false) else false,
             notifyPeopleFaces = sp.getBoolean(KEY_NOTIFY_PEOPLE, true),
             notifyMotionAndSecurity = sp.getBoolean(KEY_NOTIFY_SECURITY, true),
@@ -308,6 +311,14 @@ object AppPrefs {
                 // One-time migration to clean per-session protocol:302 disconnect so closed/stalled streams NEVER leak camera slots!
                 sp.edit().putBoolean(KEY_SILENT_CLOSE, false).putBoolean(KEY_SILENT_V316_MIG, true).apply()
             }
+            if (!sp.getBoolean(KEY_CLOUD_POLL_V3405_MIG, false)) {
+                // One-time quota-safety migration: legacy 15/20/30s HTTP shadow polling burns up to 172,800 Tuya API
+                // calls/month (6.6x the 26,000 trial quota). Reset to 0 so instant Pulsar WSS handles alerts at 0 API cost.
+                val prevPoll = sp.getInt(KEY_CLOUD_POLL, 0)
+                val ed = sp.edit().putBoolean(KEY_CLOUD_POLL_V3405_MIG, true)
+                if (prevPoll in 1..179) ed.putInt(KEY_CLOUD_POLL, 0)
+                ed.apply()
+            }
             val savedMode = sp.getString(KEY_CONN_MODE, "webrtc") ?: "webrtc"
             val savedNav = sp.getString(KEY_NAV_POS, "bottom") ?: "bottom"
             val savedOp = sp.getString(KEY_OP_MODE, "direct_cloud") ?: "direct_cloud"
@@ -336,7 +347,9 @@ object AppPrefs {
                 },
                 confirmOnCellular = sp.getBoolean(KEY_CONFIRM_CELL, true),
                 onDeviceAiEnabled = sp.getBoolean(KEY_ONDEVICE_AI, true),
-                cloudPollSeconds = sp.getInt(KEY_CLOUD_POLL, 0),
+                cloudPollSeconds = sp.getInt(KEY_CLOUD_POLL, 0).let { raw ->
+                if (!sp.getBoolean(KEY_CLOUD_POLL_V3405_MIG, false) && raw in 1..179) 0 else raw
+            },
                 silentCloseEnabled = sp.getBoolean(KEY_SILENT_CLOSE, false),
                 notifyPeopleFaces = sp.getBoolean(KEY_NOTIFY_PEOPLE, true),
                 notifyMotionAndSecurity = sp.getBoolean(KEY_NOTIFY_SECURITY, true),
@@ -585,7 +598,8 @@ object DoorApiClient {
         cfg: ServerConfig,
         wireSdcm: String,
         excludeToken: String = "",
-        relayTokenOverride: String = ""
+        relayTokenOverride: String = "",
+        targetRole: String = ""
     ): Boolean {
         if (!wireSdcm.startsWith(FcmPrivacyEngine.WIRE_PREFIX) ||
             wireSdcm.toByteArray(Charsets.UTF_8).size >= FcmPrivacyEngine.MAX_WIRE_BYTES
@@ -600,6 +614,10 @@ object DoorApiClient {
         val body = JSONObject().put("sdcm", wireSdcm)
         if (excludeToken.isNotBlank()) {
             body.put("exclude_token", excludeToken.trim())
+        }
+        val cleanTarget = targetRole.trim().lowercase(java.util.Locale.US)
+        if (cleanTarget == "viewers" || cleanTarget == "camera_node") {
+            body.put("target_role", cleanTarget)
         }
         return requestJsonSync(targetCfg, "/api/fcm/wake", "POST", body).optBoolean("ok", false)
     }

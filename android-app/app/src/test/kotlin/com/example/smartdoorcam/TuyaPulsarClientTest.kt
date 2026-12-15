@@ -128,13 +128,18 @@ class TuyaPulsarClientTest {
 
     @Test
     fun enforcesRfc6455HandshakeGuardsFallbackPollPolicyOversizedFrameAndMidFrameTimeout() {
-        // Data-safe fallback shadow-poll policy when configuredPoll == 0:
-        // OFFLINE & permanent SERVICE_UNAVAILABLE stay 0 (zero silent quota/battery burn); RECONNECTING uses gentle 60s
+        // Quota-safe fallback shadow-poll policy:
+        // - CONNECTED Pulsar returns 0 even if configuredPoll > 0 (avoids burning 26k/mo Tuya trial quota!)
+        // - OFFLINE & permanent SERVICE_UNAVAILABLE stay 0; RECONNECTING uses gentle 300s (5m)
+        // - Legacy aggressive configuredPoll (e.g. 30s) is clamped to >= 180s when Pulsar is disconnected
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.OFFLINE))
+        assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(30, true, PulsarConnectionState.OFFLINE))
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.SERVICE_UNAVAILABLE))
-        assertEquals(60, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.RECONNECTING))
+        assertEquals(300, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.RECONNECTING))
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, true, PulsarConnectionState.CONNECTED))
-        assertEquals(30, TuyaPulsarProtocol.effectiveFallbackPollSeconds(30, true, PulsarConnectionState.CONNECTED))
+        assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(30, true, PulsarConnectionState.CONNECTED))
+        assertEquals(180, TuyaPulsarProtocol.effectiveFallbackPollSeconds(30, true, PulsarConnectionState.RECONNECTING))
+        assertEquals(300, TuyaPulsarProtocol.effectiveFallbackPollSeconds(300, true, PulsarConnectionState.RECONNECTING))
         assertEquals(0, TuyaPulsarProtocol.effectiveFallbackPollSeconds(0, false, PulsarConnectionState.DISABLED))
 
         // HTTP 403 returns 403 cleanly (triggering service-unavailable 5m backoff & 15s shadow fallback)

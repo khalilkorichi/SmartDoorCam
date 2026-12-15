@@ -274,11 +274,17 @@ object CameraNodeRelayClient {
                 secretKey32 = key
             )
             val selfTok = SecureCredentialsStore.loadFcmDeviceToken(ctx)
+            val targetRole = if (eventKind == FcmWakeEventKind.CAM_STREAM || eventKind == FcmWakeEventKind.CAM_RESET) {
+                "camera_node"
+            } else {
+                "viewers"
+            }
             DoorApiClient.relayEncryptedWakeSync(
                 cfg = cfg,
                 wireSdcm = wire,
                 excludeToken = selfTok,
-                relayTokenOverride = relayTok
+                relayTokenOverride = relayTok,
+                targetRole = targetRole
             )
         } catch (_: Exception) {
             false

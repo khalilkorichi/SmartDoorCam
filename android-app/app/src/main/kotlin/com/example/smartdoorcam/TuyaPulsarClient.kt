@@ -318,21 +318,26 @@ object TuyaPulsarProtocol {
 
     /**
      * Computes effective fallback shadow-poll interval when Pulsar instant push is unavailable:
-     * - Honors explicit user `configuredPollSeconds > 0`.
+     * - Returns `0` while Pulsar instant push is `CONNECTED` (prevents redundant HTTP polling from
+     *   burning Tuya IoT Core's 26,000 calls/month trial quota!).
      * - Never activates background polling when `OFFLINE` (0 bytes, 0 WakeLock wakeups).
-     * - Never silently overrides `configuredPollSeconds == 0` into high-frequency polling when
-     *   Tuya Message Service is permanently `SERVICE_UNAVAILABLE` (401/403/404).
-     * - Uses a gentle 60s transient fallback ONLY while `RECONNECTING`.
+     * - Honors explicit user `configuredPollSeconds > 0` (clamped to >= 180s when Pulsar is enabled)
+     *   strictly while Pulsar is not connected.
+     * - Uses a quota-safe 300s (5m) transient fallback while `RECONNECTING`.
      */
     fun effectiveFallbackPollSeconds(
         configuredPollSeconds: Int,
         pulsarInstantEnabled: Boolean,
         pulsarState: PulsarConnectionState
     ): Int {
-        if (configuredPollSeconds > 0) return configuredPollSeconds
+        if (pulsarState == PulsarConnectionState.OFFLINE) return 0
+        if (pulsarInstantEnabled && pulsarState == PulsarConnectionState.CONNECTED) return 0
+        if (configuredPollSeconds > 0) {
+            return configuredPollSeconds.coerceAtLeast(180)
+        }
         if (!pulsarInstantEnabled) return 0
         return when (pulsarState) {
-            PulsarConnectionState.RECONNECTING -> 60
+            PulsarConnectionState.RECONNECTING -> 300
             else -> 0
         }
     }

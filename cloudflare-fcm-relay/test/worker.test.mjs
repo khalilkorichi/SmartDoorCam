@@ -774,3 +774,149 @@ test("Camera Node signaling routes through the Durable Object hub with ZERO KV w
 
   assert.equal(kvWrites, 0, "camnode routes must never write to KV when the hub is bound");
 });
+
+test("DO photo relay uses ZERO KV writes, isolates door vs room latest photos, and recovers seq=0 offer across restart", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  let kvWrites = 0;
+  const origPut = kv.put.bind(kv);
+  kv.put = async (...a) => { kvWrites++; return origPut(...a); };
+  const storageMap = new Map();
+  const makeHub = () =>
+    new CamNodeHub(
+      {
+        storage: {
+          async get(k) { return storageMap.get(k); },
+          async put(k, v) { storageMap.set(k, v); },
+          async delete(k) { storageMap.delete(k); },
+        },
+      },
+      {}
+    );
+  let hub = makeHub();
+  const relayToken = "relay-photo-isolation-token-0123456789";
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: relayToken,
+    CAMNODE_HUB: {
+      idFromName: (n) => n,
+      get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }),
+    },
+  };
+  const h = { authorization: `Bearer ${relayToken}`, "content-type": "application/json" };
+  const base = "https://relay.example.workers.dev";
+  const doorBlob = "SDCP1:" + Buffer.alloc(64, 0x11).toString("base64");
+  const roomBlob = "SDCP1:" + Buffer.alloc(64, 0x22).toString("base64");
+
+  await handleRequest(new Request(`${base}/api/fcm/photo`, { method: "POST", headers: h, body: JSON.stringify({ id: "mot_1001", sdcp: doorBlob }) }), env);
+  await handleRequest(new Request(`${base}/api/fcm/photo`, { method: "POST", headers: h, body: JSON.stringify({ id: "cam_room_motion_1002", sdcp: roomBlob }) }), env);
+
+  // Door cron allow_latest=1 MUST still get the door photo, NOT the newer room photo!
+  const doorLatest = await (await handleRequest(new Request(`${base}/api/fcm/photo?id=cf_1005&allow_latest=1`, { headers: h }), env)).json();
+  assert.equal(doorLatest.id, "mot_1001");
+  assert.equal(doorLatest.sdcp, doorBlob);
+
+  // Room exact & allow_latest=1 MUST get the room photo, NOT the door photo!
+  const roomLatest = await (await handleRequest(new Request(`${base}/api/fcm/photo?id=cam_room_sound_1009&allow_latest=1`, { headers: h }), env)).json();
+  assert.equal(roomLatest.id, "cam_room_motion_1002");
+  assert.equal(roomLatest.sdcp, roomBlob);
+
+  // Post viewer offer seq=0, then simulate DO eviction by constructing a fresh CamNodeHub on same storage
+  const offerBlob = "SDCSIG1:" + bytesToBase64(crypto.randomBytes(64));
+  await handleRequest(new Request(`${base}/api/camnode/signal`, { method: "POST", headers: h, body: JSON.stringify({ session_id: "sess_evict_1", from: "viewer", seq: 0, sdcsig: offerBlob }) }), env);
+  hub = makeHub();
+  const pendJson = await (await handleRequest(new Request(`${base}/api/camnode/signal?mode=pending`, { headers: h }), env)).json();
+  assert.equal(pendJson.pending.session_id, "sess_evict_1");
+  assert.equal("offer_sdcsig" in pendJson.pending, false, "pending_get must not expose offer blob");
+  const sigJson = await (await handleRequest(new Request(`${base}/api/camnode/signal?session_id=sess_evict_1&from=viewer&since_seq=-1`, { headers: h }), env)).json();
+  assert.equal(sigJson.items.length, 1);
+  assert.equal(sigJson.items[0].sdcsig, offerBlob);
+
+  assert.equal(kvWrites, 0, "ephemeral photos and signaling must incur zero KV writes when DO hub is bound");
+});
+
+test("Tuya shadow cron latches 60-min backoff on code 28841004 and caches device list + respects target_role", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  let listCalls = 0;
+  const origList = kv.list.bind(kv);
+  kv.list = async (...a) => { listCalls++; return origList(...a); };
+  const storageMap = new Map();
+  const hub = new CamNodeHub(
+    {
+      storage: {
+        async get(k) { return storageMap.get(k); },
+        async put(k, v) { storageMap.set(k, v); },
+        async delete(k) { storageMap.delete(k); },
+      },
+    },
+    {}
+  );
+  const famKey = Uint8Array.from({ length: 32 }, (_, i) => i + 9);
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: "cron-quota-backoff-token-0123456789",
+    FIREBASE_SERVICE_ACCOUNT_JSON: generateTestServiceAccountJson("smartdoorcam-quota"),
+    FAMILY_E2EE_KEY_B64: bytesToBase64(famKey),
+    TUYA_ENDPOINT: "https://openapi.tuyaeu.com",
+    TUYA_ACCESS_ID: "aid_quota",
+    TUYA_ACCESS_SECRET: "asec_quota",
+    TUYA_DEVICE_ID: "dev_quota",
+    CAMNODE_HUB: {
+      idFromName: (n) => n,
+      get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }),
+    },
+  };
+  let shadowCalls = 0;
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/v1.0/token")) {
+      return new Response(JSON.stringify({ success: true, result: { access_token: "tok_q", expire_time: 7200 } }), { status: 200 });
+    }
+    if (s.includes("/shadow/properties")) {
+      shadowCalls++;
+      return new Response(JSON.stringify({ success: false, code: 28841004, msg: "IoT Core trial quota is exhausted." }), { status: 200 });
+    }
+    if (s.includes("oauth2.googleapis.com")) {
+      return new Response(JSON.stringify({ access_token: "ya29.q", expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes("fcm.googleapis.com")) {
+      return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${s}`);
+  };
+
+  const r1 = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(r1.reason, "tuya_quota_exhausted");
+  assert.equal(r1.code, 28841004);
+  assert.equal(shadowCalls, 1);
+
+  // Second run within 60-min window MUST back off with 0 Tuya calls
+  const r2 = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(r2.ran, false);
+  assert.equal(r2.reason, "tuya_quota_backoff");
+  assert.equal(shadowCalls, 1);
+
+  // /api/fcm/status reports tuya_quota_exhausted=true
+  const h = { authorization: `Bearer ${env.RELAY_API_TOKEN}`, "content-type": "application/json" };
+  const base = "https://relay.example.workers.dev";
+  const st = await (await handleRequest(new Request(`${base}/api/fcm/status`, { headers: h }), env)).json();
+  assert.equal(st.tuya_quota_exhausted, true);
+  assert.equal(st.tuya_last_error_code, 28841004);
+
+  // Register primary + camera_node and verify target_role routing + cached kv.list
+  const tokPrimary = "fcm_tok_primary_role_test_1234567890";
+  const tokCam = "fcm_tok_camnode_role_test_1234567890";
+  await handleRequest(new Request(`${base}/api/fcm/register`, { method: "POST", headers: h, body: JSON.stringify({ token: tokPrimary, role: "primary", label: "S21" }) }), env);
+  await handleRequest(new Request(`${base}/api/fcm/register`, { method: "POST", headers: h, body: JSON.stringify({ token: tokCam, role: "camera_node", label: "Redmi" }) }), env);
+  const listsAfterReg = listCalls;
+
+  const wire = await encryptWakePayload("cam_stream", Date.now(), "s_1234", "camnode", famKey);
+  const wCam = await (await handleRequest(new Request(`${base}/api/fcm/wake`, { method: "POST", headers: h, body: JSON.stringify({ sdcm: wire, exclude_token: tokPrimary, target_role: "camera_node" }) }), env, mockFetch)).json();
+  assert.equal(wCam.delivered, 1);
+
+  const wireDoor = await encryptWakePayload("motion", Date.now(), "m_1234", "relay", famKey);
+  const wViewers = await (await handleRequest(new Request(`${base}/api/fcm/wake`, { method: "POST", headers: h, body: JSON.stringify({ sdcm: wireDoor, target_role: "viewers" }) }), env, mockFetch)).json();
+  assert.equal(wViewers.delivered, 1);
+  assert.equal(listCalls, listsAfterReg, "subsequent wakes must reuse cached device list without extra kv.list calls");
+});

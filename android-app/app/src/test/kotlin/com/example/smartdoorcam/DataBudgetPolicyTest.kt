@@ -205,11 +205,11 @@ class DataBudgetPolicyTest {
             )
         )
 
-        // 3) Foreground polling pauses completely when backgrounded (null) and relaxes off LIVE tab
+        // 3) Foreground polling pauses completely when backgrounded (null) and relaxes off LIVE tab (quota-safe 5m/10m for direct cloud)
         assertNull(DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, true, false, false))
-        assertEquals(120_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, true, false, true))
-        assertEquals(90_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, true, true, true))
-        assertEquals(300_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, false, false, true))
+        assertEquals(300_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, true, false, true))
+        assertEquals(300_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, true, true, true))
+        assertEquals(600_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(true, false, false, true))
         assertEquals(20_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(false, true, false, true))
         assertEquals(60_000L, DataBudgetDecisions.resolveForegroundHealthPollIntervalMs(false, false, false, true))
 

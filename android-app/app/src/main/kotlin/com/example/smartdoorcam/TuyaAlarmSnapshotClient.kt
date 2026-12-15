@@ -106,6 +106,10 @@ object TuyaAlarmSnapshotProtocol {
     fun isPermanentPermissionError(errorCode: Int): Boolean =
         errorCode == 28841106 || errorCode == 28841101 || errorCode == 28841105 || errorCode == 1106
 
+    /** Tuya OpenAPI error codes indicating IoT Core trial quota exhaustion or expired cloud subscription. */
+    fun isQuotaError(errorCode: Int): Boolean =
+        errorCode == 28841004 || errorCode == 28841002 || errorCode == 28841006
+
     /**
      * Strict freshness + expiry guard for shadow-fetched alarm snapshots so a stale hours-old photo
      * of a previous visitor can NEVER be mistaken for the person currently at the door.
@@ -681,7 +685,7 @@ object TuyaAlarmSnapshotClient {
     private const val HISTORY_PREFS_NAME = "sdc_cloud_history_sync"
     private const val KEY_LAST_BACKFILL_CURSOR_MS = "last_backfill_cursor_ms"
     private const val KEY_HANDLED_TRIGGER_SECS = "handled_trigger_secs"
-    private const val BACKFILL_MIN_INTERVAL_MS = 30_000L
+    private const val BACKFILL_MIN_INTERVAL_MS = 300_000L
     private const val MAX_BACKFILL_SNAPSHOTS_PER_SYNC = 8
     private const val MAX_ENRICH_SNAPSHOTS_PER_SYNC = 8
     private const val V1_ALARM_LOG_CODES = "initiative_message,doorbell_pic"
@@ -773,6 +777,7 @@ object TuyaAlarmSnapshotClient {
         allowLogLookup: Boolean = false
     ): InstantSnapshotResult? {
         if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(creds.deviceId)) return null
+        if (TuyaCloudClient.isQuotaExhaustedNow(creds)) return null
         val t0 = System.currentTimeMillis()
         val connectTimeout = if (fastDoorbellTimeout) FAST_DOORBELL_CONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS
         val readTimeout = if (fastDoorbellTimeout) FAST_DOORBELL_READ_TIMEOUT_MS else READ_TIMEOUT_MS
@@ -796,7 +801,7 @@ object TuyaAlarmSnapshotClient {
                 resolveFromPayloadSync(creds, shadowPayload, t0, fromShadow = true, connectTimeout, readTimeout)?.let { return it }
             }
             // Tier 3b: Targeted v1 logs lookup when shadow was overwritten or delayed past shadow window
-            if (allowLogLookup && expectedEventTsMs > 0L && !isFeatureCachedUnsupported(creds, "movement_configs", t0)) {
+            if (allowLogLookup && expectedEventTsMs > 0L && !TuyaCloudClient.isQuotaExhaustedNow(creds) && !isFeatureCachedUnsupported(creds, "movement_configs", t0)) {
                 val logPayload = fetchAlarmPayloadFromLogsSync(
                     creds = creds,
                     expectedEventTsMs = expectedEventTsMs,
@@ -810,8 +815,8 @@ object TuyaAlarmSnapshotClient {
         }
 
         // Tier 4: Fast Tuya Camera Service cloud capture (~1–2s, zero WebRTC slot burn!)
-        // Skip immediately (0ms!) if previously denied (1106) on this Smart Home device.
-        if (allowCloudCaptureFallback && !isFeatureCachedUnsupported(creds, "camera_capture", t0)) {
+        // Skip immediately (0ms!) if previously denied (1106) or IoT Core quota is exhausted.
+        if (allowCloudCaptureFallback && !TuyaCloudClient.isQuotaExhaustedNow(creds) && !isFeatureCachedUnsupported(creds, "camera_capture", t0)) {
             captureViaCameraServiceSync(creds, t0, connectTimeout, readTimeout)?.let { return it }
         }
 
@@ -911,6 +916,9 @@ object TuyaAlarmSnapshotClient {
         if (!creds.isConfigured() || !TuyaAlarmSnapshotProtocol.isValidDeviceId(devId)) {
             return TypedTriggerShadow()
         }
+        if (TuyaCloudClient.isQuotaExhaustedNow(creds)) {
+            return TypedTriggerShadow()
+        }
         val shadow = TuyaCloudClient.signedRequestSync(
             creds,
             "GET",
@@ -969,7 +977,12 @@ object TuyaAlarmSnapshotClient {
 
         synchronized(backfillLock) {
             val nowMs = System.currentTimeMillis()
-            if (!force && (nowMs - lastBackfillAttemptMs) < BACKFILL_MIN_INTERVAL_MS) return 0
+            if (force) {
+                TuyaCloudClient.clearQuotaBackoff()
+            } else {
+                if (TuyaCloudClient.isQuotaExhaustedNow(creds, nowMs)) return 0
+                if ((nowMs - lastBackfillAttemptMs) < BACKFILL_MIN_INTERVAL_MS) return 0
+            }
             lastBackfillAttemptMs = nowMs
 
             val sp = appCtx.getSharedPreferences(HISTORY_PREFS_NAME, Context.MODE_PRIVATE)
@@ -1002,25 +1015,33 @@ object TuyaAlarmSnapshotClient {
             }
 
             // Prefer /v1.0/devices/{id}/logs?codes=initiative_message,doorbell_pic&type=7 (returns 30 pure alarm
-            // entries with plaintext [bucket,path,aesKey] tuples, free of motion_switch/sd_status noise),
-            // falling back to unfiltered type=7 and /v2.0/cloud/thing/{id}/report-logs if empty.
+            // entries with plaintext [bucket,path,aesKey] tuples, free of motion_switch/sd_status noise).
+            // Only fall back when the primary endpoint returned a non-quota error — NEVER burn 2 extra API calls
+            // when success=true simply means 0 new events occurred!
             val v1FilteredPath = "/v1.0/devices/$devId/logs?codes=$V1_ALARM_LOG_CODES&end_time=$nowMs&size=30&start_time=$startMs&type=7"
             val v1FilteredResp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1FilteredPath) }.getOrNull()
-            var parsed = if (v1FilteredResp?.optBoolean("success", false) == true) {
+            val v1FilteredOk = v1FilteredResp?.optBoolean("success", false) == true
+            if (v1FilteredResp != null && !v1FilteredOk && TuyaAlarmSnapshotProtocol.isQuotaError(v1FilteredResp.optInt("code", 0))) {
+                return 0
+            }
+            var parsed = if (v1FilteredOk) {
                 TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1FilteredResp.toString())
             } else emptyList()
-            if (parsed.isEmpty()) {
+            if (!v1FilteredOk && parsed.isEmpty()) {
                 val v1Path = "/v1.0/devices/$devId/logs?end_time=$nowMs&size=30&start_time=$startMs&type=7"
                 val v1Resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", v1Path) }.getOrNull()
-                if (v1Resp?.optBoolean("success", false) == true) {
-                    parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1Resp.toString())
+                val v1Ok = v1Resp?.optBoolean("success", false) == true
+                if (v1Resp != null && !v1Ok && TuyaAlarmSnapshotProtocol.isQuotaError(v1Resp.optInt("code", 0))) {
+                    return 0
                 }
-            }
-            if (parsed.isEmpty()) {
-                val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
-                val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
-                if (!resp.optBoolean("success", false)) return 0
-                parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+                if (v1Ok) {
+                    parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(v1Resp.toString())
+                } else {
+                    val path = "/v2.0/cloud/thing/$devId/report-logs?codes=initiative_message,doorbell_pic,doorbell_active,movement_detect_pic,alarm_message&end_time=$nowMs&size=30&start_time=$startMs"
+                    val resp = runCatching { TuyaCloudClient.signedRequestSync(creds, "GET", path) }.getOrNull() ?: return 0
+                    if (!resp.optBoolean("success", false)) return 0
+                    parsed = TuyaAlarmSnapshotProtocol.parseReportLogsEntries(resp.toString())
+                }
             }
             if (parsed.isEmpty()) return 0
 
@@ -1054,7 +1075,7 @@ object TuyaAlarmSnapshotClient {
                     maxMatches = MAX_ENRICH_SNAPSHOTS_PER_SYNC
                 )
                 for ((localEventId, entry) in pairs) {
-                    if (isFeatureCachedUnsupported(creds, "movement_configs", System.currentTimeMillis())) break
+                    if (TuyaCloudClient.isQuotaExhaustedNow(creds) || isFeatureCachedUnsupported(creds, "movement_configs", System.currentTimeMillis())) break
                     val payload = entry.alarmPayload ?: continue
                     val snap = runCatching {
                         fetchAlarmSnapshotSync(
@@ -1158,6 +1179,7 @@ object TuyaAlarmSnapshotClient {
 
                 val payload = entry.alarmPayload
                 val canTrySnap = payload != null &&
+                    !TuyaCloudClient.isQuotaExhaustedNow(creds) &&
                     (payload.directHttpsUrl != null || (canFetchImportPics && payload.encryptedRef != null))
                 if (canTrySnap && attemptedSnaps < MAX_BACKFILL_SNAPSHOTS_PER_SYNC) {
                     attemptedSnaps++

@@ -323,11 +323,18 @@ class MainActivity : ComponentActivity() {
                 runtimeReady = true
                 // Offload WorkManager Room DB enqueue, FGS start, and update check strictly to Dispatchers.IO (0 Main-Thread IPC!)
                 launch(Dispatchers.IO) {
+                    val isCameraNode = fullCfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE
                     if (fullCfg.alertsEnabled) {
                         MonitorWatchdogWorker.schedule(appCtx)
-                        AlertMonitorService.ensureRunning(appCtx)
+                        if (isCameraNode) {
+                            AlertMonitorService.stopIfRunning(appCtx)
+                        } else {
+                            AlertMonitorService.ensureRunning(appCtx)
+                        }
                     } else {
                         MonitorWatchdogWorker.cancel(appCtx)
+                        AlertMonitorService.stopIfRunning(appCtx)
+                        if (isCameraNode) CameraNodeService.stopMonitoring(appCtx)
                     }
                     AppUpdateDownloader.hydrateSavedMeta(appCtx)
                     if (fullCfg.autoCheckUpdates) {
@@ -371,12 +378,30 @@ class MainActivity : ComponentActivity() {
                                 onCameraMountedChanged = { cameraMountedForDestroy = it },
                                 onUpdateConfig = { next ->
                                     val prevAutoUpdates = serverCfg.autoCheckUpdates
+                                    val prevRole = serverCfg.resolvedDeviceRole()
+                                    val nextRole = next.resolvedDeviceRole()
                                     serverCfg = next
                                     latestServerCfgForDestroy = next
                                     TuyaWebRtcMqttManager.silentCloseEnabled = next.silentCloseEnabled
                                     // Serialized off-main-thread persistence (prevents out-of-order writes on rapid taps!)
                                     prefsSaveExecutor.execute {
                                         AppPrefs.save(applicationContext, next)
+                                        if (prevRole != nextRole) {
+                                            if (nextRole == DeviceRole.CAMERA_NODE) {
+                                                AlertMonitorService.stopIfRunning(applicationContext)
+                                            } else if (prevRole == DeviceRole.CAMERA_NODE) {
+                                                CameraNodeService.stopMonitoring(applicationContext)
+                                            }
+                                            if (next.fcmEnabled) {
+                                                runCatching {
+                                                    FcmFamilyKeyManager.syncRegistrationBlocking(
+                                                        context = applicationContext,
+                                                        cfg = next,
+                                                        syncFamilyKeyIfPrimary = (nextRole == DeviceRole.PRIMARY)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         if (prevAutoUpdates != next.autoCheckUpdates) {
                                             if (next.autoCheckUpdates) {
                                                 UpdateCheckWorker.schedule(applicationContext)
@@ -390,11 +415,12 @@ class MainActivity : ComponentActivity() {
                                     // Queue on prefsSaveExecutor so AppPrefs.save(next) ALWAYS completes strictly
                                     // BEFORE AlertMonitorService reads config & wakes its cloud polling loop!
                                     prefsSaveExecutor.execute {
-                                        if (enabled) {
+                                        val isCamNode = latestServerCfgForDestroy?.resolvedDeviceRole() == DeviceRole.CAMERA_NODE
+                                        if (enabled && !isCamNode) {
                                             MonitorWatchdogWorker.schedule(applicationContext)
                                             AlertMonitorService.ensureRunning(applicationContext, wakeImmediate = true)
                                         } else {
-                                            MonitorWatchdogWorker.cancel(applicationContext)
+                                            if (!enabled) MonitorWatchdogWorker.cancel(applicationContext)
                                             AlertMonitorService.stopIfRunning(applicationContext)
                                         }
                                     }
@@ -971,12 +997,13 @@ fun SmartDoorCamRoot(
             var currentCfg = serverCfg
             val nowMs = System.currentTimeMillis()
             if (DoorRepository.usesDirectCloud(currentCfg)) {
+                val isCamNode = currentCfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE
                 // ZERO Network Waterfall: load ALL local data immediately in parallel WITH remote Tuya Cloud health!
                 val eventsDef = async { DoorRepository.getEvents(context, currentCfg) }
                 val facesDef = async { DoorRepository.getFaces(context, currentCfg) }
                 val recsDef = async { DoorRepository.getRecordings(context, currentCfg) }
                 val cfgDef = async { DoorRepository.getFullConfig(context, currentCfg) }
-                val healthDef = async { DoorRepository.getHealth(context, currentCfg, forceRefresh = manual) }
+                val healthDef = if (isCamNode) null else async { DoorRepository.getHealth(context, currentCfg, forceRefresh = manual) }
 
                 events = eventsDef.await()
                 faces = facesDef.await()
@@ -988,13 +1015,17 @@ fun SmartDoorCamRoot(
                 lastSeenLocalDataVersion = LocalMediaStore.dataVersion.get()
                 initialLocalLoaded = true
 
+                if (healthDef == null) {
+                    initialHealthLoaded = true
+                } else {
                 val h = healthDef.await()
                 health = h
                 initialHealthLoaded = true
                 if (h.ok) everConnected = true
                 // Sync any missed doorway events from Tuya report-logs on manual refresh (await)
-                // or asynchronously on first launch hydration (0 cold-start stall, skipped on HOME_SERVER_CLIENT)
-                val allowCloudBackfill = h.ok && currentCfg.resolvedDeviceRole() != DeviceRole.HOME_SERVER_CLIENT
+                // or asynchronously on first launch hydration (skipped on HOME_SERVER_CLIENT & CAMERA_NODE)
+                val curRole = currentCfg.resolvedDeviceRole()
+                val allowCloudBackfill = h.ok && curRole != DeviceRole.HOME_SERVER_CLIENT && curRole != DeviceRole.CAMERA_NODE
                 if (allowCloudBackfill && manual) {
                     val syncedAdded = withContext(Dispatchers.IO) {
                         runCatching {
@@ -1046,6 +1077,7 @@ fun SmartDoorCamRoot(
                         }
                     }
                 }
+                }
             } else {
                 var h = DoorRepository.getHealth(context, currentCfg, forceRefresh = manual)
                 // Only run 254-host LAN subnet scan on explicit manual refresh — NEVER auto-scan on cold launch!
@@ -1087,6 +1119,8 @@ fun SmartDoorCamRoot(
         cameraMountRequested && !playerState.idle && !sessionTerminatedByUser && !playerState.paused &&
             (playerState.connected || playerState.connecting || playerState.hasVideo)
     )
+    val latestRoleForPoll by rememberUpdatedState(serverCfg.resolvedDeviceRole())
+    val latestViewingRoomForPoll by rememberUpdatedState(selectedCameraIsRoom)
 
     // Wait for fast IO bootstrap before firing network/sync tasks; pause foreground polling strictly on ON_STOP!
     LaunchedEffect(runtimeReady, serverCfg.operationMode, serverCfg.serverUrl, serverCfg.apiToken) {
@@ -1128,6 +1162,7 @@ fun SmartDoorCamRoot(
                     isForegroundStarted = true
                 ) ?: break
                 delay(intervalMs)
+                if (latestRoleForPoll == DeviceRole.CAMERA_NODE || latestViewingRoomForPoll) continue
                 val next = DoorRepository.getHealth(context, serverCfg, forceRefresh = false)
                 if (next.ok) {
                     failStreak = 0
@@ -1135,7 +1170,7 @@ fun SmartDoorCamRoot(
                     health = next
                 } else {
                     failStreak++
-                    if (failStreak >= 2) health = next
+                    if (failStreak >= 2 || TuyaCloudClient.isQuotaExhaustedNow()) health = next
                 }
             }
         }
@@ -4537,7 +4572,9 @@ fun SmartDoorCamRoot(
                                     onUpdateConfig(newCfg)
                                     if (!onlyLocalUiOrUpdatePrefChanged) {
                                         credsCheckTick++
-                                        val shouldRunSvc = newCfg.alertsEnabled && (newCfg.operationMode == "pc_server" || newCfg.resolvedDeviceRole() == DeviceRole.HOME_SERVER_CLIENT || newCfg.cloudPollSeconds > 0 || newCfg.backgroundHeadlessAiEnabled || newCfg.pulsarInstantEnabled)
+                                        val shouldRunSvc = newCfg.alertsEnabled &&
+                                            newCfg.resolvedDeviceRole() != DeviceRole.CAMERA_NODE &&
+                                            (newCfg.operationMode == "pc_server" || newCfg.resolvedDeviceRole() == DeviceRole.HOME_SERVER_CLIENT || newCfg.cloudPollSeconds > 0 || newCfg.backgroundHeadlessAiEnabled || newCfg.pulsarInstantEnabled)
                                         onToggleAlertsService(shouldRunSvc)
                                         // Avoid double refreshAll(): endpointKeysChanged already re-triggers the LaunchedEffect!
                                         if (!endpointKeysChanged) {

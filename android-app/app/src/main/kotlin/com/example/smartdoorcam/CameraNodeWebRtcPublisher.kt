@@ -79,9 +79,14 @@ class CameraNodeWebRtcPublisher(
     @Volatile private var hdMode = initialHd
     @Volatile private var torchEnabled = false
     @Volatile private var isConnected = false
+    @Volatile private var connectedAtMs = 0L
+    @Volatile private var disconnectedAtMs = 0L
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "CamNodeWebRtcPub").apply { isDaemon = true }
+    }
+    private val signalExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CamNodePubSig").apply { isDaemon = true }
     }
 
     private var eglBase: EglBase? = null
@@ -134,10 +139,13 @@ class CameraNodeWebRtcPublisher(
                             .put("sdpMid", cand.sdpMid ?: "")
                             .put("sdpMLineIndex", cand.sdpMLineIndex)
                             .put("candidate", cand.sdp)
-                        executor.execute {
-                            CameraNodeRelayClient.postEncryptedSignalSync(
-                                appCtx, cfg, sessionId, "camera", outSeq.getAndIncrement(), msg
-                            )
+                        runCatching {
+                            signalExecutor.execute {
+                                if (closed.get()) return@execute
+                                CameraNodeRelayClient.postEncryptedSignalSync(
+                                    appCtx, cfg, sessionId, "camera", outSeq.getAndIncrement(), msg
+                                )
+                            }
                         }
                     }
 
@@ -145,9 +153,23 @@ class CameraNodeWebRtcPublisher(
                         when (newState) {
                             PeerConnection.PeerConnectionState.CONNECTED -> {
                                 isConnected = true
+                                disconnectedAtMs = 0L
+                                if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
                                 onStateChanged(true, frontCamera, torchEnabled, hdMode)
                             }
-                            PeerConnection.PeerConnectionState.DISCONNECTED,
+                            PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                                // Allow a 6s ICE recovery grace window for brief Wi-Fi micro-drops before tearing down
+                                if (disconnectedAtMs == 0L) {
+                                    disconnectedAtMs = System.currentTimeMillis()
+                                    val stamp = disconnectedAtMs
+                                    Thread({
+                                        try { Thread.sleep(6_000L) } catch (_: InterruptedException) { return@Thread }
+                                        if (!closed.get() && disconnectedAtMs == stamp) {
+                                            close()
+                                        }
+                                    }, "CamNodeDiscGrace").apply { isDaemon = true; start() }
+                                }
+                            }
                             PeerConnection.PeerConnectionState.FAILED,
                             PeerConnection.PeerConnectionState.CLOSED -> {
                                 close()
@@ -165,6 +187,8 @@ class CameraNodeWebRtcPublisher(
                         Log.i(TAG, "ICE state=$s")
                         if (s == PeerConnection.IceConnectionState.CONNECTED || s == PeerConnection.IceConnectionState.COMPLETED) {
                             isConnected = true
+                            disconnectedAtMs = 0L
+                            if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
                             onStateChanged(true, frontCamera, torchEnabled, hdMode)
                         }
                     }
@@ -345,10 +369,15 @@ class CameraNodeWebRtcPublisher(
         val startAt = System.currentTimeMillis()
         Thread({
             while (!closed.get()) {
-                // Stop polling once connected for > 25s or if handshake times out after 45s
-                val elapsed = System.currentTimeMillis() - startAt
+                val now = System.currentTimeMillis()
+                val elapsed = now - startAt
                 if (!isConnected && elapsed > 45_000L) {
                     close()
+                    break
+                }
+                // Once connected for > 20s with an open DataChannel, stop HTTP polling completely (DataChannel handles "bye")!
+                val dcOpen = dataChannel?.state() == DataChannel.State.OPEN
+                if (isConnected && connectedAtMs > 0L && (now - connectedAtMs) > 20_000L && dcOpen) {
                     break
                 }
                 val msgs = CameraNodeRelayClient.pollEncryptedSignalsSync(
@@ -358,7 +387,11 @@ class CameraNodeWebRtcPublisher(
                     if (m.seq > lastViewerSeq) lastViewerSeq = m.seq
                     handleViewerSignal(m.json)
                 }
-                val sleepMs = if (isConnected) 2_000L else 450L
+                val sleepMs = when {
+                    isConnected && !dcOpen -> 10_000L
+                    isConnected -> 2_000L
+                    else -> 450L
+                }
                 try {
                     Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
@@ -396,11 +429,14 @@ class CameraNodeWebRtcPublisher(
                                 val out = JSONObject()
                                     .put("type", "answer")
                                     .put("sdp", answer.description)
-                                executor.execute {
-                                    val ok = CameraNodeRelayClient.postEncryptedSignalSync(
-                                        appCtx, cfg, sessionId, "camera", outSeq.getAndIncrement(), out
-                                    )
-                                    Log.i(TAG, "Posted camera answer ok=$ok")
+                                runCatching {
+                                    signalExecutor.execute {
+                                        if (closed.get()) return@execute
+                                        val ok = CameraNodeRelayClient.postEncryptedSignalSync(
+                                            appCtx, cfg, sessionId, "camera", outSeq.getAndIncrement(), out
+                                        )
+                                        Log.i(TAG, "Posted camera answer ok=$ok")
+                                    }
                                 }
                             }, answer)
                         }
@@ -471,6 +507,7 @@ class CameraNodeWebRtcPublisher(
             factory = null
             eglBase = null
             onClosed()
+            signalExecutor.shutdownNow()
             executor.shutdown()
         }
     }

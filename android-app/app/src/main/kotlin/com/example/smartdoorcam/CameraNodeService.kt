@@ -40,6 +40,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -93,6 +94,8 @@ class CameraNodeService : Service() {
         var lastHeartbeatElapsedMs: Long = 0L
             private set
 
+        private val activeInstance = AtomicReference<CameraNodeService?>(null)
+
         fun isHealthy(): Boolean {
             if (!isRunning) return false
             val last = lastHeartbeatElapsedMs
@@ -105,6 +108,13 @@ class CameraNodeService : Service() {
         }
 
         fun keepAlivePulse(ctx: Context) {
+            val inst = activeInstance.get()
+            if (isRunning && inst != null && !inst.destroyed.get()) {
+                // Already running in-process: pulse directly without re-entering startForegroundService()
+                // (avoids Android 14+ background camera/microphone FGS SecurityException!).
+                inst.triggerKeepAlivePulseDirect()
+                return
+            }
             val intent = Intent(ctx, CameraNodeService::class.java).apply { action = ACTION_KEEPALIVE_ALARM }
             runCatching { ContextCompat.startForegroundService(ctx, intent) }
         }
@@ -177,9 +187,16 @@ class CameraNodeService : Service() {
     private val audioDetector = CameraNodeAudioDetector()
     private val alertPolicy = CameraNodeAlertPolicy()
 
-    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "CamNodeIO").apply { isDaemon = true }
+    private val streamExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CamNodeStreamIO").apply { isDaemon = true }
     }
+    private val alertExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CamNodeAlertIO").apply { isDaemon = true }
+    }
+    @Volatile private var cachedBattery: Pair<Int, Boolean> = -1 to false
+    @Volatile private var cachedBatteryElapsedMs: Long = 0L
+    @Volatile private var lastStreamClosedElapsedMs: Long = 0L
+    private val cameraReopenScheduled = AtomicBoolean(false)
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -205,6 +222,7 @@ class CameraNodeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance.set(this)
         ensureChannel()
     }
 
@@ -242,22 +260,28 @@ class CameraNodeService : Service() {
         when (action) {
             ACTION_ACCEPT_STREAM -> {
                 if (isDirectStreamWake) {
-                    ioExecutor.execute { runCatching { startOnDemandStream(directStreamSid) } }
+                    streamExecutor.execute { runCatching { startOnDemandStream(directStreamSid) } }
                 }
             }
             ACTION_RESET_SESSION -> {
-                ioExecutor.execute { runCatching { flushStuckSessionNow() } }
+                streamExecutor.execute { runCatching { flushStuckSessionNow() } }
             }
             ACTION_KEEPALIVE_ALARM -> {
-                acquireMonitoringWakeLock()
-                scheduleKeepAliveAlarm(applicationContext)
-                if (heartbeatThread?.isAlive != true && !destroyed.get()) {
-                    startHeartbeatAndSignalWatcher()
-                }
-                ioExecutor.execute { runCatching { publishImmediateHeartbeatAndCheckPending() } }
+                triggerKeepAlivePulseDirect()
             }
         }
         return START_STICKY
+    }
+
+    private fun triggerKeepAlivePulseDirect() {
+        acquireMonitoringWakeLock()
+        scheduleKeepAliveAlarm(applicationContext)
+        if (heartbeatThread?.isAlive != true && !destroyed.get() && isRunning) {
+            startHeartbeatAndSignalWatcher()
+        }
+        runCatching {
+            streamExecutor.execute { runCatching { publishImmediateHeartbeatAndCheckPending() } }
+        }
     }
 
     private fun ensureChannel() {
@@ -303,7 +327,14 @@ class CameraNodeService : Service() {
             if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(NOTIF_ID, notif, types)
+            try {
+                startForeground(NOTIF_ID, notif, types)
+            } catch (se: SecurityException) {
+                // On Android 14+ (API 34+), background AlarmManager/FCM starts cannot claim camera|microphone
+                // FGS types directly unless already eligible; fall back to DATA_SYNC instead of crashing.
+                Log.w(TAG, "FGS camera/mic type denied from background; falling back to dataSync: ${se.message}")
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
         } else {
             startForeground(NOTIF_ID, notif)
         }
@@ -325,12 +356,17 @@ class CameraNodeService : Service() {
                 wakeLock?.acquire(12 * 60 * 60_000L)
             }
         }
-        // Keep Wi-Fi radio awake on unplugged screen-off MIUI devices so on-demand viewer requests connect in ~2s!
+        // Keep Wi-Fi radio awake on unplugged screen-off devices so on-demand viewer requests connect in ~2s!
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
             if (wifiLock == null) {
-                @Suppress("DEPRECATION")
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SmartDoorCam:CameraNodeWifi").apply {
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(lockMode, "SmartDoorCam:CameraNodeWifi").apply {
                     setReferenceCounted(false)
                 }
             }
@@ -340,7 +376,11 @@ class CameraNodeService : Service() {
         }
     }
 
-    private fun readBatteryInfo(): Pair<Int, Boolean> {
+    private fun readBatteryInfo(forceRefresh: Boolean = false): Pair<Int, Boolean> {
+        val nowMono = SystemClock.elapsedRealtime()
+        if (!forceRefresh && cachedBatteryElapsedMs > 0L && (nowMono - cachedBatteryElapsedMs) < 30_000L) {
+            return cachedBattery
+        }
         return runCatching {
             val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -348,8 +388,11 @@ class CameraNodeService : Service() {
             val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val pct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else -1
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            pct to charging
-        }.getOrDefault(-1 to false)
+            (pct to charging).also {
+                cachedBattery = it
+                cachedBatteryElapsedMs = nowMono
+            }
+        }.getOrDefault(cachedBattery)
     }
 
     private fun startLocalDetectors() {
@@ -415,16 +458,45 @@ class CameraNodeService : Service() {
                                 captureSession = session
                                 runCatching { session.setRepeatingRequest(req.build(), null, handler) }
                             }
-                            override fun onConfigureFailed(session: CameraCaptureSession) {}
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                scheduleLocalCameraReopen(4_000L)
+                            }
                         }, handler)
                     }
                 }
-                override fun onDisconnected(cam: CameraDevice) { runCatching { cam.close() } }
-                override fun onError(cam: CameraDevice, error: Int) { runCatching { cam.close() } }
+                override fun onDisconnected(cam: CameraDevice) {
+                    runCatching { cam.close() }
+                    if (cameraDevice === cam) cameraDevice = null
+                    scheduleLocalCameraReopen(3_000L)
+                }
+                override fun onError(cam: CameraDevice, error: Int) {
+                    runCatching { cam.close() }
+                    if (cameraDevice === cam) cameraDevice = null
+                    scheduleLocalCameraReopen(6_000L)
+                }
             }, handler)
         }.onFailure {
             Log.w(TAG, "Local Camera2 start failed: ${it.message}")
+            scheduleLocalCameraReopen(10_000L)
         }
+    }
+
+    private fun scheduleLocalCameraReopen(delayMs: Long) {
+        if (destroyed.get() || !isRunning || streamingActive.get()) return
+        if (!cameraReopenScheduled.compareAndSet(false, true)) return
+        runCatching {
+            streamExecutor.execute {
+                try {
+                    Thread.sleep(delayMs)
+                    if (!destroyed.get() && isRunning && !streamingActive.get()) {
+                        startLocalCamera2Motion()
+                    }
+                } catch (_: InterruptedException) {
+                } finally {
+                    cameraReopenScheduled.set(false)
+                }
+            }
+        }.onFailure { cameraReopenScheduled.set(false) }
     }
 
     private fun stopLocalCamera2Motion() {
@@ -471,7 +543,7 @@ class CameraNodeService : Service() {
 
         val sens = CameraNodeSensitivity.fromWire(cfg.roomCameraMotionSensitivity)
         val res = motionDetector.analyzeFrame(downLuma, sens)
-        _state.value = _state.value.copy(motionLevel = (res.changedRatio * 4f).coerceIn(0f, 1f))
+        _state.update { it.copy(motionLevel = (res.changedRatio * 4f).coerceIn(0f, 1f)) }
 
         if (res.motionDetected || res.intenseSustainedMotion) {
             val jpeg = yuvImageToJpeg(img)
@@ -537,7 +609,7 @@ class CameraNodeService : Service() {
             ).coerceAtLeast(chunkSamples * 2)
             val recorder = runCatching {
                 AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -553,15 +625,19 @@ class CameraNodeService : Service() {
                 recorder.startRecording()
                 while (!audioStopFlag.get() && !destroyed.get() && !streamingActive.get()) {
                     val read = recorder.read(pcm, 0, pcm.size)
-                    if (read <= 0) continue
+                    if (read < 0) {
+                        try { Thread.sleep(250L) } catch (_: InterruptedException) { break }
+                        continue
+                    }
+                    if (read == 0) continue
                     val cfg = AppPrefs.load(applicationContext)
                     if (!cfg.roomCameraAudioEnabled) {
-                        _state.value = _state.value.copy(audioLevel = 0f)
+                        _state.update { it.copy(audioLevel = 0f) }
                         continue
                     }
                     val sens = CameraNodeSensitivity.fromWire(cfg.roomCameraAudioSensitivity)
                     val res = audioDetector.analyzePcm16(pcm, read, sens)
-                    _state.value = _state.value.copy(audioLevel = (res.rmsNorm * 4f).coerceIn(0f, 1f))
+                    _state.update { it.copy(audioLevel = (res.rmsNorm * 4f).coerceIn(0f, 1f)) }
 
                     if (res.loudSoundDetected || res.sharpVocalBurst) {
                         val alertKind = alertPolicy.evaluate(
@@ -593,30 +669,34 @@ class CameraNodeService : Service() {
     private fun dispatchCameraNodeAlert(cfg: ServerConfig, kind: CameraNodeAlertKind, jpegBytes: ByteArray?) {
         val nowMs = System.currentTimeMillis()
         val eventId = "cam_${kind.wireValue}_$nowMs"
-        _state.value = _state.value.copy(
-            lastAlertLabel = kind.titleAr,
-            lastAlertAtMs = nowMs
-        )
-        ioExecutor.execute {
-            runCatching {
-                val snapUrl = jpegBytes?.let { bytes ->
-                    LocalMediaStore.saveSnapshotBytes(applicationContext, bytes, "camnode").second
+        _state.update {
+            it.copy(
+                lastAlertLabel = kind.titleAr,
+                lastAlertAtMs = nowMs
+            )
+        }
+        runCatching {
+            alertExecutor.execute {
+                runCatching {
+                    val snapUrl = jpegBytes?.let { bytes ->
+                        LocalMediaStore.saveSnapshotBytes(applicationContext, bytes, "camnode").second
+                    }
+                    LocalMediaStore.pushEvent(
+                        ctx = applicationContext,
+                        kind = kind.wireValue,
+                        severity = kind.severity,
+                        title = kind.titleAr,
+                        details = kind.detailsAr,
+                        snapshotUrl = snapUrl
+                    )
+                    CameraNodeRelayClient.sendZeroKnowledgeWakeSync(
+                        ctx = applicationContext,
+                        cfg = cfg,
+                        eventKind = FcmWakeEventKind.CAM_ALERT,
+                        eventId = eventId,
+                        jpegBytes = jpegBytes
+                    )
                 }
-                LocalMediaStore.pushEvent(
-                    ctx = applicationContext,
-                    kind = kind.wireValue,
-                    severity = kind.severity,
-                    title = kind.titleAr,
-                    details = kind.detailsAr,
-                    snapshotUrl = snapUrl
-                )
-                CameraNodeRelayClient.sendZeroKnowledgeWakeSync(
-                    ctx = applicationContext,
-                    cfg = cfg,
-                    eventKind = FcmWakeEventKind.CAM_ALERT,
-                    eventId = eventId,
-                    jpegBytes = jpegBytes
-                )
             }
         }
     }
@@ -624,8 +704,8 @@ class CameraNodeService : Service() {
     private fun publishImmediateHeartbeatAndCheckPending() {
         if (destroyed.get()) return
         val cfg = AppPrefs.load(applicationContext)
-        val (batt, chg) = readBatteryInfo()
-        _state.value = _state.value.copy(batteryPct = batt, charging = chg)
+        val (batt, chg) = readBatteryInfo(forceRefresh = true)
+        _state.update { it.copy(batteryPct = batt, charging = chg) }
         val statusSnap = CameraNodeStatusSnapshot(
             online = true,
             monitoring = true,
@@ -664,7 +744,7 @@ class CameraNodeService : Service() {
                     val now = System.currentTimeMillis()
                     val cfg = AppPrefs.load(applicationContext)
                     val (batt, chg) = readBatteryInfo()
-                    _state.value = _state.value.copy(batteryPct = batt, charging = chg)
+                    _state.update { it.copy(batteryPct = batt, charging = chg) }
 
                     // Ensure this Camera Node's FCM token is registered so viewers can wake it from deep MIUI Doze!
                     val needFcmSync = cfg.fcmEnabled && (
@@ -715,15 +795,24 @@ class CameraNodeService : Service() {
                     if (pending != null) {
                         val (sid, ageMs) = pending
                         if (ageMs <= 65_000L && sid != lastHandledSessionId.get()) {
-                            ioExecutor.execute { runCatching { startOnDemandStream(sid) } }
+                            streamExecutor.execute { runCatching { startOnDemandStream(sid) } }
                         }
                     }
                 } catch (t: Throwable) {
                     Log.w(TAG, "Heartbeat loop iteration error: ${t.message}")
                 }
 
+                // FCM CAM_STREAM wakes the camera in <1s once synced; poll every 10s as a fallback (cutting
+                // Worker + DO requests by 60%), staying at 4s while FCM isn't synced or right after a stream closes.
+                val recentlyStreamed = lastStreamClosedElapsedMs > 0L &&
+                    (SystemClock.elapsedRealtime() - lastStreamClosedElapsedMs) < 60_000L
+                val sleepMs = when {
+                    streamingActive.get() -> 5_000L
+                    lastFcmSyncOkAt == 0L || recentlyStreamed -> 4_000L
+                    else -> 10_000L
+                }
                 try {
-                    Thread.sleep(if (streamingActive.get()) 3_500L else 4_000L)
+                    Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -808,6 +897,7 @@ class CameraNodeService : Service() {
                 if (lastHandledSessionId.get() == sessionId) {
                     activePublisher = null
                     streamingActive.set(false)
+                    lastStreamClosedElapsedMs = SystemClock.elapsedRealtime()
                     torchOn = false
                     if (!destroyed.get() && isRunning) {
                         startLocalDetectors()
@@ -822,16 +912,18 @@ class CameraNodeService : Service() {
 
     private fun updateUiState(streaming: Boolean = streamingActive.get(), status: String) {
         val (batt, chg) = readBatteryInfo()
-        _state.value = _state.value.copy(
-            running = isRunning,
-            streaming = streaming,
-            batteryPct = batt,
-            charging = chg,
-            frontCamera = frontCamera,
-            torchOn = torchOn,
-            hdQuality = hdQuality,
-            statusTextAr = status
-        )
+        _state.update {
+            it.copy(
+                running = isRunning,
+                streaming = streaming,
+                batteryPct = batt,
+                charging = chg,
+                frontCamera = frontCamera,
+                torchOn = torchOn,
+                hdQuality = hdQuality,
+                statusTextAr = status
+            )
+        }
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.notify(NOTIF_ID, buildNotification(status))
@@ -857,9 +949,18 @@ class CameraNodeService : Service() {
         stopSelf()
     }
 
-    override fun onDestroy() {
+    /** Android 15 (API 35+) FGS timeout handler to prevent ForegroundServiceTimeoutException. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        scheduleKeepAliveAlarm(applicationContext, 60_000L)
+        MonitorWatchdogWorker.schedule(applicationContext)
         stopSelfCleanly()
-        ioExecutor.shutdownNow()
+    }
+
+    override fun onDestroy() {
+        activeInstance.compareAndSet(this, null)
+        stopSelfCleanly()
+        streamExecutor.shutdownNow()
+        alertExecutor.shutdownNow()
         super.onDestroy()
     }
 }

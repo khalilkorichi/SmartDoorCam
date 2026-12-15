@@ -8850,16 +8850,15 @@ internal fun SettingsPage(
                                         checked = bgHeadlessAi,
                                         onCheckedChange = { enabled ->
                                             bgHeadlessAi = enabled
-                                            val nextPoll = if (enabled && cloudPoll <= 0) 15 else cloudPoll
+                                            // Keep cloudPollSeconds unchanged (0 = instant Pulsar WSS, 0 API quota burn!)
+                                            // Never force 15s HTTP polling which exhausts the monthly cloud quota in days.
                                             val nextAlerts = if (enabled) true else alertsOn
                                             val nextAi = if (enabled) true else onDevAi
-                                            cloudPoll = nextPoll
                                             alertsOn = nextAlerts
                                             onDevAi = nextAi
                                             onSaveLocal(
                                                 buildCurrentCfg().copy(
                                                     backgroundHeadlessAiEnabled = enabled,
-                                                    cloudPollSeconds = nextPoll,
                                                     alertsEnabled = nextAlerts,
                                                     onDeviceAiEnabled = nextAi
                                                 ),
@@ -9055,20 +9054,15 @@ internal fun SettingsPage(
                                         }
                                     }
 
-                                    Text("فاصل التحقق السحابي في الخلفية", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                    Text("فاصل التحقق الاحتياطي عند انقطاع الاتصال الفوري", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                        listOf(0 to "إيقاف", 15 to "كل 15ث", 20 to "كل 20ث", 30 to "كل 30ث").forEach { (sec, lbl) ->
+                                        listOf(0 to "تلقائي", 180 to "كل 3د", 300 to "كل 5د", 600 to "كل 10د").forEach { (sec, lbl) ->
                                             val act = cloudPoll == sec
                                             Surface(
                                                 onClick = {
                                                     cloudPoll = sec
-                                                    val nextBg = if (sec == 0) false else bgHeadlessAi
-                                                    bgHeadlessAi = nextBg
                                                     onSaveLocal(
-                                                        buildCurrentCfg().copy(
-                                                            cloudPollSeconds = sec,
-                                                            backgroundHeadlessAiEnabled = nextBg
-                                                        ),
+                                                        buildCurrentCfg().copy(cloudPollSeconds = sec),
                                                         true
                                                     )
                                                 },

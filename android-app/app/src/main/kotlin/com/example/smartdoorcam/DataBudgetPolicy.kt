@@ -285,9 +285,9 @@ object DataBudgetDecisions {
         if (!isForegroundStarted) return null
         return if (isDirectCloud) {
             when {
-                isLiveTab && isStreamActive -> 90_000L
-                isLiveTab -> 120_000L
-                else -> 300_000L
+                isLiveTab && isStreamActive -> 300_000L
+                isLiveTab -> 300_000L
+                else -> 600_000L
             }
         } else {
             if (isLiveTab) 20_000L else 60_000L

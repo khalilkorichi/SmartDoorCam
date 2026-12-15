@@ -156,6 +156,18 @@ object DoorRepository {
                     )
                 }
                 val ov = OnDeviceVisionEngine.overlayState.value
+                if (forceRefresh) {
+                    TuyaCloudClient.clearQuotaBackoff()
+                } else if (TuyaCloudClient.isQuotaExhaustedNow(c)) {
+                    return HealthStatus(
+                        ok = false, deviceOnline = false, sdFreeGb = 0.0, sdTotalGb = 0.0,
+                        motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = c.doorCloseEnabled,
+                        aiOnline = ov.aiReady || FaceAiEngine.isReady(), liveFramesFresh = false,
+                        suspiciousActive = ov.suspiciousActive, suspiciousReason = ov.suspiciousReason,
+                        recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive(),
+                        error = TuyaCloudClient.QUOTA_EXHAUSTED_MSG_AR
+                    )
+                }
                 try {
                     val summary = TuyaCloudClient.getDeviceSummarySync(c)
                     HealthStatus(
@@ -185,7 +197,7 @@ object DoorRepository {
                 }
             }
             if (fresh.ok) {
-                healthCache.put(cacheKey, fresh, ttlMs = if (direct) 25_000L else 10_000L)
+                healthCache.put(cacheKey, fresh, ttlMs = if (direct) 120_000L else 10_000L)
             }
             return fresh
         }

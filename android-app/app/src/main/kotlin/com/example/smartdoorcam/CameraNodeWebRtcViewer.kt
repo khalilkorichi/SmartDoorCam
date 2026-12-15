@@ -84,6 +84,10 @@ class CameraNodeWebRtcViewer(
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "CamNodeViewer").apply { isDaemon = true }
     }
+    private val signalExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CamNodeViewerSig").apply { isDaemon = true }
+    }
+    @Volatile private var connectedAtMs = 0L
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -189,16 +193,20 @@ class CameraNodeWebRtcViewer(
                             synchronized(pendingLocalIce) { pendingLocalIce.add(msg) }
                             return
                         }
-                        executor.execute {
-                            CameraNodeRelayClient.postEncryptedSignalSync(
-                                appCtx, cfg, sessionId, "viewer", outSeq.getAndIncrement(), msg
-                            )
+                        runCatching {
+                            signalExecutor.execute {
+                                if (closed.get()) return@execute
+                                CameraNodeRelayClient.postEncryptedSignalSync(
+                                    appCtx, cfg, sessionId, "viewer", outSeq.getAndIncrement(), msg
+                                )
+                            }
                         }
                     }
 
                     override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
                         when (newState) {
                             PeerConnection.PeerConnectionState.CONNECTED -> {
+                                if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
                                 emit { copy(connecting = false, connected = true, statusTextAr = "متصل — بث مباشر") }
                             }
                             PeerConnection.PeerConnectionState.DISCONNECTED,
@@ -220,6 +228,7 @@ class CameraNodeWebRtcViewer(
                     override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                         Log.i(TAG, "Viewer ICE state=$s")
                         if (s == PeerConnection.IceConnectionState.CONNECTED || s == PeerConnection.IceConnectionState.COMPLETED) {
+                            if (connectedAtMs == 0L) connectedAtMs = System.currentTimeMillis()
                             emit { copy(connecting = false, connected = true, statusTextAr = "متصل — بث مباشر") }
                         }
                     }
@@ -333,9 +342,14 @@ class CameraNodeWebRtcViewer(
         val startAt = System.currentTimeMillis()
         Thread({
             while (!closed.get()) {
-                val elapsed = System.currentTimeMillis() - startAt
+                val now = System.currentTimeMillis()
+                val elapsed = now - startAt
                 if (!currentState.connected && elapsed > 38_000L) {
                     emit { copy(idle = true, connecting = false, statusTextAr = "لم تستجب الكاميرا الإضافية — تأكد من تشغيلها") }
+                    break
+                }
+                // Stop HTTP signaling polling once connected for > 20s (DataChannel + ICE handle live session)
+                if (currentState.connected && connectedAtMs > 0L && (now - connectedAtMs) > 20_000L) {
                     break
                 }
                 val msgs = CameraNodeRelayClient.pollEncryptedSignalsSync(
@@ -486,6 +500,7 @@ class CameraNodeWebRtcViewer(
             audioDeviceModule = null
             eglBase = null
             emit { RoomViewerState(idle = true, statusTextAr = "الكاميرا الإضافية متوقفة") }
+            signalExecutor.shutdownNow()
             executor.shutdown()
         }
     }
@@ -526,8 +541,11 @@ object RoomCameraSessionManager {
     fun startStream(ctx: Context, cfg: ServerConfig) {
         synchronized(lock) {
             activeViewer?.close()
-            val v = CameraNodeWebRtcViewer(ctx.applicationContext, cfg) { st ->
-                _viewerState.value = st
+            lateinit var v: CameraNodeWebRtcViewer
+            v = CameraNodeWebRtcViewer(ctx.applicationContext, cfg) { st ->
+                // Guard against an old viewer's asynchronous close() clobbering the newly started viewer's state!
+                val isCurrent = synchronized(lock) { activeViewer === v }
+                if (isCurrent) _viewerState.value = st
             }
             activeViewer = v
             v.start()

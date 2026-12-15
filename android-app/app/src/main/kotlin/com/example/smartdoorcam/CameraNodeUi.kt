@@ -81,6 +81,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -630,12 +633,21 @@ fun RoomCameraViewerCard(
     var visualPreset by remember { mutableStateOf(RoomVisualPreset.NORMAL) }
     var shutterFlash by remember { mutableStateOf(false) }
 
-    // Lightweight encrypted status poll while viewing Room Camera
-    LaunchedEffect(cfg.fcmRelayUrl) {
-        while (true) {
-            val snap = withContext(Dispatchers.IO) { CameraNodeRelayClient.fetchEncryptedStatusSync(ctx, cfg) }
-            RoomCameraSessionManager.updateNodeStatus(snap)
-            delay(20_000L)
+    // Lifecycle-gated encrypted status poll while viewing Room Camera (pauses 100% when app is backgrounded!)
+    val lifecycleOwner = ctx as? LifecycleOwner
+    val latestConnected by rememberUpdatedState(viewerState.connected)
+    LaunchedEffect(cfg.fcmRelayUrl, lifecycleOwner) {
+        val pollLoop: suspend () -> Unit = {
+            while (true) {
+                val snap = withContext(Dispatchers.IO) { CameraNodeRelayClient.fetchEncryptedStatusSync(ctx, cfg) }
+                RoomCameraSessionManager.updateNodeStatus(snap)
+                delay(if (latestConnected) 60_000L else 30_000L)
+            }
+        }
+        if (lifecycleOwner != null) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { pollLoop() }
+        } else {
+            pollLoop()
         }
     }
 

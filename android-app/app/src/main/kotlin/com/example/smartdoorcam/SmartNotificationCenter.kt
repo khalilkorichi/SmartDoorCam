@@ -146,6 +146,7 @@ object NotificationCatalog {
             k == "face_known" || k == "face_unknown" -> cfg.notifyPeopleFaces
             k == "person_detected" -> cfg.notifyPeopleFaces || cfg.notifyMotionAndSecurity
             k == "motion" || k == "vehicle" || k.startsWith("suspicious") -> cfg.notifyMotionAndSecurity
+            k.startsWith("room_") -> cfg.notifyMotionAndSecurity
             k == "night_watch_start" || k == "night_watch_end" -> cfg.notifyNightWatch
             k == "scheduled_photo" || k == "scheduled_video" -> cfg.notifyScheduledCaptures
             k == "door_open" || k == "door_close" -> cfg.notifyMotionAndSecurity
@@ -547,6 +548,52 @@ object NotificationCatalog {
                 cooldownMs = 10_000L
             )
 
+            "room_motion" -> NotificationVisualSpec(
+                normalizedKind = "room_motion",
+                channelId = NotificationChannelIds.CH_PEOPLE,
+                iconKey = "camera",
+                accentColorArgb = COLOR_BLUE,
+                priority = NotificationCompat.PRIORITY_HIGH,
+                category = NotificationCompat.CATEGORY_EVENT,
+                title = cleanTitle.ifEmpty { "حركة في كاميرا الغرفة" },
+                shortBody = cleanDetails.ifEmpty { "تم رصد حركة داخل الغرفة$timeSuffix" },
+                expandedBody = "${cleanDetails.ifEmpty { "تم رصد حركة داخل الغرفة وتوثيق اللقطة." }}$timeSuffix",
+                subText = "كاميرا الغرفة",
+                lockscreenSummary = "نشاط في كاميرا الغرفة — افتح القفل للعرض",
+                allowDoorOpenAction = false,
+                secondaryActionLabel = "سجل الأحداث",
+                secondaryActionTarget = NotificationNavTarget.EVENTS,
+                primaryNavTarget = NotificationNavTarget.LIVE,
+                cooldownMs = 45_000L,
+                allowDarkEvidencePhoto = true
+            )
+
+            "room_sound", "room_intense_motion", "room_urgent" -> NotificationVisualSpec(
+                normalizedKind = effectiveKind,
+                channelId = NotificationChannelIds.CH_CRITICAL,
+                iconKey = "shield",
+                accentColorArgb = if (effectiveKind == "room_urgent") COLOR_RED else COLOR_AMBER,
+                priority = NotificationCompat.PRIORITY_MAX,
+                category = NotificationCompat.CATEGORY_ALARM,
+                title = cleanTitle.ifEmpty {
+                    when (effectiveKind) {
+                        "room_sound" -> "صوت مرتفع — كاميرا الغرفة"
+                        "room_intense_motion" -> "حركة مفاجئة — كاميرا الغرفة"
+                        else -> "تنبيه فوري — كاميرا الغرفة"
+                    }
+                },
+                shortBody = cleanDetails.ifEmpty { "تم رصد نشاط عاجل داخل الغرفة$timeSuffix" },
+                expandedBody = "${cleanDetails.ifEmpty { "تم رصد نشاط عاجل داخل الغرفة — يُرجى التحقق." }}$timeSuffix",
+                subText = "كاميرا الغرفة",
+                lockscreenSummary = "تنبيه فوري من كاميرا الغرفة — افتح القفل",
+                allowDoorOpenAction = false,
+                secondaryActionLabel = "سجل الأحداث",
+                secondaryActionTarget = NotificationNavTarget.EVENTS,
+                primaryNavTarget = NotificationNavTarget.LIVE,
+                cooldownMs = 25_000L,
+                allowDarkEvidencePhoto = true
+            )
+
             "test_preview" -> NotificationVisualSpec(
                 normalizedKind = "test_preview",
                 channelId = NotificationChannelIds.CH_PEOPLE,
@@ -791,8 +838,10 @@ object AlertSnoozeManager {
     fun isSnoozedForKind(ctx: Context, kind: String, severity: String): Boolean {
         if (remainingMinutes(ctx) <= 0) return false
         val k = kind.trim().lowercase()
-        // Never mute critical security alerts or doorbell rings!
-        if (severity == "critical" || k == "doorbell_ring" || k.startsWith("suspicious")) return false
+        // Never mute critical security alerts, room urgent alerts, or doorbell rings!
+        if (severity == "critical" || k == "doorbell_ring" || k.startsWith("suspicious") ||
+            k == "room_urgent" || k == "room_sound" || k == "room_intense_motion"
+        ) return false
         return true
     }
 }
@@ -861,10 +910,10 @@ object SmartNotificationCenter {
             val service = NotificationChannel(
                 NotificationChannelIds.CH_SERVICE,
                 "مراقبة الباب بالخلفية",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
                 group = NotificationChannelIds.GROUP_MAIN
-                description = "إشعار مؤقت قصير عند بدء المراقبة في الخلفية ثم يختفي تلقائياً"
+                description = "يبقي الاتصال الفوري بالكاميرا نشطاً بصمت دون أيقونة مزعجة"
                 enableVibration(false)
                 setSound(null, null)
                 setShowBadge(false)
@@ -932,6 +981,7 @@ object SmartNotificationCenter {
         val appCtx = ctx.applicationContext
         if (!hasNotificationPermission(appCtx)) return
         val cfg = cfgOverride ?: AppPrefs.loadFastUiOnly(appCtx)
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE && payload.kind != "test_preview") return
         if (!NotificationCatalog.isAllowedByPreferences(payload.kind, cfg)) return
         if (!bypassCooldown && AlertSnoozeManager.isSnoozedForKind(appCtx, payload.kind, payload.severity)) return
 
@@ -982,6 +1032,7 @@ object SmartNotificationCenter {
         val appCtx = ctx.applicationContext
         if (!hasNotificationPermission(appCtx)) return
         val cfg = cfgOverride ?: AppPrefs.load(appCtx)
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE && payload.kind != "test_preview") return
         if (!NotificationCatalog.isAllowedByPreferences(payload.kind, cfg)) return
         if (!bypassCooldown && AlertSnoozeManager.isSnoozedForKind(appCtx, payload.kind, payload.severity)) return
 
@@ -1224,14 +1275,18 @@ object SmartNotificationCenter {
             }
         }
 
-        // 6) Fresh latest live frame in RAM (< 90s old — great for doorbell / night watch / cloud motion)
-        val freshBytes = LocalMediaStore.latestFrameJpeg
-        if (freshBytes != null && System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L) {
-            accept(LocalMediaStore.decodeSampledBitmap(freshBytes, 960))?.let { return it }
+        val isRoomEvent = spec.normalizedKind.startsWith("room_")
+
+        // 6) Fresh latest live frame in RAM (< 90s old — door camera only; NEVER attach a door frame to a room alert!)
+        if (!isRoomEvent) {
+            val freshBytes = LocalMediaStore.latestFrameJpeg
+            if (freshBytes != null && System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L) {
+                accept(LocalMediaStore.decodeSampledBitmap(freshBytes, 960))?.let { return it }
+            }
         }
 
-        // 7) Recent encrypted doorway snapshot on disk (<= 90s old) — guarantees BigPicture photo even after Doze/process restart!
-        val allowRecentDiskFallback = spec.normalizedKind in setOf(
+        // 7) Recent encrypted snapshot on disk (<= 90s old), strictly scoped to matching camera source (door vs room)!
+        val allowRecentDiskFallback = isRoomEvent || spec.normalizedKind in setOf(
             "motion", "person_detected", "vehicle", "face_known", "face_unknown",
             "door_open", "door_close", "doorbell_ring", "night_watch_start"
         ) || spec.normalizedKind.startsWith("suspicious")
@@ -1240,7 +1295,7 @@ object SmartNotificationCenter {
             val recentSnapUrl = runCatching {
                 LocalMediaStore.getEvents(appCtx)
                     .asSequence()
-                    .filter { !it.snapshotUrl.isNullOrBlank() }
+                    .filter { !it.snapshotUrl.isNullOrBlank() && it.kind.startsWith("room_") == isRoomEvent }
                     .firstOrNull { ev ->
                         val sec = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
                         sec > 0L && kotlin.math.abs(nowSec - sec) <= 90L

@@ -9,9 +9,10 @@ binding = "FCM_KV"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 # Optional 24/7 autonomous Tuya shadow fallback (only runs if TUYA_ACCESS_ID/SECRET/DEVICE_ID secrets are set;
-# otherwise exits in <1ms with zero external calls while PRIMARY phone relays wakes in 1-2s via POST /api/fcm/wake).
+# runs every 10 min = 144 calls/day (~4,320/month) to stay safely within Tuya IoT Core Trial's 26,000 calls/month
+# quota while PRIMARY phone relays instant 1-2s wakes via Pulsar WSS -> POST /api/fcm/wake).
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/10 * * * *"]
 
 # Camera Node signaling hub (SQLite-backed Durable Object, available on Workers Free plan)
 [[durable_objects.bindings]]

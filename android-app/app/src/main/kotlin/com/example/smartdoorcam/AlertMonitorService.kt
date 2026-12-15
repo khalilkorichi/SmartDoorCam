@@ -210,7 +210,7 @@ class AlertMonitorService : Service() {
         fun ensureRunning(ctx: Context, wakeImmediate: Boolean = false): Boolean {
             val appCtx = ctx.applicationContext
             val cfgFast = runCatching { AppPrefs.loadFastUiOnly(appCtx) }.getOrNull() ?: return false
-            if (!cfgFast.alertsEnabled) {
+            if (!cfgFast.alertsEnabled || cfgFast.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
                 stopIfRunning(appCtx)
                 return false
             }
@@ -341,7 +341,7 @@ class AlertMonitorService : Service() {
         }
         ServiceCompat.startForeground(this, FG_ID, fgNotif, fgsType)
 
-        if (!cfgFast.alertsEnabled) {
+        if (!cfgFast.alertsEnabled || cfgFast.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
             running.set(false)
             isActive = false
             cancelWakeAlarm(applicationContext)
@@ -349,7 +349,12 @@ class AlertMonitorService : Service() {
             return START_NOT_STICKY
         }
 
-        if (HapticSignaturePolicy.shouldAutoHideServiceBanner(isForegroundServiceBanner = true)) {
+        // Keep PRIMARY Pulsar WSS service promoted in foreground (silent minimal channel) so Android/Samsung One UI
+        // never freezes instant 0-API-call doorbell & motion delivery; auto-hide on FAMILY_MEMBER / non-Pulsar roles.
+        val keepForegroundForPulsar = cfgFast.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+            DoorRepository.usesDirectCloud(cfgFast) &&
+            cfgFast.pulsarInstantEnabled
+        if (!keepForegroundForPulsar && HapticSignaturePolicy.shouldAutoHideServiceBanner(isForegroundServiceBanner = true)) {
             scheduleTransientForegroundHide(fgHideGeneration.incrementAndGet())
         }
 
@@ -360,13 +365,14 @@ class AlertMonitorService : Service() {
                 val statePrefs = applicationContext.getSharedPreferences(MONITOR_PREFS, Context.MODE_PRIVATE)
                 val loopStartedAtMs = System.currentTimeMillis()
                 var sseFailureStreak = 0
+                var pollFailureStreak = 0
                 TuyaAlarmSnapshotClient.init(applicationContext)
                 hydrateDedupStateIfNeeded()
 
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     try {
                         val cfg = AppPrefs.load(applicationContext)
-                        if (!cfg.alertsEnabled) {
+                        if (!cfg.alertsEnabled || cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) {
                             running.set(false)
                             cancelWakeAlarm(applicationContext)
                             stopSelf()
@@ -443,10 +449,12 @@ class AlertMonitorService : Service() {
                                             lastOAuthPrewarmNetKind = netNow
                                             lastOAuthPrewarmCredsHash = credsSig
                                             // Backfill missed report-log events ONLY on startup, network reconnect,
-                                            // or >= 20 min interval (avoids 1,440 calls/day on healthy Pulsar!)
-                                            val backfillDue = lastBackgroundBackfillMs == 0L ||
-                                                networkChanged ||
-                                                (nowMs - lastBackgroundBackfillMs) >= 1_200_000L
+                                            // or >= 60 min interval (<= 24 calls/day on healthy Pulsar!)
+                                            val backfillDue = !TuyaCloudClient.isQuotaExhaustedNow(creds, nowMs) && (
+                                                lastBackgroundBackfillMs == 0L ||
+                                                    networkChanged ||
+                                                    (nowMs - lastBackgroundBackfillMs) >= 3_600_000L
+                                                )
                                             if (backfillDue) {
                                                 lastBackgroundBackfillMs = nowMs
                                                 runCatching {
@@ -479,6 +487,7 @@ class AlertMonitorService : Service() {
                                 if (creds.isConfigured() && netKind != NetworkKind.NONE) {
                                     val nowMs = System.currentTimeMillis()
                                     val trig = TuyaAlarmSnapshotClient.pollTypedTriggerShadowSync(creds)
+                                    pollFailureStreak = 0
                                     HeadlessBurstCoordinator.recordCloudPoll(
                                         nowMs = nowMs,
                                         lastMotionTs = trig.lastMotionTs,
@@ -536,7 +545,11 @@ class AlertMonitorService : Service() {
                                 releaseShortPollWakeLock()
                             }
 
-                            val waitMs = pollSec.coerceAtLeast(15) * 1000L
+                            val waitMs = if (TuyaCloudClient.isQuotaExhaustedNow()) {
+                                15L * 60L * 1_000L
+                            } else {
+                                pollSec.coerceAtLeast(180) * 1000L
+                            }
                             // Arm hardware ELAPSED_REALTIME_WAKEUP alarm BEFORE releasing CPU so screen-off sleep wakes right on time!
                             scheduleWakeAlarm(applicationContext, waitMs)
                             pollWakeSignal.drainPermits()
@@ -587,11 +600,21 @@ class AlertMonitorService : Service() {
                         break
                     } catch (e: Exception) {
                         Log.w(TAG, "Monitor loop poll warning: ${LogRedactionPolicy.redact(e.message)}")
-                        HeadlessBurstCoordinator.recordCloudPollError("تعذر الفحص السحابي — جاري المحاولة مجدداً")
+                        val quotaOut = TuyaCloudClient.isQuotaExhaustedNow()
+                        HeadlessBurstCoordinator.recordCloudPollError(
+                            if (quotaOut) TuyaCloudClient.QUOTA_EXHAUSTED_MSG_AR
+                            else "تعذر الفحص السحابي — جاري المحاولة مجدداً"
+                        )
                         activeSseConn.set(null)
                         releaseShortPollWakeLock()
                         if (!running.get()) break
-                        val retryMs = 15_000L
+                        val retryMs = if (quotaOut) {
+                            15L * 60L * 1_000L
+                        } else {
+                            val step = pollFailureStreak.coerceIn(0, 3)
+                            pollFailureStreak++
+                            (60_000L shl step).coerceAtMost(300_000L)
+                        }
                         val cfgFallback = runCatching { AppPrefs.loadFastUiOnly(applicationContext) }.getOrNull()
                         val fbCaps = cfgFallback?.let {
                             MultiDeviceRolePolicy.capabilitiesFor(it.resolvedDeviceRole(), it.operationMode, it.fcmEnabled)
@@ -1032,9 +1055,13 @@ class AlertMonitorService : Service() {
     private fun updateServiceBanner(cfg: ServerConfig, overrideText: String?) {
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
-            // Never re-pin an idle status banner permanently; clear once transient background activity finishes!
+            // Never re-pin an idle status banner permanently on non-Pulsar roles;
+            // on PRIMARY Pulsar FGS keep the silent collapsed notification intact so the socket stays alive.
             if (overrideText.isNullOrBlank()) {
-                nm.cancel(FG_ID)
+                val keepFg = cfg.resolvedDeviceRole() == DeviceRole.PRIMARY &&
+                    DoorRepository.usesDirectCloud(cfg) &&
+                    cfg.pulsarInstantEnabled
+                if (!keepFg) nm.cancel(FG_ID)
                 return
             }
             val openAppIntent = PendingIntent.getActivity(

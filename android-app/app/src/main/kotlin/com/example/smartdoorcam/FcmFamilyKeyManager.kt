@@ -506,7 +506,8 @@ object FcmFamilyKeyManager {
                         cfg = cfg,
                         wireSdcm = wire,
                         excludeToken = selfTok,
-                        relayTokenOverride = relayTok
+                        relayTokenOverride = relayTok,
+                        targetRole = "viewers"
                     )
                 } catch (_: Throwable) {
                     // Best-effort fan-out; never disrupt primary phone's own alert or ring

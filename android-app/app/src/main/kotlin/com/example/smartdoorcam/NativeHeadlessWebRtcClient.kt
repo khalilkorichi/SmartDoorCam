@@ -97,6 +97,7 @@ class NativeHeadlessWebRtcClient(
                     cachedWebRtcCfg = null
                 }
             }
+            TuyaCloudClient.invalidateWebRtcConfigCache()
         }
 
         private fun ensureWebRtcInitialized(appCtx: Context) {

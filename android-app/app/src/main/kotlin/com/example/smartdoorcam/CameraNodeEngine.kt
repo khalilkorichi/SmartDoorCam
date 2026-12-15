@@ -190,9 +190,9 @@ class CameraNodeMotionDetector {
             CameraNodeSensitivity.LOW -> 32
         }
         val minNormalRatio = when (sensitivity) {
-            CameraNodeSensitivity.HIGH -> 0.022f
-            CameraNodeSensitivity.MEDIUM -> 0.038f
-            CameraNodeSensitivity.LOW -> 0.060f
+            CameraNodeSensitivity.HIGH -> 0.025f
+            CameraNodeSensitivity.MEDIUM -> 0.050f
+            CameraNodeSensitivity.LOW -> 0.080f
         }
         val minIntenseRatio = when (sensitivity) {
             CameraNodeSensitivity.HIGH -> 0.065f
@@ -230,7 +230,7 @@ class CameraNodeMotionDetector {
             intenseStreak--
         }
 
-        val motionHit = normalStreak >= 2
+        val motionHit = normalStreak >= 3
         val intenseHit = intenseStreak >= 4
         return MotionAnalysisResult(
             motionDetected = motionHit,
@@ -318,17 +318,17 @@ class CameraNodeAudioDetector {
         }
 
         val minRmsThreshold = when (sensitivity) {
-            CameraNodeSensitivity.HIGH -> 0.075f
-            CameraNodeSensitivity.MEDIUM -> 0.115f
-            CameraNodeSensitivity.LOW -> 0.175f
+            CameraNodeSensitivity.HIGH -> 0.085f
+            CameraNodeSensitivity.MEDIUM -> 0.145f
+            CameraNodeSensitivity.LOW -> 0.210f
         }
         val minSnrMultiplier = when (sensitivity) {
-            CameraNodeSensitivity.HIGH -> 2.8f
-            CameraNodeSensitivity.MEDIUM -> 3.4f
-            CameraNodeSensitivity.LOW -> 4.2f
+            CameraNodeSensitivity.HIGH -> 3.0f
+            CameraNodeSensitivity.MEDIUM -> 3.8f
+            CameraNodeSensitivity.LOW -> 4.6f
         }
         val effectiveThreshold = maxOf(minRmsThreshold, ambientFloor * minSnrMultiplier)
-        val isLoudNow = rms >= effectiveThreshold || peak >= (effectiveThreshold * 2.4f).coerceAtMost(0.88f)
+        val isLoudNow = rms >= effectiveThreshold || peak >= (effectiveThreshold * 3.2f).coerceAtMost(0.92f)
         // Vocal / sharp distress bursts typically exhibit mid-to-high ZCR (0.05..0.38) + high energy
         val isSharpNow = isLoudNow && zcr in 0.045f..0.42f && rms >= effectiveThreshold * 1.15f
 
@@ -360,11 +360,12 @@ class CameraNodeAudioDetector {
 }
 
 /**
- * Pure-Kotlin alert fusion & cooldown policy combining local motion + audio detectors.
+ * Thread-safe pure-Kotlin alert fusion & cooldown policy combining local motion + audio detectors.
+ * Called concurrently from both `CamNodeCamera2` and `CamNodeAudio` threads.
  */
 class CameraNodeAlertPolicy(
-    private val normalCooldownMs: Long = 25_000L,
-    private val criticalCooldownMs: Long = 12_000L,
+    private val normalCooldownMs: Long = 60_000L,
+    private val criticalCooldownMs: Long = 30_000L,
     private val fusionWindowMs: Long = 6_000L
 ) {
     private var lastMotionAtMs: Long = 0L
@@ -372,6 +373,7 @@ class CameraNodeAlertPolicy(
     private var lastAlertAtMs: Long = 0L
     private var lastAlertWasCritical: Boolean = false
 
+    @Synchronized
     fun reset() {
         lastMotionAtMs = 0L
         lastSoundAtMs = 0L
@@ -379,6 +381,7 @@ class CameraNodeAlertPolicy(
         lastAlertWasCritical = false
     }
 
+    @Synchronized
     fun evaluate(
         nowMs: Long,
         motionEnabled: Boolean,

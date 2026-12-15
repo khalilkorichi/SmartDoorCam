@@ -59,6 +59,11 @@ data class TuyaMqttHubConfig(
  */
 object TuyaCloudClient {
     private data class CachedToken(val accessToken: String, val expiresAtMs: Long, val keyFingerprint: String)
+    private data class CachedWebRtcConfig(val config: TuyaWebRtcConfig, val expiresAtMs: Long, val cacheKey: String)
+
+    const val QUOTA_EXHAUSTED_MSG_AR = "انتهت الحصة الشهرية لخدمة الكاميرا — جدّدها من لوحة الحساب"
+    private const val QUOTA_BACKOFF_MS = 15L * 60L * 1_000L
+    private const val WEBRTC_CONFIG_CACHE_TTL_MS = 180_000L
 
     private val tokenLock = Any()
 
@@ -66,10 +71,56 @@ object TuyaCloudClient {
     private var cachedToken: CachedToken? = null
 
     @Volatile
+    private var cachedWebRtcConfig: CachedWebRtcConfig? = null
+
+    @Volatile
+    private var quotaExhaustedUntilMs: Long = 0L
+
+    @Volatile
+    private var quotaExhaustedKeyFp: String = ""
+
+    @Volatile
     private var cachedBasicPrivateSupport: Pair<String, Boolean>? = null
 
+    fun isQuotaOrSubscriptionError(code: Int): Boolean =
+        code == 28841004 || code == 28841002 || code == 28841006
+
+    fun isQuotaExhaustedNow(creds: TuyaCredentials? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val until = quotaExhaustedUntilMs
+        if (until <= nowMs) return false
+        if (creds != null && quotaExhaustedKeyFp.isNotEmpty() && quotaExhaustedKeyFp != credsFingerprint(creds)) {
+            return false
+        }
+        return true
+    }
+
+    fun clearQuotaBackoff() {
+        quotaExhaustedUntilMs = 0L
+        quotaExhaustedKeyFp = ""
+    }
+
+    fun invalidateWebRtcConfigCache() {
+        synchronized(tokenLock) { cachedWebRtcConfig = null }
+    }
+
+    private fun recordResponseQuotaState(creds: TuyaCredentials, resp: JSONObject) {
+        if (resp.optBoolean("success", false)) {
+            if (quotaExhaustedUntilMs > 0L) clearQuotaBackoff()
+            return
+        }
+        val code = resp.optInt("code", 0)
+        if (isQuotaOrSubscriptionError(code)) {
+            quotaExhaustedKeyFp = credsFingerprint(creds)
+            quotaExhaustedUntilMs = System.currentTimeMillis() + QUOTA_BACKOFF_MS
+        }
+    }
+
     fun invalidateToken() {
-        synchronized(tokenLock) { cachedToken = null }
+        synchronized(tokenLock) {
+            cachedToken = null
+            cachedWebRtcConfig = null
+        }
+        clearQuotaBackoff()
     }
 
     fun refreshTokenNowSync(creds: TuyaCredentials): Boolean {
@@ -259,8 +310,11 @@ object TuyaCloudClient {
         val resp = rawRequestSync(creds, method, path, body, tok)
         if (!resp.optBoolean("success", false) && resp.optInt("code", 0) == 1010) {
             val fresh = refreshTokenSync(creds)
-            return rawRequestSync(creds, method, path, body, fresh)
+            val retried = rawRequestSync(creds, method, path, body, fresh)
+            recordResponseQuotaState(creds, retried)
+            return retried
         }
+        recordResponseQuotaState(creds, resp)
         return resp
     }
 
@@ -317,6 +371,9 @@ object TuyaCloudClient {
                 }
             }
 
+            if (isQuotaOrSubscriptionError(resp.optInt("code", 0))) {
+                return Triple(false, elapsed, QUOTA_EXHAUSTED_MSG_AR)
+            }
             Triple(false, elapsed, "تعذر تنفيذ الأمر — حاول مرة أخرى")
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - t0
@@ -369,6 +426,8 @@ object TuyaCloudClient {
             val elapsed = System.currentTimeMillis() - t0
             if (resp.optBoolean("success", false)) {
                 Triple(true, elapsed, "تم إرسال أمر إعادة تشغيل الكاميرا")
+            } else if (isQuotaOrSubscriptionError(resp.optInt("code", 0))) {
+                Triple(false, elapsed, QUOTA_EXHAUSTED_MSG_AR)
             } else {
                 Triple(false, elapsed, "تعذر إعادة تشغيل الكاميرا حالياً")
             }
@@ -394,6 +453,17 @@ object TuyaCloudClient {
         }
         val info = fInfo.get()
         val shadow = fShadow.get()
+        val infoOk = info.optBoolean("success", false)
+        val shadowOk = shadow.optBoolean("success", false)
+        if (!infoOk || !shadowOk) {
+            val errCode = if (!infoOk) info.optInt("code", 0) else shadow.optInt("code", 0)
+            if (isQuotaOrSubscriptionError(errCode)) {
+                throw IOException(QUOTA_EXHAUSTED_MSG_AR)
+            }
+            if (!infoOk) {
+                throw IOException("تعذر التحقق من حالة الكاميرا")
+            }
+        }
 
         val r = info.optJSONObject("result")
         var motionSwitch = true
@@ -490,9 +560,22 @@ object TuyaCloudClient {
     }
 
     fun getWebRtcConfigsSync(creds: TuyaCredentials): TuyaWebRtcConfig {
+        val key = "${credsFingerprint(creds)}|${creds.deviceId.trim()}"
+        val now = System.currentTimeMillis()
+        synchronized(tokenLock) {
+            val c = cachedWebRtcConfig
+            if (c != null && c.cacheKey == key && now < c.expiresAtMs) {
+                return c.config
+            }
+        }
         val resp = signedRequestSync(creds, "GET", "/v1.0/devices/${creds.deviceId}/webrtc-configs")
         if (!resp.optBoolean("success", false)) {
-            throw IOException("تعذر تجهيز اتصال البث المباشر")
+            val msg = if (isQuotaOrSubscriptionError(resp.optInt("code", 0))) {
+                QUOTA_EXHAUSTED_MSG_AR
+            } else {
+                "تعذر تجهيز اتصال البث المباشر"
+            }
+            throw IOException(msg)
         }
         val r = resp.optJSONObject("result") ?: JSONObject()
         val p2p = r.optJSONObject("p2p_config")
@@ -504,13 +587,17 @@ object TuyaCloudClient {
             is String -> try { JSONArray(icesRaw) } catch (_: Exception) { JSONArray() }
             else -> JSONArray()
         }
-        return TuyaWebRtcConfig(
+        val parsed = TuyaWebRtcConfig(
             auth = auth,
             motoId = motoId,
             icesJson = icesArr,
             supportsWebRtc = r.optBoolean("supports_webrtc", true),
             protocolVersion = r.optString("protocol_version", "2.2")
         )
+        synchronized(tokenLock) {
+            cachedWebRtcConfig = CachedWebRtcConfig(parsed, System.currentTimeMillis() + WEBRTC_CONFIG_CACHE_TTL_MS, key)
+        }
+        return parsed
     }
 
     fun getMqttHubConfigSync(creds: TuyaCredentials, linkId: String): TuyaMqttHubConfig {
@@ -522,7 +609,12 @@ object TuyaCloudClient {
             .put("msg_encrypted_version", "2.0")
         val resp = signedRequestSync(creds, "POST", "/v1.0/open-hub/access/config", body)
         if (!resp.optBoolean("success", false)) {
-            throw IOException("تعذر تجهيز قناة الاتصال بالكاميرا")
+            val msg = if (isQuotaOrSubscriptionError(resp.optInt("code", 0))) {
+                QUOTA_EXHAUSTED_MSG_AR
+            } else {
+                "تعذر تجهيز قناة الاتصال بالكاميرا"
+            }
+            throw IOException(msg)
         }
         val r = resp.optJSONObject("result") ?: JSONObject()
         val sink = r.optJSONObject("sink_topic")

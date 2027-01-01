@@ -920,3 +920,118 @@ test("Tuya shadow cron latches 60-min backoff on code 28841004 and caches device
   assert.equal(wViewers.delivered, 1);
   assert.equal(listCalls, listsAfterReg, "subsequent wakes must reuse cached device list without extra kv.list calls");
 });
+
+test("PRIMARY Pulsar heartbeat skips Tuya cron (0 calls), DO RAM caches Tuya token, and stale >55s rings emit missed_ring", async () => {
+  resetIsolateCachesForTests();
+  const kv = createMemoryKv();
+  const storageMap = new Map();
+  const hub = new CamNodeHub(
+    {
+      storage: {
+        async get(k) { return storageMap.get(k); },
+        async put(k, v) { storageMap.set(k, v); },
+        async delete(k) { storageMap.delete(k); },
+      },
+    },
+    {}
+  );
+  const famKey = Uint8Array.from({ length: 32 }, (_, i) => i + 31);
+  const env = {
+    FCM_KV: kv,
+    RELAY_API_TOKEN: "economy-heartbeat-test-token-0123456789",
+    FIREBASE_SERVICE_ACCOUNT_JSON: generateTestServiceAccountJson("smartdoorcam-econ"),
+    FAMILY_E2EE_KEY_B64: bytesToBase64(famKey),
+    TUYA_ENDPOINT: "https://openapi.tuyaeu.com",
+    TUYA_ACCESS_ID: "aid_econ",
+    TUYA_ACCESS_SECRET: "asec_econ",
+    TUYA_DEVICE_ID: "dev_econ",
+    CAMNODE_HUB: {
+      idFromName: (n) => n,
+      get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }),
+    },
+  };
+  const h = { authorization: `Bearer ${env.RELAY_API_TOKEN}`, "content-type": "application/json" };
+  const base = "https://relay.example.workers.dev";
+  await handleRequest(
+    new Request(`${base}/api/fcm/register`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ token: "fcm_tok_viewer_econ_1234567890", role: "family_member", label: "A52" }),
+    }),
+    env
+  );
+
+  let tokenCalls = 0;
+  let shadowCalls = 0;
+  let nextRingTsMs = Date.now() - 10 * 60 * 1000;
+  const sentSdcmPayloads = [];
+  const mockFetch = async (url, init) => {
+    const s = String(url);
+    if (s.includes("/v1.0/token")) {
+      tokenCalls++;
+      return new Response(JSON.stringify({ success: true, result: { access_token: "tok_cached_ram", expire_time: 7200 } }), { status: 200 });
+    }
+    if (s.includes("/shadow/properties")) {
+      shadowCalls++;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: { properties: [{ code: "doorbell_pic", time: nextRingTsMs, value: "x" }] },
+        }),
+        { status: 200 }
+      );
+    }
+    if (s.includes("oauth2.googleapis.com")) {
+      return new Response(JSON.stringify({ access_token: "ya29.econ", expires_in: 3600 }), { status: 200 });
+    }
+    if (s.includes("fcm.googleapis.com")) {
+      const parsed = JSON.parse(init.body);
+      sentSdcmPayloads.push(parsed.message.data.sdcm);
+      return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${s}`);
+  };
+
+  // 1. PRIMARY sends Pulsar heartbeat -> cron skips Tuya completely (0 token calls, 0 shadow calls!)
+  const hbResp = await (await handleRequest(new Request(`${base}/api/fcm/primary-heartbeat`, { method: "POST", headers: h, body: JSON.stringify({ pulsar_connected: true }) }), env)).json();
+  assert.equal(hbResp.primary_pulsar_online, true);
+  const stOnline = await (await handleRequest(new Request(`${base}/api/fcm/status`, { headers: h }), env)).json();
+  assert.equal(stOnline.primary_pulsar_online, true);
+
+  const skipped = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(skipped.ran, false);
+  assert.equal(skipped.reason, "primary_pulsar_online");
+  assert.equal(tokenCalls, 0);
+  assert.equal(shadowCalls, 0);
+
+  // 2. PRIMARY disconnects -> fallback cron runs, seeds watermark, and caches token in DO RAM across isolate reset
+  await handleRequest(new Request(`${base}/api/fcm/primary-heartbeat`, { method: "POST", headers: h, body: JSON.stringify({ pulsar_connected: false }) }), env);
+  const seedRun = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(seedRun.ran, true);
+  assert.equal(seedRun.triggered, false);
+  assert.equal(tokenCalls, 1);
+  assert.equal(shadowCalls, 1);
+  assert.equal(storageMap.has("tuya_token"), false, "Tuya access token must remain strictly in RAM, never persisted");
+
+  // 3. Simulate isolate eviction (clear isolate caches) + stale doorbell press (4 minutes ago) -> MUST reuse DO RAM token & emit missed_ring!
+  resetIsolateCachesForTests();
+  const staleRingTs = Date.now() - 4 * 60 * 1000;
+  nextRingTsMs = staleRingTs;
+  const staleRun = await runOptionalTuyaShadowCron(env, mockFetch);
+  assert.equal(staleRun.ran, true);
+  assert.equal(staleRun.triggered, true);
+  assert.equal(tokenCalls, 1, "cold-started Worker isolate must reuse DO RAM token instead of calling /v1.0/token again");
+  assert.equal(sentSdcmPayloads.length, 1);
+
+  // Decrypt SDCM1 envelope and prove ev === "missed_ring" and id === "cf_mr_<staleRingTs>"
+  const rawBuf = Buffer.from(sentSdcmPayloads[0].slice("SDCM1:".length), "base64");
+  const iv = rawBuf.subarray(0, 12);
+  const ct = rawBuf.subarray(12, rawBuf.length - 16);
+  const tag = rawBuf.subarray(rawBuf.length - 16);
+  const dec = crypto.createDecipheriv("aes-256-gcm", famKey, iv);
+  dec.setAAD(Buffer.from("SDCM1:wake:v1", "utf8"));
+  dec.setAuthTag(tag);
+  const plainObj = JSON.parse(Buffer.concat([dec.update(ct), dec.final()]).toString("utf8"));
+  assert.equal(plainObj.ev, "missed_ring");
+  assert.equal(plainObj.id, `cf_mr_${staleRingTs}`);
+});

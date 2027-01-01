@@ -63,7 +63,7 @@ object TuyaCloudClient {
 
     const val QUOTA_EXHAUSTED_MSG_AR = "انتهت الحصة الشهرية لخدمة الكاميرا — جدّدها من لوحة الحساب"
     private const val QUOTA_BACKOFF_MS = 15L * 60L * 1_000L
-    private const val WEBRTC_CONFIG_CACHE_TTL_MS = 180_000L
+    private const val WEBRTC_CONFIG_CACHE_TTL_MS = TuyaQuotaEconomyPolicy.WEBRTC_CONFIG_CACHE_TTL_MS
 
     private val tokenLock = Any()
 
@@ -257,6 +257,7 @@ object TuyaCloudClient {
                     conn.outputStream.use { it.write(bodyStr.toByteArray(Charsets.UTF_8)) }
                 }
                 val code = conn.responseCode
+                TuyaQuotaTracker.recordCall(path)
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
                 return JSONObject(text)

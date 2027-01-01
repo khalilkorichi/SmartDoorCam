@@ -104,6 +104,16 @@ data class DoorbellDedupDecision(
     val reason: DoorbellDedupReason
 )
 
+enum class DoorbellFreshness {
+    LIVE_NOW,
+    STALE_MISSED
+}
+
+enum class MissedDoorbellReason(val detailsAr: String) {
+    OFFLINE_OR_DELAYED("فاتت أثناء عدم الاتصال"),
+    UNANSWERED_TIMEOUT("لم يتم الرد على الجرس")
+}
+
 /**
  * Snapshot of deduplication history kept pure so both JVM tests and Android runtime
  * share identical cross-source deduplication behavior (Pulsar vs Cloud Poll vs retries).
@@ -142,9 +152,11 @@ object DoorbellCallEngine {
 
     const val RING_COOLDOWN_MS = 20_000L
     const val EVENT_TS_DEDUP_WINDOW_MS = 25_000L
+    const val LIVE_RING_MAX_AGE_MS = 45_000L
     internal const val MAX_RECENT_EVENT_IDS = 32
     internal const val MAX_JSON_DEPTH = 64
     internal const val MAX_JSON_CHARS = 256 * 1024
+    private val MISSED_RING_ID_TS_RE = Regex("""(?:^|_)(?:cf_)?mr_(\d{10,13})(?:$|[^0-9])""")
 
     // Explicit trigger allowlists ONLY — never match configuration DPs like doorbell_volume or motion_sensitivity!
     private val DOORBELL_CODES = setOf(
@@ -504,6 +516,62 @@ object DoorbellCallEngine {
             visitorName = current.visitorName,
             snapshotUrl = current.snapshotUrl,
             isSimulated = current.isSimulated
+        )
+    }
+
+    /**
+     * Classifies whether an incoming doorbell press is truly happening RIGHT NOW (`<= 45s` old)
+     * or arrived late after an offline/reconnect/cron delay (`> 45s` old -> `STALE_MISSED`).
+     * Stale rings MUST NEVER ring full-screen as live calls — they are recorded cleanly as Missed Rings.
+     */
+    fun classifyDoorbellFreshness(
+        eventTimestampMs: Long,
+        nowMs: Long,
+        source: DoorbellTriggerSource
+    ): DoorbellFreshness {
+        if (source == DoorbellTriggerSource.SIMULATED_TEST) return DoorbellFreshness.LIVE_NOW
+        val normTs = normalizeEpochMillis(eventTimestampMs)
+        if (normTs <= 0L) return DoorbellFreshness.LIVE_NOW
+        val ageMs = nowMs - normTs
+        return if (ageMs > LIVE_RING_MAX_AGE_MS) {
+            DoorbellFreshness.STALE_MISSED
+        } else {
+            DoorbellFreshness.LIVE_NOW
+        }
+    }
+
+    /**
+     * Extracts the true original ring timestamp from a zero-knowledge missed-ring event ID
+     * (`mr_<tsMs>` or `cf_mr_<tsMs>`), falling back to [fallbackTsMs] normalized to epoch millis.
+     */
+    fun extractMissedRingOriginalTimestampMs(eventId: String?, fallbackTsMs: Long): Long {
+        val clean = eventId?.trim().orEmpty()
+        if (clean.isNotEmpty()) {
+            val match = MISSED_RING_ID_TS_RE.find(clean)
+            val parsed = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (parsed != null && parsed > 0L) {
+                return normalizeEpochMillis(parsed)
+            }
+        }
+        return normalizeEpochMillis(fallbackTsMs)
+    }
+
+    /**
+     * Immediately ends an active ringing doorbell call when the door is opened (from the call screen,
+     * notification action, in-app button, widget, or a sibling family phone). Passing blank [callId]
+     * closes any currently ringing call cleanly.
+     */
+    fun endByDoorOpened(
+        current: DoorbellCallState,
+        callId: String = "",
+        nowMs: Long
+    ): DoorbellCallState {
+        if (current !is DoorbellCallState.Ringing) return current
+        if (callId.isNotBlank() && current.callId != callId) return current
+        return DoorbellCallState.Ended(
+            callId = current.callId,
+            endedAtMs = nowMs,
+            reason = "door_opened"
         )
     }
 

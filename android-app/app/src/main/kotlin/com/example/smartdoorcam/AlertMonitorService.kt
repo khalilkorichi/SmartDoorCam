@@ -252,10 +252,15 @@ class AlertMonitorService : Service() {
     private var lastPersistedDoorbellTs = 0L
     private var lastPersistedMotionTs = 0L
     private var lastMotionHandledTs = 0L
-    @Volatile private var lastOAuthPrewarmFailMs = 0L
-    @Volatile private var lastOAuthPrewarmNetKind: NetworkKind? = null
-    @Volatile private var lastOAuthPrewarmCredsHash: Int = 0
     @Volatile private var lastBackgroundBackfillMs: Long = 0L
+    @Volatile private var pendingReconnectOfflineMs: Long = 0L
+    @Volatile private var lastSentPulsarOnlineState: Boolean = false
+    private val reconnectListener: (Long, NetworkKind) -> Unit = { offlineMs, _ ->
+        if (offlineMs >= TuyaQuotaEconomyPolicy.OFFLINE_RECONNECT_MIN_GAP_MS) {
+            pendingReconnectOfflineMs = maxOf(pendingReconnectOfflineMs, offlineMs)
+            signalImmediatePoll()
+        }
+    }
     private val executorLock = Any()
     private var doorbellEventExecutor: ExecutorService? = null
     private var motionEventExecutor: ExecutorService? = null
@@ -302,7 +307,9 @@ class AlertMonitorService : Service() {
     override fun onCreate() {
         super.onCreate()
         SmartNotificationCenter.ensureChannels(this)
+        TuyaQuotaTracker.init(applicationContext)
         runCatching { NetworkStateMonitor.start(applicationContext) }
+        runCatching { NetworkStateMonitor.addReconnectListener(reconnectListener) }
         runCatching { TuyaWebRtcMqttManager.init(applicationContext) }
     }
 
@@ -432,49 +439,62 @@ class AlertMonitorService : Service() {
                             if (pollSec <= 0) {
                                 cancelWakeAlarm(applicationContext)
                                 releaseShortPollWakeLock()
-                                // Keep Tuya OAuth token warm ONLY on PRIMARY (0 idle cloud quota on FAMILY_MEMBER!).
+                                // Economy Mode:
+                                // 1. NEVER pre-warm Tuya OAuth token on idle timers (saves 12+ /v1.0/token calls/day!).
+                                // 2. Send lightweight PRIMARY Pulsar heartbeat to Cloudflare Worker so Worker skips its
+                                //    fallback Tuya cron completely (0 Tuya API calls/day while PRIMARY Pulsar is live!).
+                                // 3. Trigger 1-call cloud backfill ONLY after genuine offline reconnect (>=45s) or >=3h
+                                //    without Pulsar — never blind hourly polling!
                                 val netNow = NetworkStateMonitor.currentKind(applicationContext)
                                 val nowMs = System.currentTimeMillis()
                                 val pastStartupStagger = (nowMs - loopStartedAtMs) >= 3_500L
-                                if (pastStartupStagger && allowPulsar && creds.isConfigured() && netNow != NetworkKind.NONE) {
-                                    val credsSig = "${creds.endpoint}|${creds.accessId}|${creds.deviceId}".hashCode()
-                                    val backoffExpired = (nowMs - lastOAuthPrewarmFailMs) >= 600_000L ||
-                                        lastOAuthPrewarmNetKind != netNow ||
-                                        lastOAuthPrewarmCredsHash != credsSig
-                                    if (backoffExpired) {
-                                        val ok = runCatching { TuyaCloudClient.getTokenSync(creds).isNotBlank() }.getOrDefault(false)
-                                        if (ok) {
-                                            val networkChanged = lastOAuthPrewarmNetKind != netNow
-                                            lastOAuthPrewarmFailMs = 0L
-                                            lastOAuthPrewarmNetKind = netNow
-                                            lastOAuthPrewarmCredsHash = credsSig
-                                            // Backfill missed report-log events ONLY on startup, network reconnect,
-                                            // or >= 60 min interval (<= 24 calls/day on healthy Pulsar!)
-                                            val backfillDue = !TuyaCloudClient.isQuotaExhaustedNow(creds, nowMs) && (
-                                                lastBackgroundBackfillMs == 0L ||
-                                                    networkChanged ||
-                                                    (nowMs - lastBackgroundBackfillMs) >= 3_600_000L
-                                                )
-                                            if (backfillDue) {
-                                                lastBackgroundBackfillMs = nowMs
-                                                runCatching {
-                                                    TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
-                                                        ctx = applicationContext,
-                                                        creds = creds,
-                                                        cfg = cfg,
-                                                        lookbackHours = 12,
-                                                        force = false
-                                                    )
-                                                }
-                                            }
-                                        } else {
-                                            lastOAuthPrewarmFailMs = nowMs
-                                            lastOAuthPrewarmNetKind = netNow
-                                            lastOAuthPrewarmCredsHash = credsSig
+                                val pulsarConnectedNow = allowPulsar && TuyaPulsarClient.isConnected()
+                                if (allowPulsar && netNow != NetworkKind.NONE && cfg.fcmEnabled) {
+                                    if (pulsarConnectedNow) {
+                                        FcmFamilyKeyManager.sendPrimaryPulsarHeartbeatAsync(
+                                            context = applicationContext,
+                                            cfg = cfg,
+                                            pulsarConnected = true,
+                                            force = !lastSentPulsarOnlineState
+                                        )
+                                        lastSentPulsarOnlineState = true
+                                    } else if (lastSentPulsarOnlineState) {
+                                        FcmFamilyKeyManager.sendPrimaryPulsarHeartbeatAsync(
+                                            context = applicationContext,
+                                            cfg = cfg,
+                                            pulsarConnected = false,
+                                            force = true
+                                        )
+                                        lastSentPulsarOnlineState = false
+                                    }
+                                }
+                                if (pastStartupStagger && creds.isConfigured() && netNow != NetworkKind.NONE) {
+                                    val offlineGapMs = pendingReconnectOfflineMs
+                                    val isPrimaryOrReconnect = allowPulsar || offlineGapMs >= TuyaQuotaEconomyPolicy.OFFLINE_RECONNECT_MIN_GAP_MS
+                                    val backfillDue = isPrimaryOrReconnect &&
+                                        !TuyaCloudClient.isQuotaExhaustedNow(creds, nowMs) &&
+                                        TuyaQuotaEconomyPolicy.shouldRunAutoCloudBackfill(
+                                            offlineDurationMs = offlineGapMs,
+                                            pulsarConnected = pulsarConnectedNow,
+                                            nowMs = nowMs,
+                                            lastBackfillMs = lastBackgroundBackfillMs,
+                                            tier = TuyaQuotaTracker.currentTier(nowMs)
+                                        )
+                                    if (backfillDue) {
+                                        pendingReconnectOfflineMs = 0L
+                                        lastBackgroundBackfillMs = nowMs
+                                        runCatching {
+                                            TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                                ctx = applicationContext,
+                                                creds = creds,
+                                                cfg = cfg,
+                                                lookbackHours = 12,
+                                                force = false
+                                            )
                                         }
                                     }
                                 }
-                                // Interruptible wait so enabling background AI or Pulsar fallback wakes the loop in <50ms!
+                                // Interruptible wait so enabling background AI, reconnect, or Pulsar fallback wakes in <50ms!
                                 val idleWaitMs = if (!pastStartupStagger) 4_000L else 60_000L
                                 pollWakeSignal.tryAcquire(idleWaitMs, TimeUnit.MILLISECONDS)
                                 continue
@@ -517,18 +537,37 @@ class AlertMonitorService : Service() {
                                     }
 
                                     val doorbellAccepted = if (doorbellFired) {
-                                        dispatchDoorbellTrigger(
-                                            cfg = cfg,
-                                            creds = creds,
-                                            source = DoorbellTriggerSource.CLOUD_POLL,
-                                            eventId = "poll_${trig.lastDoorbellTs}",
-                                            eventTimestampMs = trig.lastDoorbellTs,
-                                            alarmPayload = trig.doorbellPayload
-                                        )
+                                        if (DoorbellCallEngine.classifyDoorbellFreshness(
+                                                trig.lastDoorbellTs,
+                                                nowMs,
+                                                DoorbellTriggerSource.CLOUD_POLL
+                                            ) == DoorbellFreshness.STALE_MISSED
+                                        ) {
+                                            DoorbellCallCoordinator.recordMissedDoorbellRingAsync(
+                                                ctx = applicationContext,
+                                                cfg = cfg,
+                                                creds = creds,
+                                                eventTimestampMs = trig.lastDoorbellTs,
+                                                eventId = "mr_${trig.lastDoorbellTs}",
+                                                reason = MissedDoorbellReason.OFFLINE_OR_DELAYED,
+                                                alarmPayload = trig.doorbellPayload
+                                            )
+                                            false
+                                        } else {
+                                            dispatchDoorbellTrigger(
+                                                cfg = cfg,
+                                                creds = creds,
+                                                source = DoorbellTriggerSource.CLOUD_POLL,
+                                                eventId = "poll_${trig.lastDoorbellTs}",
+                                                eventTimestampMs = trig.lastDoorbellTs,
+                                                alarmPayload = trig.doorbellPayload
+                                            )
+                                        }
                                     } else {
                                         false
                                     }
-                                    if (!doorbellAccepted && motionFired) {
+                                    val motionIsFresh = trig.lastMotionTs > 0L && (nowMs - trig.lastMotionTs) <= 120_000L
+                                    if (!doorbellAccepted && motionFired && motionIsFresh) {
                                         dispatchMotionTrigger(
                                             cfg = cfg,
                                             creds = creds,
@@ -678,7 +717,8 @@ class AlertMonitorService : Service() {
 
         hydrateDedupStateIfNeeded()
         val statePrefs = applicationContext.getSharedPreferences(MONITOR_PREFS, Context.MODE_PRIVATE)
-        val ts = event.eventTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val nowMs = System.currentTimeMillis()
+        val ts = event.eventTimestampMs.takeIf { it > 0L } ?: nowMs
         when (event.kind) {
             PulsarEventKind.DOORBELL -> {
                 synchronized(triggerDedupLock) {
@@ -687,14 +727,36 @@ class AlertMonitorService : Service() {
                         statePrefs.edit().putLong(KEY_LAST_DOORBELL_TS, ts).apply()
                     }
                 }
-                dispatchDoorbellTrigger(
-                    cfg = cfg,
-                    creds = creds,
-                    source = DoorbellTriggerSource.PULSAR_INSTANT,
-                    eventId = event.eventId,
-                    eventTimestampMs = ts,
-                    alarmPayload = event.alarmPayload
-                )
+                // Guard against Pulsar offline-backlog replays: if this ring happened > 45s ago while the phone
+                // was offline, NEVER ring live — record it cleanly as a Missed Doorbell Ring + notify family!
+                if (DoorbellCallEngine.classifyDoorbellFreshness(ts, nowMs, DoorbellTriggerSource.PULSAR_INSTANT) == DoorbellFreshness.STALE_MISSED) {
+                    val missedId = "mr_$ts"
+                    DoorbellCallCoordinator.recordMissedDoorbellRingAsync(
+                        ctx = applicationContext,
+                        cfg = cfg,
+                        creds = creds,
+                        eventTimestampMs = ts,
+                        eventId = missedId,
+                        reason = MissedDoorbellReason.OFFLINE_OR_DELAYED,
+                        alarmPayload = event.alarmPayload
+                    )
+                    FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                        context = applicationContext,
+                        cfg = cfg,
+                        eventKind = FcmWakeEventKind.MISSED_RING,
+                        eventId = missedId,
+                        timestampMs = nowMs
+                    )
+                } else {
+                    dispatchDoorbellTrigger(
+                        cfg = cfg,
+                        creds = creds,
+                        source = DoorbellTriggerSource.PULSAR_INSTANT,
+                        eventId = event.eventId,
+                        eventTimestampMs = ts,
+                        alarmPayload = event.alarmPayload
+                    )
+                }
             }
             PulsarEventKind.MOTION -> {
                 synchronized(triggerDedupLock) {
@@ -703,6 +765,8 @@ class AlertMonitorService : Service() {
                         statePrefs.edit().putLong(KEY_LAST_MOTION_TS, ts).apply()
                     }
                 }
+                // Ignore stale > 2m Pulsar motion backlog replayed on reconnect (backfill logs visits cleanly)
+                if ((nowMs - ts) > 120_000L) return
                 dispatchMotionTrigger(
                     cfg = cfg,
                     creds = creds,
@@ -759,8 +823,10 @@ class AlertMonitorService : Service() {
         alarmPayload: TuyaAlarmPayload? = null
     ) {
         val normTs = DoorbellCallEngine.normalizeEpochMillis(eventTimestampMs)
+        val quotaTier = TuyaQuotaTracker.currentTier()
+        val motionCooldownMs = TuyaQuotaEconomyPolicy.effectiveMotionSnapshotCooldownMs(quotaTier)
         val allowMotion = synchronized(triggerDedupLock) {
-            if (normTs > 0L && lastMotionHandledTs > 0L && (normTs - lastMotionHandledTs) < 25_000L) {
+            if (normTs > 0L && lastMotionHandledTs > 0L && (normTs - lastMotionHandledTs) < minOf(motionCooldownMs, 90_000L)) {
                 false
             } else {
                 if (normTs > lastMotionHandledTs) lastMotionHandledTs = normTs
@@ -771,6 +837,12 @@ class AlertMonitorService : Service() {
 
         // Respect foreground Live View: avoid duplicate alerts, redundant snapshots, and FaceAiEngine.lock contention!
         if (TuyaWebRtcMqttManager.hasActiveSession() || HeadlessBurstCoordinator.isForegroundLiveActive()) {
+            return
+        }
+
+        // Strict Reserve Economy Guard: preserve remaining monthly Tuya quota strictly for Doorbell, Live & Door Open!
+        if (!TuyaQuotaEconomyPolicy.shouldAllowApiCall(TuyaApiCategory.SNAPSHOT, quotaTier)) {
+            dispatchLegacyMotionAlert(cfg)
             return
         }
 
@@ -785,8 +857,8 @@ class AlertMonitorService : Service() {
                 expectedEventTsMs = normTs,
                 preferDoorbellOnly = false,
                 allowShadowLookup = true,
-                allowCloudCaptureFallback = true,
-                allowLogLookup = true
+                allowCloudCaptureFallback = (quotaTier == QuotaEconomyTier.NORMAL),
+                allowLogLookup = (quotaTier == QuotaEconomyTier.NORMAL)
             )
         }.getOrNull()
 
@@ -1168,6 +1240,14 @@ class AlertMonitorService : Service() {
         running.set(false)
         isActive = false
         isLanSseActive = false
+        runCatching { NetworkStateMonitor.removeReconnectListener(reconnectListener) }
+        if (lastSentPulsarOnlineState) {
+            lastSentPulsarOnlineState = false
+            runCatching {
+                val cfgStop = AppPrefs.loadFastUiOnly(applicationContext)
+                FcmFamilyKeyManager.sendPrimaryPulsarHeartbeatAsync(applicationContext, cfgStop, pulsarConnected = false, force = true)
+            }
+        }
         runCatching { TuyaPulsarClient.stop("توقفت خدمة المراقبة الخلفية") }
         cancelWakeAlarm(applicationContext)
         releaseShortPollWakeLock()

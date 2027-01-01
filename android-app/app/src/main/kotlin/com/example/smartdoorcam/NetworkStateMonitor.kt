@@ -4,9 +4,11 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.CopyOnWriteArrayList
 
 enum class NetworkKind(val arabicLabel: String) {
     WIFI("Wi-Fi"),
@@ -35,9 +37,22 @@ object NetworkStateMonitor {
     @Volatile
     private var onNetworkChangedListener: ((NetworkKind) -> Unit)? = null
 
+    @Volatile
+    private var offlineSinceMonoMs: Long = 0L
+
+    private val reconnectListeners = CopyOnWriteArrayList<(Long, NetworkKind) -> Unit>()
+
     fun setListeners(onWifiConnected: (() -> Unit)? = null, onNetworkChanged: ((NetworkKind) -> Unit)? = null) {
         onWifiConnectedListener = onWifiConnected
         onNetworkChangedListener = onNetworkChanged
+    }
+
+    fun addReconnectListener(listener: (offlineDurationMs: Long, nextKind: NetworkKind) -> Unit) {
+        if (!reconnectListeners.contains(listener)) reconnectListeners.add(listener)
+    }
+
+    fun removeReconnectListener(listener: (offlineDurationMs: Long, nextKind: NetworkKind) -> Unit) {
+        reconnectListeners.remove(listener)
     }
 
     fun currentKind(context: Context): NetworkKind {
@@ -63,7 +78,11 @@ object NetworkStateMonitor {
 
     fun start(context: Context) {
         val appCtx = context.applicationContext
-        _networkKind.value = currentKind(appCtx)
+        val initial = currentKind(appCtx)
+        _networkKind.value = initial
+        if (initial == NetworkKind.NONE && offlineSinceMonoMs == 0L) {
+            offlineSinceMonoMs = SystemClock.elapsedRealtime()
+        }
         if (registered) return
         synchronized(lock) {
             if (registered) return
@@ -95,6 +114,18 @@ object NetworkStateMonitor {
         val next = currentKind(context)
         _networkKind.value = next
         if (next != prev) {
+            if (next == NetworkKind.NONE) {
+                if (offlineSinceMonoMs == 0L) {
+                    offlineSinceMonoMs = SystemClock.elapsedRealtime()
+                }
+            } else if (prev == NetworkKind.NONE || offlineSinceMonoMs > 0L) {
+                val started = offlineSinceMonoMs
+                offlineSinceMonoMs = 0L
+                val offlineMs = if (started > 0L) (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L) else 0L
+                for (listener in reconnectListeners) {
+                    runCatching { listener(offlineMs, next) }
+                }
+            }
             runCatching { onNetworkChangedListener?.invoke(next) }
             if (next == NetworkKind.WIFI) {
                 runCatching { onWifiConnectedListener?.invoke() }

@@ -2005,59 +2005,107 @@ private fun EventsCompactTodaySummaryStrip(
     todayUnk: Int,
     todayKnw: Int,
     todayDoor: Int,
+    todayMissed: Int = 0,
     categoryFilter: String,
     dateRange: DateRangeFilter,
     onToggleMetric: (String) -> Unit
 ) {
     val p = LocalAppPalette.current
+    val missedAccent = if (p.isDark) Color(0xFFFB7185) else Color(0xFFE11D48)
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = p.surface,
         border = BorderStroke(1.dp, p.border),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            val metrics = listOf(
-                Triple("suspicious", "مشبوه اليوم", todaySus to p.dangerRed),
-                Triple("face_unknown", "مجهول اليوم", todayUnk to p.warnAmber),
-                Triple("face_known", "معروف اليوم", todayKnw to p.accentEmerald),
-                Triple("door", "الباب اليوم", todayDoor to p.accentBlue)
-            )
-            metrics.forEach { (catKey, label, countAndColor) ->
-                val (cnt, accent) = countAndColor
-                val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
-                val tint = if (cnt > 0 || isSelectedToday) accent else p.textMuted
-                Surface(
-                    onClick = { onToggleMetric(catKey) },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isSelectedToday) accent.copy(alpha = 0.14f) else p.surface2,
-                    border = BorderStroke(1.dp, if (isSelectedToday) accent.copy(alpha = 0.45f) else Color.Transparent),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(vertical = 4.dp, horizontal = 3.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val metrics = listOf(
+                    Triple("suspicious", "مشبوه اليوم", todaySus to p.dangerRed),
+                    Triple("face_unknown", "مجهول اليوم", todayUnk to p.warnAmber),
+                    Triple("face_known", "معروف اليوم", todayKnw to p.accentEmerald),
+                    Triple("door", "الباب اليوم", todayDoor to p.accentBlue)
+                )
+                metrics.forEach { (catKey, label, countAndColor) ->
+                    val (cnt, accent) = countAndColor
+                    val isSelectedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == catKey
+                    val tint = if (cnt > 0 || isSelectedToday) accent else p.textMuted
+                    Surface(
+                        onClick = { onToggleMetric(catKey) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelectedToday) accent.copy(alpha = 0.14f) else p.surface2,
+                        border = BorderStroke(1.dp, if (isSelectedToday) accent.copy(alpha = 0.45f) else Color.Transparent),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = "$cnt",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = tint,
-                            maxLines = 1
+                        Column(
+                            modifier = Modifier.padding(vertical = 4.dp, horizontal = 3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "$cnt",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = tint,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = label,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isSelectedToday) tint else p.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+            if (todayMissed > 0) {
+                val isMissedToday = dateRange == DateRangeFilter.TODAY && categoryFilter == "missed"
+                Surface(
+                    onClick = { onToggleMetric("missed") },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isMissedToday) missedAccent.copy(alpha = 0.16f) else missedAccent.copy(alpha = if (p.isDark) 0.10f else 0.07f),
+                    border = BorderStroke(1.dp, missedAccent.copy(alpha = if (isMissedToday) 0.55f else 0.28f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.PhoneMissed,
+                            contentDescription = null,
+                            tint = missedAccent,
+                            modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = label,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isSelectedToday) tint else p.textMuted,
+                            text = if (todayMissed == 1) "رنة جرس فائتة اليوم" else "$todayMissed رنات جرس فائتة اليوم",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = missedAccent,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (isMissedToday) "عرض الكل" else "عرض",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = missedAccent,
+                            maxLines = 1
                         )
                     }
                 }
@@ -2085,6 +2133,8 @@ private data class EventsSummarySnapshot(
     val todayUnk: Int = 0,
     val todayKnw: Int = 0,
     val todayDoor: Int = 0,
+    val todayMissed: Int = 0,
+    val missedRingCount: Int = 0,
     val suspiciousCount: Int = 0,
     val unknownFaceCount: Int = 0,
     val knownFaceCount: Int = 0,
@@ -2159,6 +2209,8 @@ fun EventsPage(
     dockPromptClearance: Dp = 88.dp,
     navOnTop: Boolean = false,
     loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    requestedCategoryFilter: String? = null,
+    onConsumeRequestedCategoryFilter: () -> Unit = {},
     onRefresh: () -> Unit,
     onPreview: (MediaPreviewRequest) -> Unit,
     onOpenPersonProfile: (String) -> Unit = {},
@@ -2176,6 +2228,18 @@ fun EventsPage(
     var sortMode by remember { mutableStateOf(EventsSort.NEWEST) }
     var groupByDay by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(requestedCategoryFilter) {
+        val req = requestedCategoryFilter?.trim().orEmpty()
+        if (req.isNotEmpty()) {
+            categoryFilter = req
+            dateRange = DateRangeFilter.ALL
+            selectedDayKey = null
+            timeOfDay = TimeOfDayFilter.ALL
+            searchQuery = ""
+            onConsumeRequestedCategoryFilter()
+        }
+    }
     val showCalendarDialogState = remember { mutableStateOf(false) }
     val filtersExpandedState = remember { mutableStateOf(false) }
 
@@ -2242,23 +2306,26 @@ fun EventsPage(
         }
         val computedSummary = withContext(Dispatchers.Default) {
             val dCounts = EventsEngine.countByDay(events)
-            var tSus = 0; var tUnk = 0; var tKnw = 0; var tDr = 0
-            var cSus = 0; var cUnk = 0; var cKnw = 0; var cDr = 0; var cMed = 0
+            var tSus = 0; var tUnk = 0; var tKnw = 0; var tDr = 0; var tMis = 0
+            var cSus = 0; var cUnk = 0; var cKnw = 0; var cDr = 0; var cMed = 0; var cMis = 0
             for (ev in events) {
                 val isSus = EventsEngine.matchesCategory(ev, "suspicious")
                 val isUnk = EventsEngine.matchesCategory(ev, "face_unknown")
                 val isKnw = EventsEngine.matchesCategory(ev, "face_known")
                 val isDr = EventsEngine.matchesCategory(ev, "door")
+                val isMis = EventsEngine.isMissedDoorbellEvent(ev)
                 if (isSus) cSus++
                 if (isUnk) cUnk++
                 if (isKnw) cKnw++
                 if (isDr) cDr++
+                if (isMis) cMis++
                 if (EventsEngine.hasMedia(ev)) cMed++
                 if (RecordingsEngine.dayKeyFor(0L, ev.timestamp) == todayDayKey) {
                     if (isSus) tSus++
                     if (isUnk) tUnk++
                     if (isKnw) tKnw++
                     if (isDr) tDr++
+                    if (isMis) tMis++
                 }
             }
             EventsSummarySnapshot(
@@ -2267,6 +2334,8 @@ fun EventsPage(
                 todayUnk = tUnk,
                 todayKnw = tKnw,
                 todayDoor = tDr,
+                todayMissed = tMis,
+                missedRingCount = cMis,
                 suspiciousCount = cSus,
                 unknownFaceCount = cUnk,
                 knownFaceCount = cKnw,
@@ -2280,6 +2349,7 @@ fun EventsPage(
         summarySnap = computedSummary
     }
     val dayCounts = summarySnap.dayCounts
+    val missedRingCount = summarySnap.missedRingCount
     val suspiciousCount = summarySnap.suspiciousCount
     val unknownFaceCount = summarySnap.unknownFaceCount
     val knownFaceCount = summarySnap.knownFaceCount
@@ -2628,6 +2698,7 @@ fun EventsPage(
 
                 listOf(
                     Triple("all", "الكل (${events.size})", null),
+                    Triple("missed", "فائتة ($missedRingCount)", AppIcons.PhoneMissed),
                     Triple("suspicious", "مشبوه ($suspiciousCount)", AppIcons.ShieldAlert),
                     Triple("face_unknown", "مجهولون ($unknownFaceCount)", AppIcons.FaceScan),
                     Triple("face_known", "معروفون ($knownFaceCount)", AppIcons.Check),
@@ -2652,6 +2723,7 @@ fun EventsPage(
                                     imageVector = ic,
                                     contentDescription = null,
                                     tint = if (active) p.activePillText else when (key) {
+                                        "missed" -> if (p.isDark) Color(0xFFFB7185) else Color(0xFFE11D48)
                                         "suspicious" -> p.dangerRed
                                         "face_unknown" -> p.warnAmber
                                         "face_known" -> p.accentBlue
@@ -2737,6 +2809,7 @@ fun EventsPage(
                                 todayUnk = summarySnap.todayUnk,
                                 todayKnw = summarySnap.todayKnw,
                                 todayDoor = summarySnap.todayDoor,
+                                todayMissed = summarySnap.todayMissed,
                                 categoryFilter = categoryFilter,
                                 dateRange = dateRange,
                                 onToggleMetric = onToggleTodayMetric
@@ -2787,6 +2860,7 @@ fun EventsPage(
                                             todayUnk = summarySnap.todayUnk,
                                             todayKnw = summarySnap.todayKnw,
                                             todayDoor = summarySnap.todayDoor,
+                                            todayMissed = summarySnap.todayMissed,
                                             categoryFilter = categoryFilter,
                                             dateRange = dateRange,
                                             onToggleMetric = onToggleTodayMetric
@@ -3645,6 +3719,7 @@ private fun EventTimelineDaySeparator(
 private fun resolveEventToneColor(tone: TimelineNodeTone, p: AppPalette): Color = when (tone) {
     TimelineNodeTone.SUSPICIOUS -> p.dangerRed
     TimelineNodeTone.DOORBELL -> p.warnAmber
+    TimelineNodeTone.DOORBELL_MISSED -> if (p.isDark) Color(0xFFFB7185) else Color(0xFFE11D48)
     TimelineNodeTone.UNKNOWN_OR_ALERT -> if (p.isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
     TimelineNodeTone.KNOWN_OR_DOOR -> p.accentEmerald
     TimelineNodeTone.DOOR_ACTION -> if (p.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
@@ -3947,6 +4022,7 @@ private fun EventRowCard(
 
     val accentColor = resolveEventToneColor(EventsEngine.classifyTimelineNodeTone(event), p)
     val semanticIcon = when {
+        EventsEngine.isMissedDoorbellEvent(event) -> AppIcons.PhoneMissed
         event.kind == "doorbell_ring" -> AppIcons.Bell
         EventsEngine.isSuspiciousEvent(event) -> AppIcons.ShieldAlert
         event.kind == "night_watch_start" -> AppIcons.Moon
@@ -3974,7 +4050,7 @@ private fun EventRowCard(
         matchedFace?.name?.takeIf { it.isNotBlank() } ?: event.personName?.takeIf { it.isNotBlank() }
     }
     val hasIdentityChip = !resolvedPersonName.isNullOrBlank() &&
-        (matchedFace != null || event.kind == "face_known" || event.kind == "door_open" || event.kind == "door_close")
+        (matchedFace != null || event.kind == "face_known" || event.kind == "door_open" || event.kind == "door_close" || event.kind == "doorbell_ring" || event.kind == "doorbell_missed")
     val matchPct = remember(event.id, event.title, event.details, hasIdentityChip) {
         if (hasIdentityChip) EventsEngine.extractMatchConfidencePct(event) else null
     }
@@ -3991,7 +4067,7 @@ private fun EventRowCard(
         selected -> p.accentEmerald
         EventsEngine.isSuspiciousEvent(event) -> p.dangerRed.copy(alpha = 0.48f)
         isCompactAlert -> accentColor.copy(alpha = if (p.isDark) 0.34f else 0.28f)
-        event.kind == "doorbell_ring" || event.severity == "warning" -> accentColor.copy(alpha = 0.42f)
+        event.kind == "doorbell_ring" || event.kind == "doorbell_missed" || event.severity == "warning" -> accentColor.copy(alpha = 0.44f)
         else -> p.border
     }
 
@@ -4497,6 +4573,8 @@ fun RecordingsPage(
     initialFilter: String? = null,
     onConsumeInitialFilter: () -> Unit = {},
     loadingState: AppLoadingState = AppLoadingState(true, true, true, false),
+    requestedCategoryFilter: String? = null,
+    onConsumeRequestedCategoryFilter: () -> Unit = {},
     onRefresh: () -> Unit,
     onPreview: (MediaPreviewRequest) -> Unit,
     onOpenPersonProfile: (String) -> Unit = {},
@@ -9080,6 +9158,7 @@ internal fun SettingsPage(
                                             }
                                         }
                                     }
+                                    QuotaEconomyStatusCard()
                                 }
                             }
                             HorizontalDivider(color = p.border.copy(alpha = 0.5f))
@@ -11072,5 +11151,105 @@ private fun FacesTransferAndSyncDialog(
                 }
             }
         )
+    }
+}
+
+/**
+ * Isolated leaf card reading [TuyaQuotaTracker.usage] directly so SettingsPage never recomposes
+ * when local usage counters tick. Uses concise, jargon-free Arabic and a determinate monthly meter.
+ */
+@Composable
+private fun QuotaEconomyStatusCard() {
+    val p = LocalAppPalette.current
+    val usage by TuyaQuotaTracker.usage.collectAsState()
+    val tierTint = when (usage.tier) {
+        QuotaEconomyTier.NORMAL -> p.accentEmerald
+        QuotaEconomyTier.SAVER -> p.warnAmber
+        QuotaEconomyTier.STRICT_RESERVE -> p.dangerRed
+    }
+    val progressRatio = (usage.monthCount.toFloat() / usage.monthlySoftBudget.coerceAtLeast(1).toFloat())
+        .coerceIn(0f, 1f)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (usage.tier == QuotaEconomyTier.NORMAL) p.surface2 else tierTint.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, tierTint.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = AppIcons.Zap,
+                    contentDescription = null,
+                    tint = tierTint,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "حماية الحصة الشهرية للكاميرا",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.textMain,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = tierTint.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = usage.tier.labelAr,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = tierTint,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            Text(
+                text = usage.tier.summaryAr,
+                fontSize = 10.5.sp,
+                color = p.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            LinearProgressIndicator(
+                progress = { progressRatio },
+                color = tierTint,
+                trackColor = p.border.copy(alpha = 0.4f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "اليوم: ${usage.todayCount} / ${usage.dailySoftBudget}",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.textMuted,
+                    maxLines = 1
+                )
+                Text(
+                    text = "هذا الشهر: ${usage.monthPercent}% (${usage.monthCount} / ${usage.monthlySoftBudget})",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tierTint,
+                    maxLines = 1
+                )
+            }
+        }
     }
 }

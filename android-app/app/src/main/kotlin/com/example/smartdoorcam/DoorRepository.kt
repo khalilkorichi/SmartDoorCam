@@ -156,6 +156,7 @@ object DoorRepository {
                     )
                 }
                 val ov = OnDeviceVisionEngine.overlayState.value
+                TuyaQuotaTracker.init(ctx)
                 if (forceRefresh) {
                     TuyaCloudClient.clearQuotaBackoff()
                 } else if (TuyaCloudClient.isQuotaExhaustedNow(c)) {
@@ -166,6 +167,20 @@ object DoorRepository {
                         suspiciousActive = ov.suspiciousActive, suspiciousReason = ov.suspiciousReason,
                         recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive(),
                         error = TuyaCloudClient.QUOTA_EXHAUSTED_MSG_AR
+                    )
+                } else if (!TuyaQuotaEconomyPolicy.shouldAllowApiCall(
+                        category = TuyaApiCategory.HEALTH,
+                        tier = TuyaQuotaTracker.currentTier(),
+                        isUserInitiated = false
+                    ) && TuyaPulsarClient.isConnected()
+                ) {
+                    // Quota Economy Mode (SAVER / STRICT_RESERVE): reuse live Pulsar health without spending 2 REST calls!
+                    return HealthStatus(
+                        ok = true, deviceOnline = true, sdFreeGb = 0.0, sdTotalGb = 0.0,
+                        motionSwitch = true, basicFlip = false, basicOsd = false, doorCloseEnabled = c.doorCloseEnabled,
+                        aiOnline = ov.aiReady || FaceAiEngine.isReady(), liveFramesFresh = false,
+                        suspiciousActive = ov.suspiciousActive, suspiciousReason = ov.suspiciousReason,
+                        recordingActive = ov.recordingActive || OnDeviceVisionEngine.isRecordingActive()
                     )
                 }
                 try {
@@ -197,7 +212,7 @@ object DoorRepository {
                 }
             }
             if (fresh.ok) {
-                healthCache.put(cacheKey, fresh, ttlMs = if (direct) 120_000L else 10_000L)
+                healthCache.put(cacheKey, fresh, ttlMs = if (direct) TuyaQuotaEconomyPolicy.DIRECT_HEALTH_CACHE_TTL_MS else 10_000L)
             }
             return fresh
         }
@@ -211,26 +226,42 @@ object DoorRepository {
 
     /** Synchronous Door Open/Close used by Widget, Quick Settings Tile, and Notification Receiver (works over Wi-Fi AND 4G/5G!). */
     fun openDoorSync(ctx: Context, cfg: ServerConfig): Pair<Boolean, String> {
-        return if (usesDirectCloud(cfg)) {
+        val (ok, msg) = if (usesDirectCloud(cfg)) {
             val creds = SecureCredentialsStore.load(ctx)
-            val (ok, _, msg) = TuyaCloudClient.executeDoorActionSync(ctx, creds, isClose = false)
-            if (ok) {
+            val (tuyaOk, _, tuyaMsg) = TuyaCloudClient.executeDoorActionSync(ctx, creds, isClose = false)
+            if (tuyaOk) {
                 LocalMediaStore.pushDoorActionEventAtomic(
                     ctx = ctx,
                     kind = "door_open",
                     title = "تم فتح الباب",
-                    details = msg,
+                    details = tuyaMsg,
                     fallbackFrameJpeg = LocalMediaStore.latestFrameJpeg
                 )
             }
-            ok to msg
+            tuyaOk to tuyaMsg
         } else {
             val res = DoorApiClient.requestJsonSync(cfg, "/api/door/open", "POST")
-            val ok = res.optBoolean("ok", false)
-            val msg = if (ok) "تم فتح الباب بنجاح"
+            val pcOk = res.optBoolean("ok", false)
+            val pcMsg = if (pcOk) "تم فتح الباب بنجاح"
             else res.optString("error", "تعذر فتح الباب")
-            ok to msg
+            pcOk to pcMsg
         }
+        if (ok) {
+            // Immediately end any active doorbell call (full-screen Activity + CallStyle + ringtone/vibration)
+            val closedActiveCall = DoorbellCallCoordinator.dismissActiveCallOnDoorOpened(ctx)
+            if (cfg.fcmEnabled && closedActiveCall) {
+                val nowMs = System.currentTimeMillis()
+                FcmFamilyKeyManager.broadcastZeroKnowledgeWakeAsync(
+                    context = ctx,
+                    cfg = cfg,
+                    eventKind = FcmWakeEventKind.DOOR,
+                    eventId = "door_open_$nowMs",
+                    timestampMs = nowMs,
+                    allowAnyViewerRole = true
+                )
+            }
+        }
+        return ok to msg
     }
 
     suspend fun openDoor(ctx: Context, cfg: ServerConfig): Pair<Boolean, String> = withContext(Dispatchers.IO) {

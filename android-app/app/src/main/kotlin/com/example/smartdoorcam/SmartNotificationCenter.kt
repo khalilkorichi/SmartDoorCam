@@ -59,6 +59,7 @@ object NotificationChannelIds {
     const val EXTRA_NAV_PAGE = "com.example.smartdoorcam.EXTRA_NAV_PAGE"
     const val EXTRA_NAV_SECURITY_TAB = "com.example.smartdoorcam.EXTRA_NAV_SECURITY_TAB"
     const val EXTRA_NAV_SETTINGS_TAB = "com.example.smartdoorcam.EXTRA_NAV_SETTINGS_TAB"
+    const val EXTRA_NAV_EVENTS_CATEGORY = "com.example.smartdoorcam.EXTRA_NAV_EVENTS_CATEGORY"
     const val EXTRA_DOORBELL_CALL_ID = "com.example.smartdoorcam.EXTRA_DOORBELL_CALL_ID"
     const val EXTRA_START_MIC_MUTED = "com.example.smartdoorcam.EXTRA_START_MIC_MUTED"
 }
@@ -66,10 +67,12 @@ object NotificationChannelIds {
 enum class NotificationNavTarget(
     val pageKey: String,
     val securityTabKey: String? = null,
-    val settingsTabKey: String? = null
+    val settingsTabKey: String? = null,
+    val eventsCategoryKey: String? = null
 ) {
     LIVE("LIVE"),
     EVENTS("EVENTS"),
+    EVENTS_MISSED("EVENTS", null, null, "missed"),
     RECORDINGS("RECORDINGS"),
     SECURITY_FACES("SECURITY_HUB", "FACES"),
     SECURITY_SCHEDULES("SECURITY_HUB", "SCHEDULES"),
@@ -142,7 +145,7 @@ object NotificationCatalog {
         if (!cfg.alertsEnabled) return false
         val k = kindRaw.trim().lowercase(Locale.ROOT)
         return when {
-            k == "test_preview" || k == "doorbell_ring" -> true
+            k == "test_preview" || k == "doorbell_ring" || k == "doorbell_missed" -> true
             k == "face_known" || k == "face_unknown" -> cfg.notifyPeopleFaces
             k == "person_detected" -> cfg.notifyPeopleFaces || cfg.notifyMotionAndSecurity
             k == "motion" || k == "vehicle" || k.startsWith("suspicious") -> cfg.notifyMotionAndSecurity
@@ -227,6 +230,29 @@ object NotificationCatalog {
                 primaryNavTarget = NotificationNavTarget.LIVE,
                 cooldownMs = 0L
             )
+
+            "doorbell_missed" -> {
+                val visitorPrefix = if (resolvedPersonName != null) " — $resolvedPersonName" else ""
+                NotificationVisualSpec(
+                    normalizedKind = "doorbell_missed",
+                    channelId = NotificationChannelIds.CH_PEOPLE,
+                    iconKey = "bell",
+                    accentColorArgb = 0xFFE11D48.toInt(),
+                    priority = NotificationCompat.PRIORITY_HIGH,
+                    category = NotificationCompat.CATEGORY_MISSED_CALL,
+                    title = cleanTitle.ifEmpty { "رنة جرس فائتة$visitorPrefix" },
+                    shortBody = "${cleanDetails.ifEmpty { "لم يتم الرد على جرس الباب" }}$timeSuffix",
+                    expandedBody = "${cleanDetails.ifEmpty { "فاتتك رنة جرس الباب — اضغط لعرض سجل الرنات الفائتة." }}$timeSuffix",
+                    subText = "رنة فائتة",
+                    lockscreenSummary = "لديك رنة جرس فائتة — افتح القفل للمعاينة",
+                    allowDoorOpenAction = false,
+                    secondaryActionLabel = "الرنات الفائتة",
+                    secondaryActionTarget = NotificationNavTarget.EVENTS_MISSED,
+                    primaryNavTarget = NotificationNavTarget.EVENTS_MISSED,
+                    cooldownMs = 0L,
+                    allowDarkEvidencePhoto = true
+                )
+            }
 
             "face_known" -> {
                 val name = resolvedPersonName!!
@@ -838,8 +864,8 @@ object AlertSnoozeManager {
     fun isSnoozedForKind(ctx: Context, kind: String, severity: String): Boolean {
         if (remainingMinutes(ctx) <= 0) return false
         val k = kind.trim().lowercase()
-        // Never mute critical security alerts, room urgent alerts, or doorbell rings!
-        if (severity == "critical" || k == "doorbell_ring" || k.startsWith("suspicious") ||
+        // Never mute critical security alerts, room urgent alerts, or doorbell rings/missed rings!
+        if (severity == "critical" || k == "doorbell_ring" || k == "doorbell_missed" || k.startsWith("suspicious") ||
             k == "room_urgent" || k == "room_sound" || k == "room_intense_motion"
         ) return false
         return true
@@ -1277,8 +1303,8 @@ object SmartNotificationCenter {
 
         val isRoomEvent = spec.normalizedKind.startsWith("room_")
 
-        // 6) Fresh latest live frame in RAM (< 90s old — door camera only; NEVER attach a door frame to a room alert!)
-        if (!isRoomEvent) {
+        // 6) Fresh latest live frame in RAM (< 90s old — door camera only; NEVER attach an unrelated frame to a room alert or stale missed ring!)
+        if (!isRoomEvent && spec.normalizedKind != "doorbell_missed") {
             val freshBytes = LocalMediaStore.latestFrameJpeg
             if (freshBytes != null && System.currentTimeMillis() - LocalMediaStore.latestFrameAtMs <= 90_000L) {
                 accept(LocalMediaStore.decodeSampledBitmap(freshBytes, 960))?.let { return it }
@@ -1699,6 +1725,71 @@ object SmartNotificationCenter {
         }
     }
 
+    /**
+     * Posts ONE calm, non-ringing notification summarizing missed doorbell rings discovered after
+     * coming back online (never replays them as live ringing CallStyle alerts!).
+     */
+    fun postOfflineMissedDoorbellSummaryNotification(
+        ctx: Context,
+        cfg: ServerConfig,
+        missedEvents: List<DoorEventItem>
+    ) {
+        if (missedEvents.isEmpty()) return
+        val appCtx = ctx.applicationContext
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) return
+        val sorted = missedEvents.sortedByDescending { TimeFormatters.resolveEpochSec(0L, it.timestamp) }
+        val latest = sorted.first()
+        val latestEpochSec = TimeFormatters.resolveEpochSec(0L, latest.timestamp)
+        val latestTimeAr = if (latestEpochSec > 0L) TimeFormatters.format12HourShort(latest.timestamp, latestEpochSec) else ""
+        val firstWithPhoto = sorted.firstOrNull { !it.snapshotUrl.isNullOrBlank() }
+
+        if (sorted.size == 1) {
+            val who = latest.personName?.trim()?.takeIf { it.isNotEmpty() }
+            val title = if (who != null) "رنة جرس فائتة — $who" else "رنة جرس فائتة"
+            val details = if (who != null) "فاتت أثناء عدم الاتصال • $who" else "فاتت أثناء عدم الاتصال"
+            dispatchSync(
+                ctx = appCtx,
+                payload = NotificationEventPayload(
+                    kind = "doorbell_missed",
+                    severity = "warning",
+                    title = title,
+                    details = details,
+                    personName = who,
+                    personRole = latest.personRole,
+                    snapshotUrl = latest.snapshotUrl,
+                    timestampText = latestTimeAr,
+                    epochSec = latestEpochSec
+                ),
+                cfgOverride = cfg,
+                bypassCooldown = true
+            )
+            return
+        }
+
+        val count = sorted.size
+        val knownNames = sorted.mapNotNull { it.personName?.trim()?.takeIf { n -> n.isNotEmpty() } }.distinct().take(2)
+        val summaryDetails = buildString {
+            append("فاتتك $count رنات جرس أثناء عدم الاتصال")
+            if (knownNames.isNotEmpty()) {
+                append(" • ").append(knownNames.joinToString("، "))
+            }
+        }
+        dispatchSync(
+            ctx = appCtx,
+            payload = NotificationEventPayload(
+                kind = "doorbell_missed",
+                severity = "warning",
+                title = "$count رنات جرس فائتة",
+                details = summaryDetails,
+                snapshotUrl = firstWithPhoto?.snapshotUrl,
+                timestampText = latestTimeAr,
+                epochSec = latestEpochSec
+            ),
+            cfgOverride = cfg,
+            bypassCooldown = true
+        )
+    }
+
     private fun buildNavPendingIntent(
         appCtx: Context,
         requestCode: Int,
@@ -1712,6 +1803,9 @@ object SmartNotificationCenter {
             }
             if (target.settingsTabKey != null) {
                 putExtra(NotificationChannelIds.EXTRA_NAV_SETTINGS_TAB, target.settingsTabKey)
+            }
+            if (target.eventsCategoryKey != null) {
+                putExtra(NotificationChannelIds.EXTRA_NAV_EVENTS_CATEGORY, target.eventsCategoryKey)
             }
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or

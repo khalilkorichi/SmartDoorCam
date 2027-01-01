@@ -12,6 +12,7 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -215,7 +216,15 @@ class DoorbellCallActivity : ComponentActivity() {
                             DoorbellCallCoordinator.muteIfRinging(applicationContext, callId)
                         },
                         onRequestOpenDoor = { callId, onResult ->
-                            DoorbellCallCoordinator.requestDoorOpenFromCall(this, callId, onResult)
+                            DoorbellCallCoordinator.requestDoorOpenFromCall(this, callId) { ok, msg ->
+                                if (ok) {
+                                    runOnUiThread {
+                                        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                    finishAndRemoveTaskSafely()
+                                }
+                                onResult(ok, msg)
+                            }
                         },
                         onFinished = { finishAndRemoveTaskSafely() }
                     )

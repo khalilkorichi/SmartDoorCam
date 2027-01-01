@@ -494,21 +494,10 @@ pub fn start_background_tasks(state: Arc<AppState>) {
         state.encrypt_unsealed_recordings_bg();
     }
 
-    // 1. Warm token refresher (keeps Tuya OpenAPI token hot so Door Open is sub-second!)
-    let s1 = state.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5400));
-        loop {
-            interval.tick().await;
-            if s1.tuya.is_configured() {
-                if let Err(e) = s1.tuya.refresh_token().await {
-                    eprintln!("[tuya] token refresh warning: {}", e);
-                }
-            }
-        }
-    });
+    // 1. Lazy on-demand token management: skip 24/7 idle token refresh (saves 16+ Tuya calls/day when idle!)
+    // TuyaClient refreshes tokens automatically on-demand when an API call actually runs.
 
-    // 2. Quota-Safe Telemetry & Doorbell Watcher (1 initial fetch, then obeys configurable tuya_poll_seconds; 0 = off!)
+    // 2. Quota-Safe Telemetry & Doorbell Watcher (1 initial fetch only when not relay_only; obeys tuya_poll_seconds, 0 = off!)
     let s2 = state.clone();
     tokio::spawn(async move {
         let mut last_doorbell_ts: i64 = 0;
@@ -516,14 +505,15 @@ pub fn start_background_tasks(state: Arc<AppState>) {
         let mut first_run = true;
         loop {
             let configured_poll = s2.settings.read().await.tuya_poll_seconds;
-            // In lightweight relay-only mode, default to quota-safe 30s single-call shadow polling (~86k calls/mo < 100k free tier!)
-            let poll_sec = if s2.relay_only && configured_poll == 0 {
-                30
+            // NEVER force aggressive 30s polling in relay_only mode (would burn 86,400 calls/month > 26,000 Tuya trial cap!).
+            // Clamp explicit polling to >= 180s; default 0 = rely on Android PRIMARY Pulsar WSS (0 API calls/day).
+            let poll_sec = if configured_poll == 0 {
+                0
             } else {
-                configured_poll
+                configured_poll.max(180)
             };
-            if !first_run && poll_sec == 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            if (s2.relay_only || !first_run) && poll_sec == 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 continue;
             }
             if !s2.tuya.is_configured() {

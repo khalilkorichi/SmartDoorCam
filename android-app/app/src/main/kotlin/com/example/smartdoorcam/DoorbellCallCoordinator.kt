@@ -64,6 +64,11 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     private var activeRelayEventId: String = ""
     private var activeCallConfig: ServerConfig? = null
     private var lastLaunchedCallActivityId: String = ""
+    private var activeRingEventId: String? = null
+    private var activeRingOriginalTsMs: Long = 0L
+    private var activeVisitorFaceId: String? = null
+    private var activeVisitorName: String? = null
+    private var activeVisitorRole: String? = null
 
     /** Atomically claims single-launch ownership for [DoorbellCallActivity] per unique [callId]. */
     fun claimCallActivityLaunch(callId: String): Boolean = synchronized(callLock) {
@@ -135,6 +140,23 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     ): Boolean {
         val appCtx = ctx.applicationContext
         val nowMs = System.currentTimeMillis()
+        // Strictly block stale/offline doorbell rings (> 45s old) from ringing as live incoming calls!
+        // Record them cleanly as Missed Doorbell Rings with their true original timestamp & visitor photo.
+        if (DoorbellCallEngine.classifyDoorbellFreshness(eventTimestampMs, nowMs, source) == DoorbellFreshness.STALE_MISSED) {
+            recordMissedDoorbellRingAsync(
+                ctx = appCtx,
+                cfg = cfg,
+                creds = creds,
+                eventTimestampMs = eventTimestampMs,
+                eventId = eventId,
+                reason = MissedDoorbellReason.OFFLINE_OR_DELAYED,
+                alarmPayload = alarmPayload,
+                initialSnapshotUrl = initialSnapshotUrl,
+                initialVisitorName = initialVisitorName,
+                initialVisitorRole = initialVisitorRole
+            )
+            return false
+        }
         val callId = mintCallId("call", nowMs)
         val role = cfg.resolvedDeviceRole()
         val roleCaps = MultiDeviceRolePolicy.capabilitiesFor(role, cfg.operationMode, cfg.fcmEnabled)
@@ -170,6 +192,11 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             activeRelayPhotoUploadedCallId = ""
             activeRelayEventId = eventId.trim().replace(Regex("[^A-Za-z0-9._-]"), "").take(64).ifBlank { callId }
             activeCallConfig = cfg
+            activeRingEventId = null
+            activeRingOriginalTsMs = DoorbellCallEngine.normalizeEpochMillis(eventTimestampMs).takeIf { it > 0L } ?: nowMs
+            activeVisitorFaceId = null
+            activeVisitorName = initialVisitorName?.trim()?.takeIf { it.isNotEmpty() }
+            activeVisitorRole = initialVisitorRole?.trim()?.takeIf { it.isNotEmpty() }
             previewRef.set(null)
             activeBurstJobRef.getAndSet(null)?.cancel()
 
@@ -280,17 +307,241 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         }
 
         // Persist doorbell ring event asynchronously so ioLock/AES disk write NEVER delays photo arrival!
-        // Use severity="info" (never "critical") so normal doorbell presses are never treated as suspicious alerts.
+        // Capture its event ID so photo enrichment, door open, decline, or unanswered timeout upgrade it
+        // in-place (ZERO duplicate cards!).
         scope.launch {
             runCatching {
-                LocalMediaStore.pushEvent(
+                val created = LocalMediaStore.pushEvent(
                     appCtx, "doorbell_ring", "info",
                     "رنين جرس الباب", "ضغط على جرس الباب",
-                    snapshotUrl = initialSnapshotUrl
+                    snapshotUrl = initialSnapshotUrl,
+                    personName = initialVisitorName,
+                    personRole = initialVisitorRole
                 )
+                val snapReady: String?
+                val faceIdReady: String?
+                val nameReady: String?
+                val roleReady: String?
+                synchronized(callLock) {
+                    val cur = _state.value
+                    val matchesActive = (cur is DoorbellCallState.Ringing && cur.callId == callId) ||
+                        (cur is DoorbellCallState.Answered && cur.callId == callId) ||
+                        (cur is DoorbellCallState.Declined && cur.callId == callId) ||
+                        (cur is DoorbellCallState.TimedOut && cur.callId == callId) ||
+                        (cur is DoorbellCallState.Ended && cur.callId == callId)
+                    if (matchesActive) {
+                        activeRingEventId = created.id
+                        snapReady = activeSnapshotSavedUrl
+                        faceIdReady = activeVisitorFaceId
+                        nameReady = activeVisitorName
+                        roleReady = activeVisitorRole
+                    } else {
+                        snapReady = null
+                        faceIdReady = null
+                        nameReady = null
+                        roleReady = null
+                    }
+                }
+                if (snapReady != null || nameReady != null) {
+                    LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                        ctx = appCtx,
+                        eventId = created.id,
+                        snapshotUrl = snapReady,
+                        faceId = faceIdReady,
+                        personName = nameReady,
+                        personRole = roleReady
+                    )
+                }
             }
         }
         return true
+    }
+
+    /**
+     * Records an offline or delayed (> 45s old) doorbell press cleanly as a `doorbell_missed` event
+     * at its exact original ring timestamp, fetches the exact visitor snapshot + runs On-Device Face AI,
+     * and posts ONE calm non-ringing missed-call notification (never launches DoorbellCallActivity!).
+     */
+    fun recordMissedDoorbellRingAsync(
+        ctx: Context,
+        cfg: ServerConfig,
+        creds: TuyaCredentials?,
+        eventTimestampMs: Long,
+        eventId: String = "",
+        reason: MissedDoorbellReason = MissedDoorbellReason.OFFLINE_OR_DELAYED,
+        alarmPayload: TuyaAlarmPayload? = null,
+        initialSnapshotUrl: String? = null,
+        initialVisitorName: String? = null,
+        initialVisitorRole: String? = null
+    ) {
+        val appCtx = ctx.applicationContext
+        if (cfg.resolvedDeviceRole() == DeviceRole.CAMERA_NODE) return
+        val origTsMs = DoorbellCallEngine.extractMissedRingOriginalTimestampMs(eventId, eventTimestampMs)
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+        scope.launch {
+            runCatching {
+                var snapUrl = initialSnapshotUrl?.trim()?.takeIf { it.isNotBlank() }
+                var inlineJpeg: ByteArray? = null
+                var faceId: String? = null
+                var personName = initialVisitorName?.trim()?.takeIf { it.isNotEmpty() }
+                var personRole = initialVisitorRole?.trim()?.takeIf { it.isNotEmpty() }
+
+                val role = cfg.resolvedDeviceRole()
+                val hasRelay = cfg.fcmEnabled && cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                    !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+                val preferRelay = TuyaQuotaEconomyPolicy.shouldPreferFreeRelayPhotoFirst(role, cfg.fcmEnabled, hasRelay, eventId)
+
+                if (snapUrl == null && preferRelay && eventId.isNotBlank()) {
+                    inlineJpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = eventId,
+                            allowLatestFallback = false
+                        )
+                    }.getOrNull()
+                }
+                if (snapUrl == null && inlineJpeg == null && creds != null && creds.isConfigured() &&
+                    DoorRepository.usesDirectCloud(cfg) &&
+                    !TuyaCloudClient.isQuotaExhaustedNow(creds)
+                ) {
+                    TuyaAlarmSnapshotClient.init(appCtx)
+                    inlineJpeg = runCatching {
+                        TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
+                            creds = creds,
+                            alarmPayload = alarmPayload,
+                            expectedEventTsMs = origTsMs,
+                            preferDoorbellOnly = true,
+                            allowShadowLookup = false,
+                            allowCloudCaptureFallback = false,
+                            fastDoorbellTimeout = true,
+                            allowLogLookup = true
+                        )?.jpegBytes
+                    }.getOrNull()
+                }
+
+                if (inlineJpeg != null) {
+                    val analysis = if (cfg.onDeviceAiEnabled) {
+                        runCatching { OnDeviceVisionEngine.analyzeInstantAlarmSnapshot(appCtx, inlineJpeg) }.getOrNull()
+                    } else null
+                    if (analysis?.blankFrame != true) {
+                        val saved = LocalMediaStore.saveSnapshotBytes(appCtx, inlineJpeg, "doorbell").second
+                        snapUrl = saved
+                        val known = analysis?.knownName?.takeIf { it.isNotBlank() }
+                        if (known != null) {
+                            personName = known
+                            personRole = analysis.knownRole?.takeIf { it.isNotBlank() } ?: "عائلة"
+                            faceId = analysis.knownFaceId
+                            faceId?.let { fid ->
+                                LocalMediaStore.tagMediaWithPerson(appCtx, saved, fid, known, personRole)
+                            }
+                        }
+                    } else {
+                        inlineJpeg = null
+                    }
+                }
+
+                val title = if (!personName.isNullOrBlank()) "رنة جرس فائتة — $personName" else "رنة جرس فائتة"
+                val details = reason.detailsAr
+                val inserted = LocalMediaStore.recordMissedDoorbellEventAtomic(
+                    ctx = appCtx,
+                    originalTimestampMs = origTsMs,
+                    title = title,
+                    details = details,
+                    snapshotUrl = snapUrl,
+                    faceId = faceId,
+                    personName = personName,
+                    personRole = personRole
+                )
+                if (inserted != null) {
+                    val epochSec = origTsMs / 1_000L
+                    SmartNotificationCenter.dispatchSync(
+                        ctx = appCtx,
+                        payload = NotificationEventPayload(
+                            kind = "doorbell_missed",
+                            severity = "warning",
+                            title = title,
+                            details = details,
+                            personName = personName,
+                            personRole = personRole,
+                            snapshotUrl = inserted.snapshotUrl,
+                            inlineJpegBytes = inlineJpeg,
+                            timestampText = TimeFormatters.format12HourShort("", epochSec),
+                            epochSec = epochSec
+                        ),
+                        cfgOverride = cfg,
+                        bypassCooldown = true
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Immediately dismisses any active incoming doorbell call (stops ringtone + vibration,
+     * cancels CallStyle notification, closes DoorbellCallActivity, cancels 40s timeout watchdog,
+     * and preempts background burst) whenever the door is opened from any entry point.
+     * Returns `true` if an active ringing call was dismissed.
+     */
+    fun dismissActiveCallOnDoorOpened(
+        ctx: Context,
+        callId: String = "",
+        openedRemotely: Boolean = false
+    ): Boolean {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        var closed = false
+        var wasSimulated = false
+        val ringEventId: String?
+        val snapUrl: String?
+        val faceId: String?
+        val name: String?
+        val role: String?
+        synchronized(callLock) {
+            val cur = _state.value
+            if (cur is DoorbellCallState.Ringing && (callId.isBlank() || cur.callId == callId)) {
+                wasSimulated = cur.isSimulated
+                _state.value = DoorbellCallEngine.endByDoorOpened(cur, callId, nowMs)
+                closed = true
+                ringEventId = activeRingEventId
+                snapUrl = activeSnapshotSavedUrl ?: cur.snapshotUrl
+                faceId = activeVisitorFaceId
+                name = activeVisitorName ?: cur.visitorName
+                role = activeVisitorRole ?: cur.visitorRole
+                activeRingEventId = null
+                previewRef.set(null)
+                activeBurstJobRef.getAndSet(null)?.cancel()
+            } else {
+                ringEventId = null
+                snapUrl = null
+                faceId = null
+                name = null
+                role = null
+            }
+        }
+        if (closed) {
+            cancelAutoTimeout()
+            SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
+            if (!wasSimulated) {
+                scope.launch {
+                    HeadlessBurstCoordinator.preemptForForegroundSync(1_000L)
+                    if (!ringEventId.isNullOrBlank()) {
+                        runCatching {
+                            LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                                ctx = appCtx,
+                                eventId = ringEventId,
+                                newDetails = if (openedRemotely) "تم فتح الباب من هاتف آخر" else "تم فتح الباب للزائر",
+                                snapshotUrl = snapUrl,
+                                faceId = faceId,
+                                personName = name,
+                                personRole = role
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return closed
     }
 
     /**
@@ -393,7 +644,35 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
     ) {
         try {
             var jpeg: ByteArray? = null
-            if (creds != null && creds.isConfigured() && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
+            val hasRelay = cfg.fcmEnabled &&
+                cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+            val preferRelayFirst = TuyaQuotaEconomyPolicy.shouldPreferFreeRelayPhotoFirst(
+                role = cfg.resolvedDeviceRole(),
+                fcmEnabled = cfg.fcmEnabled,
+                hasRelayUrl = hasRelay,
+                eventId = eventId
+            )
+
+            // Economy Priority: on FAMILY_MEMBER for PRIMARY-relayed wakes, pull the FREE E2EE SDCP1 photo
+            // from Cloudflare Worker RAM FIRST (0 Tuya API calls!) before falling back to direct Tuya HTTPS!
+            if (preferRelayFirst && hasRelay) {
+                for (attempt in 0..1) {
+                    if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) return
+                    jpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = eventId,
+                            allowLatestFallback = true
+                        )
+                    }.getOrNull()
+                    if (jpeg != null) break
+                    if (attempt == 0) delay(1_200L)
+                }
+            }
+
+            if (jpeg == null && creds != null && creds.isConfigured() && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
                 TuyaAlarmSnapshotClient.init(appCtx)
                 jpeg = runCatching {
                     TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
@@ -409,10 +688,8 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     )?.jpegBytes
                 }.getOrNull()
             }
-            if (jpeg == null && cfg.fcmEnabled && cfg.effectiveFcmRelayUrl().isNotBlank() &&
-                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
-            ) {
-                for (attempt in 0..3) {
+            if (jpeg == null && hasRelay && !preferRelayFirst) {
+                for (attempt in 0..2) {
                     if ((_state.value as? DoorbellCallState.Ringing)?.callId != callId) return
                     jpeg = runCatching {
                         FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
@@ -423,7 +700,7 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                         )
                     }.getOrNull()
                     if (jpeg != null) break
-                    if (attempt < 3) delay(2_200L)
+                    if (attempt < 2) delay(2_000L)
                 }
             }
             if (jpeg != null && (_state.value as? DoorbellCallState.Ringing)?.callId == callId) {
@@ -449,7 +726,8 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                                 callId = callId,
                                 knownName = knownName,
                                 knownRole = analysis.knownRole,
-                                knownScorePct = analysis.knownScorePct.takeIf { it > 0 }
+                                knownScorePct = analysis.knownScorePct.takeIf { it > 0 },
+                                knownFaceId = analysis.knownFaceId
                             )
                         }
                     }
@@ -694,7 +972,8 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                                 callId = callId,
                                 knownName = knownName,
                                 knownRole = analysis.knownRole,
-                                knownScorePct = analysis.knownScorePct.takeIf { it > 0 }
+                                knownScorePct = analysis.knownScorePct.takeIf { it > 0 },
+                                knownFaceId = analysis.knownFaceId
                             )
                             HeadlessBurstCoordinator.recordInstantAlarmOutcome(
                                 summaryLabel = "زائر جرس: $knownName",
@@ -891,12 +1170,23 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     synchronized(callLock) { activeSnapshotSaveInFlight = false }
                 }
                 if (savedUrl != null) {
+                    var ringEventToUpdate: String? = null
                     synchronized(callLock) {
                         val cur = _state.value
                         if (cur is DoorbellCallState.Ringing && cur.callId == callId) {
                             activeSnapshotSavedUrl = savedUrl
+                            ringEventToUpdate = activeRingEventId
                             // Attach savedUrl silently without bumping photoVersion (zero UI flicker)
                             _state.value = cur.copy(snapshotUrl = savedUrl)
+                        }
+                    }
+                    ringEventToUpdate?.let { evId ->
+                        runCatching {
+                            LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                                ctx = appCtx,
+                                eventId = evId,
+                                snapshotUrl = savedUrl
+                            )
                         }
                     }
                 }
@@ -913,10 +1203,12 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         callId: String,
         knownName: String,
         knownRole: String?,
-        knownScorePct: Int?
+        knownScorePct: Int?,
+        knownFaceId: String? = null
     ) {
         val updated: DoorbellCallState.Ringing?
         val allowFsi: Boolean
+        var ringEventToUpdate: String? = null
         synchronized(callLock) {
             val cur = _state.value
             if (cur !is DoorbellCallState.Ringing || cur.callId != callId) return
@@ -933,9 +1225,24 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             _state.value = next
             updated = next
             allowFsi = activeAllowFullScreen
+            activeVisitorFaceId = knownFaceId?.takeIf { it.isNotBlank() } ?: activeVisitorFaceId
+            activeVisitorName = knownName.trim()
+            activeVisitorRole = knownRole?.trim()?.takeIf { it.isNotEmpty() } ?: activeVisitorRole
+            ringEventToUpdate = activeRingEventId
         }
         if (updated != null) {
             scope.launch {
+                ringEventToUpdate?.let { evId ->
+                    runCatching {
+                        LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                            ctx = appCtx,
+                            eventId = evId,
+                            faceId = knownFaceId,
+                            personName = knownName,
+                            personRole = knownRole
+                        )
+                    }
+                }
                 val active = _state.value as? DoorbellCallState.Ringing
                 if (active == null || active.callId != callId) return@launch
                 SmartNotificationCenter.postIncomingDoorbellCallNotification(
@@ -1198,6 +1505,11 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         var shouldSaveSnapshot = false
         var isSimulated = false
         var snapBytes: ByteArray? = null
+        var ringEventId: String? = null
+        var savedSnapUrl: String? = null
+        var visFaceId: String? = null
+        var visName: String? = null
+        var visRole: String? = null
         synchronized(callLock) {
             val cur = _state.value
             if (cur is DoorbellCallState.Ringing) {
@@ -1205,6 +1517,12 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 if (cur.callId == effectiveId) {
                     isSimulated = cur.isSimulated
                     _state.value = DoorbellCallEngine.decline(cur, effectiveId, nowMs)
+                    ringEventId = activeRingEventId
+                    savedSnapUrl = activeSnapshotSavedUrl ?: cur.snapshotUrl
+                    visFaceId = activeVisitorFaceId
+                    visName = activeVisitorName ?: cur.visitorName
+                    visRole = activeVisitorRole ?: cur.visitorRole
+                    activeRingEventId = null
                     if (!isSimulated && activeSnapshotSavedUrl == null && !activeSnapshotSaveInFlight) {
                         snapBytes = previewRef.get()?.takeIf { it.callId == effectiveId }?.jpegBytes
                         shouldSaveSnapshot = snapBytes != null
@@ -1220,13 +1538,33 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         scope.launch {
             if (!isSimulated) {
                 HeadlessBurstCoordinator.preemptForForegroundSync(1_000L)
-                if (shouldSaveSnapshot && bytesToSave != null) {
+                val finalSnapUrl = if (shouldSaveSnapshot && bytesToSave != null) {
+                    runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, bytesToSave, "doorbell").second }.getOrNull()
+                } else {
+                    savedSnapUrl
+                }
+                if (!ringEventId.isNullOrBlank()) {
                     runCatching {
-                        val url = LocalMediaStore.saveSnapshotBytes(appCtx, bytesToSave, "doorbell").second
+                        LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                            ctx = appCtx,
+                            eventId = ringEventId,
+                            newTitle = "تم رفض مكالمة الجرس",
+                            newDetails = if (finalSnapUrl != null) "حُفظت لقطة الزائر" else "تم رفض المكالمة",
+                            snapshotUrl = finalSnapUrl,
+                            faceId = visFaceId,
+                            personName = visName,
+                            personRole = visRole
+                        )
+                    }
+                } else if (finalSnapUrl != null) {
+                    runCatching {
                         LocalMediaStore.pushEvent(
                             appCtx, "doorbell_ring", "info",
                             "تم رفض مكالمة الجرس", "حُفظت لقطة الزائر",
-                            snapshotUrl = url
+                            snapshotUrl = finalSnapUrl,
+                            faceId = visFaceId,
+                            personName = visName,
+                            personRole = visRole
                         )
                     }
                 }
@@ -1258,9 +1596,12 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
             val msg = if (reason != null) {
                 "وضع التجربة: بوابة الأمان فعّالة (يتطلب التحقق قبل فتح الباب)"
             } else {
-                "وضع التجربة: لن يُفتح الباب الحقيقي أثناء المعاينة التجريبية"
+                "وضع التجربة: أُنهيت المعاينة — لن يُفتح الباب الحقيقي"
             }
-            onResult(true, msg)
+            if (reason == null) {
+                dismissActiveCallOnDoorOpened(appCtx, callId)
+            }
+            onResult(reason == null, msg)
             return
         }
 
@@ -1342,7 +1683,13 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                     return@launch
                 }
                 val (ok, msg) = DoorRepository.openDoor(appCtx, fullCfg)
-                onResult(ok, msg)
+                if (ok) {
+                    // Guarantee immediate call dismissal even if openDoorSync didn't match an edge state
+                    dismissActiveCallOnDoorOpened(appCtx, callId)
+                    onResult(true, "تم فتح الباب وإنهاء المكالمة")
+                } else {
+                    onResult(false, msg)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Door open from call warning: ${LogRedactionPolicy.redact(e.message, 120)}")
                 onResult(false, "تعذر إرسال أمر فتح الباب")
@@ -1370,16 +1717,41 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
         val delayMs = DoorbellCallEngine.timeoutMillis(timeoutSeconds)
         val future = timerScheduler.schedule({
             val timedOut: DoorbellCallState.TimedOut?
+            val ringEventId: String?
+            val origTsMs: Long
+            val visFaceId: String?
+            val visName: String?
+            val visRole: String?
+            val snapUrl: String?
+            val snapBytes: ByteArray?
+            val cfgSnap: ServerConfig?
             synchronized(callLock) {
                 val cur = _state.value
                 if (cur is DoorbellCallState.Ringing && cur.callId == callId) {
                     val next = DoorbellCallEngine.timeout(cur, callId, System.currentTimeMillis())
                     _state.value = next
                     timedOut = next as? DoorbellCallState.TimedOut
+                    ringEventId = activeRingEventId
+                    origTsMs = activeRingOriginalTsMs.takeIf { it > 0L } ?: cur.startedAtMs
+                    visFaceId = activeVisitorFaceId
+                    visName = activeVisitorName ?: cur.visitorName
+                    visRole = activeVisitorRole ?: cur.visitorRole
+                    snapUrl = activeSnapshotSavedUrl ?: cur.snapshotUrl
+                    snapBytes = previewRef.get()?.takeIf { it.callId == callId }?.jpegBytes
+                    cfgSnap = activeCallConfig
+                    activeRingEventId = null
                     previewRef.set(null)
                     activeBurstJobRef.getAndSet(null)?.cancel()
                 } else {
                     timedOut = null
+                    ringEventId = null
+                    origTsMs = 0L
+                    visFaceId = null
+                    visName = null
+                    visRole = null
+                    snapUrl = null
+                    snapBytes = null
+                    cfgSnap = null
                 }
             }
             if (timedOut != null) {
@@ -1387,13 +1759,60 @@ object DoorbellCallCoordinator : DoorbellCallActionHandler {
                 if (!timedOut.isSimulated) {
                     scope.launch {
                         HeadlessBurstCoordinator.preemptForForegroundSync(1_000L)
-                        runCatching {
-                            LocalMediaStore.pushEvent(
-                                appCtx, "doorbell_ring", "info",
-                                "مكالمة جرس فائتة", "لم يتم الرد على الجرس",
-                                snapshotUrl = timedOut.snapshotUrl
-                            )
+                        val finalSnapUrl = snapUrl ?: snapBytes?.let { bytes ->
+                            runCatching { LocalMediaStore.saveSnapshotBytes(appCtx, bytes, "doorbell").second }.getOrNull()
                         }
+                        val cleanName = visName?.trim()?.takeIf { it.isNotEmpty() }
+                        val title = if (cleanName != null) "رنة جرس فائتة — $cleanName" else "رنة جرس فائتة"
+                        val details = MissedDoorbellReason.UNANSWERED_TIMEOUT.detailsAr
+                        val updatedExisting = if (!ringEventId.isNullOrBlank()) {
+                            runCatching {
+                                LocalMediaStore.updateDoorbellEventInPlaceAtomic(
+                                    ctx = appCtx,
+                                    eventId = ringEventId,
+                                    newKind = "doorbell_missed",
+                                    newSeverity = "warning",
+                                    newTitle = title,
+                                    newDetails = details,
+                                    snapshotUrl = finalSnapUrl,
+                                    faceId = visFaceId,
+                                    personName = cleanName,
+                                    personRole = visRole
+                                )
+                            }.getOrNull()
+                        } else null
+                        if (updatedExisting == null) {
+                            runCatching {
+                                LocalMediaStore.recordMissedDoorbellEventAtomic(
+                                    ctx = appCtx,
+                                    originalTimestampMs = origTsMs,
+                                    title = title,
+                                    details = details,
+                                    snapshotUrl = finalSnapUrl,
+                                    faceId = visFaceId,
+                                    personName = cleanName,
+                                    personRole = visRole
+                                )
+                            }
+                        }
+                        val epochSec = origTsMs / 1_000L
+                        SmartNotificationCenter.dispatchSync(
+                            ctx = appCtx,
+                            payload = NotificationEventPayload(
+                                kind = "doorbell_missed",
+                                severity = "warning",
+                                title = title,
+                                details = details,
+                                personName = cleanName,
+                                personRole = visRole,
+                                snapshotUrl = finalSnapUrl,
+                                inlineJpegBytes = snapBytes,
+                                timestampText = TimeFormatters.format12HourShort("", epochSec),
+                                epochSec = epochSec
+                            ),
+                            cfgOverride = cfgSnap,
+                            bypassCooldown = true
+                        )
                     }
                 }
             }

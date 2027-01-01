@@ -1496,6 +1496,117 @@ object LocalMediaStore {
     }
 
     /**
+     * Atomically updates an active doorbell event in-place (e.g., attaching visitor photo/identity,
+     * upgrading an unanswered ring to `doorbell_missed`, or marking answered/declined/door-opened)
+     * without creating a duplicate card or shifting its original ring timestamp.
+     */
+    fun updateDoorbellEventInPlaceAtomic(
+        ctx: Context,
+        eventId: String,
+        newKind: String? = null,
+        newSeverity: String? = null,
+        newTitle: String? = null,
+        newDetails: String? = null,
+        snapshotUrl: String? = null,
+        faceId: String? = null,
+        personName: String? = null,
+        personRole: String? = null
+    ): DoorEventItem? {
+        if (eventId.isBlank()) return null
+        return synchronized(ioLock) {
+            val list = getEvents(ctx).toMutableList()
+            val idx = list.indexOfFirst { it.id == eventId }
+            if (idx < 0) return@synchronized null
+            val cur = list[idx]
+            val updated = cur.copy(
+                kind = newKind?.takeIf { it.isNotBlank() } ?: cur.kind,
+                severity = newSeverity?.takeIf { it.isNotBlank() } ?: cur.severity,
+                title = stripEmojis(newTitle?.takeIf { it.isNotBlank() } ?: cur.title),
+                details = stripEmojis(newDetails?.takeIf { it.isNotBlank() } ?: cur.details),
+                snapshotUrl = snapshotUrl?.takeIf { it.isNotBlank() } ?: cur.snapshotUrl,
+                faceId = faceId?.takeIf { it.isNotBlank() } ?: cur.faceId,
+                personName = personName?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() } ?: cur.personName,
+                personRole = personRole?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() } ?: cur.personRole
+            )
+            list[idx] = updated
+            saveEventsLocked(ctx, list)
+            updated
+        }
+    }
+
+    /**
+     * Atomically records a missed doorbell ring at its TRUE chronological timestamp (e.g., when
+     * offline/delayed rings arrive after reconnect), deduplicating against any existing doorbell ring
+     * or missed ring within ±75s so Pulsar + Cloud Poll + Backfill + FCM never duplicate the same visit.
+     * Returns the newly inserted [DoorEventItem], or `null` if an entry for that ring already exists.
+     */
+    fun recordMissedDoorbellEventAtomic(
+        ctx: Context,
+        originalTimestampMs: Long,
+        title: String,
+        details: String,
+        snapshotUrl: String? = null,
+        faceId: String? = null,
+        personName: String? = null,
+        personRole: String? = null,
+        eventIdOverride: String? = null
+    ): DoorEventItem? {
+        val normMs = DoorbellCallEngine.normalizeEpochMillis(originalTimestampMs)
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+        val targetSec = normMs / 1_000L
+        var orphanToDelete: String? = null
+        val inserted = synchronized(ioLock) {
+            val existing = getEvents(ctx).toMutableList()
+            val cleanSnap = snapshotUrl?.trim()?.takeIf { it.isNotBlank() }
+            val duplicateIdx = existing.indexOfFirst { ev ->
+                if (ev.kind != "doorbell_ring" && ev.kind != "doorbell_missed") return@indexOfFirst false
+                val evSec = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
+                evSec > 0L && kotlin.math.abs(evSec - targetSec) <= 75L
+            }
+            if (duplicateIdx >= 0) {
+                // Upgrade existing photoless/nameless missed ring in-place if we now have better media/identity
+                val cur = existing[duplicateIdx]
+                val canEnrich = (cur.snapshotUrl.isNullOrBlank() && cleanSnap != null) ||
+                    (cur.personName.isNullOrBlank() && !personName.isNullOrBlank())
+                if (canEnrich) {
+                    existing[duplicateIdx] = cur.copy(
+                        snapshotUrl = cur.snapshotUrl?.takeIf { it.isNotBlank() } ?: cleanSnap,
+                        faceId = cur.faceId?.takeIf { it.isNotBlank() } ?: faceId?.takeIf { it.isNotBlank() },
+                        personName = cur.personName?.takeIf { it.isNotBlank() }
+                            ?: personName?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() },
+                        personRole = cur.personRole?.takeIf { it.isNotBlank() }
+                            ?: personRole?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() }
+                    )
+                    saveEventsLocked(ctx, existing)
+                } else if (cleanSnap != null && cleanSnap != cur.snapshotUrl && isSafeOrphanSnapshot(cleanSnap, existing)) {
+                    orphanToDelete = cleanSnap
+                }
+                return@synchronized null
+            }
+
+            val item = DoorEventItem(
+                id = eventIdOverride?.takeIf { it.isNotBlank() } ?: "missed_${normMs}_${UUID.randomUUID().toString().take(6)}",
+                timestamp = formatTimestamp(normMs),
+                kind = "doorbell_missed",
+                severity = "warning",
+                title = stripEmojis(title),
+                details = stripEmojis(details),
+                snapshotUrl = cleanSnap,
+                videoUrl = null,
+                faceId = faceId?.takeIf { it.isNotBlank() },
+                personName = personName?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() },
+                personRole = personRole?.let { stripEmojis(it) }?.takeIf { it.isNotBlank() }
+            )
+            existing.add(item)
+            existing.sortByDescending { TimeFormatters.resolveEpochSec(0L, it.timestamp) }
+            saveEventsLocked(ctx, existing.take(300))
+            item
+        }
+        orphanToDelete?.let { url -> runCatching { deleteMedia(ctx, url) } }
+        return inserted
+    }
+
+    /**
      * Atomically inserts backfilled cloud events at their true chronological timestamps (newest-first),
      * comparing ONLY against pre-existing local events (never dropping a doorbell ring due to generic motion!),
      * and cleans up any orphan snapshot files belonging to skipped items strictly outside `ioLock`.
@@ -1503,17 +1614,22 @@ object LocalMediaStore {
     fun insertBackfilledCloudEvents(
         ctx: Context,
         incoming: List<Pair<Long, DoorEventItem>>
-    ): Int {
-        if (incoming.isEmpty()) return 0
+    ): Int = insertBackfilledCloudEventsDetailed(ctx, incoming).size
+
+    fun insertBackfilledCloudEventsDetailed(
+        ctx: Context,
+        incoming: List<Pair<Long, DoorEventItem>>
+    ): List<DoorEventItem> {
+        if (incoming.isEmpty()) return emptyList()
         val orphanSnapshotsToDelete = ArrayList<String>()
-        val insertedCount = synchronized(ioLock) {
+        val insertedItems = synchronized(ioLock) {
             val existing = getEvents(ctx).toMutableList()
             val existingIds = existing.mapTo(HashSet()) { it.id }
             val preExistingVisitSecs = existing
                 .filter { VisitEventCoalescer.isVisitLifecycleKind(it.kind) }
                 .mapNotNull { TimeFormatters.resolveEpochSec(0L, it.timestamp).takeIf { s -> s > 0L } }
             val preExistingDoorbellSecs = existing
-                .filter { it.kind == "doorbell_ring" }
+                .filter { it.kind == "doorbell_ring" || it.kind == "doorbell_missed" }
                 .mapNotNull { TimeFormatters.resolveEpochSec(0L, it.timestamp).takeIf { s -> s > 0L } }
             val liveReferencedUrls = HashSet<String>(existing.size * 2)
             for (ev in existing) {
@@ -1521,10 +1637,10 @@ object LocalMediaStore {
                 ev.videoUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
             }
 
-            var inserted = 0
+            val added = ArrayList<DoorEventItem>()
             for ((tsMs, item) in incoming) {
                 val sec = tsMs / 1_000L
-                val isDoorbell = item.kind == "doorbell_ring"
+                val isDoorbell = item.kind == "doorbell_ring" || item.kind == "doorbell_missed"
                 val alreadyCovered = (item.id in existingIds) || if (isDoorbell) {
                     preExistingDoorbellSecs.any { kotlin.math.abs(it - sec) <= 90L }
                 } else {
@@ -1537,26 +1653,25 @@ object LocalMediaStore {
                     }
                     continue
                 }
-                existing.add(
-                    item.copy(
-                        title = stripEmojis(item.title),
-                        details = stripEmojis(item.details)
-                    )
+                val cleanItem = item.copy(
+                    title = stripEmojis(item.title),
+                    details = stripEmojis(item.details)
                 )
-                existingIds.add(item.id)
-                item.snapshotUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
-                inserted++
+                existing.add(cleanItem)
+                existingIds.add(cleanItem.id)
+                cleanItem.snapshotUrl?.substringBefore('?')?.trim()?.takeIf { it.isNotBlank() }?.let { liveReferencedUrls.add(it) }
+                added.add(cleanItem)
             }
-            if (inserted > 0) {
+            if (added.isNotEmpty()) {
                 existing.sortByDescending { TimeFormatters.resolveEpochSec(0L, it.timestamp) }
                 saveEventsLocked(ctx, existing.take(300))
             }
-            inserted
+            added
         }
         for (orphanUrl in orphanSnapshotsToDelete) {
             runCatching { deleteMedia(ctx, orphanUrl) }
         }
-        return insertedCount
+        return insertedItems
     }
 
     /**

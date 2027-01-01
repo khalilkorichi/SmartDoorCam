@@ -25,6 +25,7 @@ data class EventsPageWindow(
 enum class TimelineNodeTone {
     SUSPICIOUS,
     DOORBELL,
+    DOORBELL_MISSED,
     UNKNOWN_OR_ALERT,
     KNOWN_OR_DOOR,
     DOOR_ACTION,
@@ -63,13 +64,18 @@ object EventsEngine {
     private val SECONDS_REGEX = Regex("(\\d+)\\s*ث")
     private val COUNT_REGEX = Regex("(\\d+)\\s*(?:مرات|مرة)")
 
+    fun isMissedDoorbellEvent(kind: String, title: String): Boolean =
+        kind == "doorbell_missed" || (kind == "doorbell_ring" && title.contains("فائتة"))
+
+    fun isMissedDoorbellEvent(e: DoorEventItem): Boolean = isMissedDoorbellEvent(e.kind, e.title)
+
     /**
      * Authoritative suspicious-event predicate:
-     * Doorbell presses (`doorbell_ring`) are NEVER classified as suspicious alerts, even for legacy
-     * persisted records on disk that stored `severity == "critical"`.
+     * Doorbell presses (`doorbell_ring`, `doorbell_missed`) are NEVER classified as suspicious alerts,
+     * even for legacy persisted records on disk that stored `severity == "critical"`.
      */
     fun isSuspiciousEvent(kind: String, severity: String): Boolean {
-        if (kind == "doorbell_ring") return false
+        if (kind == "doorbell_ring" || kind == "doorbell_missed") return false
         return kind.startsWith("suspicious") || severity == "critical"
     }
 
@@ -77,14 +83,14 @@ object EventsEngine {
 
     /**
      * Returns `true` ONLY for non-camera system/status/action alerts without a photo
-     * (night watch start/end, camera reconnect/restart, manual video alerts, door open/close or doorbell
-     * notices without photo). Doorway camera activity events (`motion`, `person_detected`, `vehicle`,
-     * `face_known`, `face_unknown`, `suspicious_*`) ALWAYS use the full Event Card layout (with photo
-     * thumbnail frame, title, 1-line summary, and relative time) so they stay visually consistent.
+     * (night watch start/end, camera reconnect/restart, manual video alerts, door open/close or answered doorbell
+     * notices without photo). Doorway camera activity & missed doorbell rings ALWAYS use the full Event Card layout
+     * (with photo thumbnail frame, title, 1-line summary, and relative time) so they stay visually consistent.
      */
     fun isCompactAlertCard(e: DoorEventItem, hasIdentityChip: Boolean = false): Boolean {
         if (hasIdentityChip) return false
         if (!e.snapshotUrl.isNullOrBlank()) return false
+        if (isMissedDoorbellEvent(e)) return false
         val isCameraActivityEvent = e.kind == "motion" ||
             e.kind == "person_detected" ||
             e.kind == "vehicle" ||
@@ -95,6 +101,7 @@ object EventsEngine {
     }
 
     fun classifyTimelineNodeTone(e: DoorEventItem): TimelineNodeTone = when {
+        isMissedDoorbellEvent(e) -> TimelineNodeTone.DOORBELL_MISSED
         e.kind == "doorbell_ring" -> TimelineNodeTone.DOORBELL
         isSuspiciousEvent(e) -> TimelineNodeTone.SUSPICIOUS
         e.kind == "face_unknown" || e.kind == "person_detected" || e.severity == "warning" -> TimelineNodeTone.UNKNOWN_OR_ALERT
@@ -184,14 +191,17 @@ object EventsEngine {
      */
     fun formatCleanEventTitle(event: DoorEventItem, hasIdentityChip: Boolean): String {
         if (hasIdentityChip) {
-            return when (event.kind) {
-                "face_known" -> "تم التعرف على شخص معروف"
-                "door_open" -> "تم فتح الباب"
-                "door_close" -> "تم غلق الباب"
+            return when {
+                isMissedDoorbellEvent(event) -> "رنة جرس فائتة"
+                event.kind == "doorbell_ring" -> "رنين جرس الباب"
+                event.kind == "face_known" -> "تم التعرف على شخص معروف"
+                event.kind == "door_open" -> "تم فتح الباب"
+                event.kind == "door_close" -> "تم غلق الباب"
                 else -> event.title
             }
         }
         return when {
+            event.kind == "doorbell_missed" -> event.title.ifBlank { "رنة جرس فائتة" }
             event.kind == "doorbell_ring" && event.title.trim() == "رنين جرس الباب!" -> "رنين جرس الباب"
             event.kind == "session_flush" -> "تحديث اتصال الكاميرا"
             event.kind == "motion" && event.title.contains("لقطة فورية") -> "حركة أمام الباب"
@@ -244,8 +254,13 @@ object EventsEngine {
             "vehicle" -> "مركبة قرب الباب"
             "door_open" -> "فتح الباب عن بُعد"
             "door_close" -> "غلق الباب عن بُعد"
+            "doorbell_missed" -> when {
+                raw.contains("عدم الاتصال") || raw.contains("أوفلاين") -> "فاتت أثناء عدم الاتصال"
+                else -> "لم يتم الرد على الجرس"
+            }
             "doorbell_ring" -> when {
-                event.title.contains("رفض") -> "حُفظت لقطة الزائر"
+                raw.contains("فتح الباب") -> "تم فتح الباب للزائر"
+                event.title.contains("رفض") || raw.contains("رفض") -> "حُفظت لقطة الزائر"
                 event.title.contains("فائتة") -> "لم يتم الرد على الجرس"
                 else -> "ضغط على جرس الباب"
             }
@@ -264,11 +279,12 @@ object EventsEngine {
     }
 
     fun matchesCategory(e: DoorEventItem, category: String): Boolean = when (category) {
+        "missed" -> isMissedDoorbellEvent(e)
         "suspicious" -> isSuspiciousEvent(e)
         "face" -> e.kind.startsWith("face") || e.kind == "person_detected"
         "face_unknown" -> e.kind == "face_unknown" || e.kind == "person_detected"
         "face_known" -> e.kind == "face_known"
-        "door" -> e.kind.startsWith("door") || e.kind == "doorbell_ring"
+        "door" -> e.kind.startsWith("door") || e.kind == "doorbell_ring" || e.kind == "doorbell_missed"
         "media" -> hasMedia(e)
         else -> true
     }
@@ -295,6 +311,7 @@ object EventsEngine {
     }
 
     fun categoryArabicLabel(kind: String, severity: String): String = when {
+        kind == "doorbell_missed" -> "رنة فائتة"
         kind == "doorbell_ring" -> "جرس الباب"
         isSuspiciousEvent(kind, severity) -> "تنبيه مشبوه"
         kind.startsWith("face_known") -> "وجه معروف"

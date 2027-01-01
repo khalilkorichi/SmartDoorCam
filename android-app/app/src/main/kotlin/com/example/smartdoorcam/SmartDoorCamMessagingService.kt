@@ -156,6 +156,25 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                     return false
                 }
 
+                FcmWakeEventKind.MISSED_RING -> {
+                    // Delayed/offline doorbell ring reported by PRIMARY or Worker cron -> NEVER ring live!
+                    // Record cleanly as a Missed Doorbell Ring at its true original timestamp with visitor photo.
+                    val creds = if (DoorRepository.usesDirectCloud(cfg)) {
+                        runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
+                    } else {
+                        null
+                    }
+                    DoorbellCallCoordinator.recordMissedDoorbellRingAsync(
+                        ctx = appCtx,
+                        cfg = cfg,
+                        creds = creds,
+                        eventTimestampMs = payload.timestampMs,
+                        eventId = payload.eventId,
+                        reason = MissedDoorbellReason.OFFLINE_OR_DELAYED
+                    )
+                    return false
+                }
+
                 FcmWakeEventKind.MOTION -> {
                     // Whenever LAN SSE is actively connected on Wi-Fi (any role), let rich SSE deliver
                     // the photo + person name instead of racing a generic text-only wake!
@@ -181,6 +200,8 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 }
 
                 FcmWakeEventKind.DOOR -> {
+                    // If another family phone just opened the door while this phone is ringing, end the doorbell call immediately!
+                    DoorbellCallCoordinator.dismissActiveCallOnDoorOpened(appCtx, openedRemotely = true)
                     if (AlertMonitorService.isLanSseActive) {
                         return false
                     }
@@ -437,11 +458,35 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 runCatching { SecureCredentialsStore.load(appCtx) }.getOrNull()?.takeIf { it.isConfigured() }
             } else null
 
+            TuyaQuotaTracker.init(appCtx)
+            val quotaTier = TuyaQuotaTracker.currentTier()
+            val hasRelay = cfg.fcmEnabled &&
+                cfg.effectiveFcmRelayUrl().isNotBlank() &&
+                !ServerConfig.isLoopbackUrl(cfg.effectiveFcmRelayUrl())
+            val preferRelayFirst = TuyaQuotaEconomyPolicy.shouldPreferFreeRelayPhotoFirst(role, cfg.fcmEnabled, hasRelay, eventId)
+
+            var resolvedJpeg: ByteArray? = null
+
+            // Economy Priority on FAMILY_MEMBER: check FREE E2EE SDCP1 photo in Worker RAM FIRST (0 Tuya calls!)
+            // so 2-3 family phones never duplicate Tuya movement-configs API calls for the same visit!
+            if (preferRelayFirst && hasRelay) {
+                resolvedJpeg = runCatching {
+                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                        context = appCtx,
+                        cfg = cfg,
+                        eventId = eventId,
+                        allowLatestFallback = false
+                    )
+                }.getOrNull()
+            }
+
             // Tier A: Direct Tuya hardware alarm snapshot (~0.45s via movement-configs, 0 WebRTC sessions!)
-            // Allow 120s shadow window + targeted v1 logs lookup so 1-min Cloudflare Cron wakes NEVER miss the exact photo!
-            var resolvedJpeg: ByteArray? = if (creds != null) {
+            // Respects Quota Economy Guard so STRICT_RESERVE preserves remaining quota for Doorbell + Door Open.
+            if (resolvedJpeg == null && creds != null &&
+                TuyaQuotaEconomyPolicy.shouldAllowApiCall(TuyaApiCategory.SNAPSHOT, quotaTier)
+            ) {
                 TuyaAlarmSnapshotClient.init(appCtx)
-                runCatching {
+                resolvedJpeg = runCatching {
                     TuyaAlarmSnapshotClient.fetchAlarmSnapshotSync(
                         creds = creds,
                         alarmPayload = null,
@@ -451,10 +496,10 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                         allowCloudCaptureFallback = false,
                         fastDoorbellTimeout = true,
                         shadowMaxAgeMs = TuyaAlarmSnapshotProtocol.SHADOW_CRON_MAX_AGE_MS,
-                        allowLogLookup = true
+                        allowLogLookup = (quotaTier == QuotaEconomyTier.NORMAL)
                     )?.jpegBytes
                 }.getOrNull()
-            } else null
+            }
 
             // When PRIMARY resolved the exact hardware photo via Tier A (e.g. woken by 24/7 Cloudflare Cron),
             // upload the E2EE SDCP1 photo to the relay so FAMILY_MEMBER phones without Tuya creds get it too!
@@ -467,17 +512,19 @@ class SmartDoorCamMessagingService : FirebaseMessagingService() {
                 )
             }
 
-            // Tier B: Ephemeral E2EE SDCP1 photo from PRIMARY phone via standalone relay (zero WebRTC conflict!)
-            if (resolvedJpeg == null && role != DeviceRole.PRIMARY && cfg.fcmEnabled) {
+            // Tier B fallback: Ephemeral E2EE SDCP1 photo from PRIMARY phone via standalone relay (zero WebRTC conflict!)
+            if (resolvedJpeg == null && role != DeviceRole.PRIMARY && hasRelay) {
                 val isCronWake = eventId.startsWith("cf_")
-                resolvedJpeg = runCatching {
-                    FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
-                        context = appCtx,
-                        cfg = cfg,
-                        eventId = eventId,
-                        allowLatestFallback = isCronWake
-                    )
-                }.getOrNull()
+                if (!preferRelayFirst || isCronWake) {
+                    resolvedJpeg = runCatching {
+                        FcmFamilyKeyManager.fetchDecryptedRelayPhotoSync(
+                            context = appCtx,
+                            cfg = cfg,
+                            eventId = eventId,
+                            allowLatestFallback = isCronWake
+                        )
+                    }.getOrNull()
+                }
                 if (resolvedJpeg == null && isCronWake) {
                     runCatching { Thread.sleep(3_200L) }
                     resolvedJpeg = runCatching {

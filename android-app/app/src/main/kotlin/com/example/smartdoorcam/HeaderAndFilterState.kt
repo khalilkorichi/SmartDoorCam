@@ -30,14 +30,19 @@ object HeaderContextPolicy {
         totalCount: Int,
         mediaCount: Int,
         suspiciousCount: Int,
-        isLoading: Boolean
+        isLoading: Boolean,
+        missedCount: Int = 0
     ): String {
         if (isLoading) return "جاري تحميل سجل الأحداث..."
         val safeTotal = totalCount.coerceAtLeast(0)
         val safeMedia = mediaCount.coerceAtLeast(0)
         val safeSus = suspiciousCount.coerceAtLeast(0)
+        val safeMissed = missedCount.coerceAtLeast(0)
         return buildString {
             append("$safeTotal حدث • $safeMedia بوسائط")
+            if (safeMissed > 0) {
+                append(" • $safeMissed فائتة")
+            }
             if (safeSus > 0) {
                 append(" • $safeSus تنبيه مهم")
             }

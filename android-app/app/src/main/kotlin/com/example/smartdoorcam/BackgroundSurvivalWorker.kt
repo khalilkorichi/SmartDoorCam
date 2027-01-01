@@ -47,15 +47,23 @@ class MonitorWatchdogWorker(
         if (!AlertMonitorService.isActive) {
             AlertMonitorService.ensureRunning(ctx)
         }
-        // Backfill missed doorway events ONLY on PRIMARY (and at most once every 60 min = <= 24 calls/day)
-        // so FAMILY_MEMBER phones never double Tuya API quota burn while offline/idle.
+        // Backfill missed doorway events ONLY on PRIMARY when Pulsar was NOT connected (every 3h max)
+        // so healthy Pulsar incurs 0 blind hourly Tuya log calls!
         val role = cfg.resolvedDeviceRole()
         if (DoorRepository.usesDirectCloud(cfg) && role == DeviceRole.PRIMARY) {
             runCatching {
+                TuyaQuotaTracker.init(ctx)
                 val sp = ctx.getSharedPreferences(WATCHDOG_PREFS, android.content.Context.MODE_PRIVATE)
                 val nowMs = System.currentTimeMillis()
                 val lastMs = sp.getLong(KEY_LAST_WATCHDOG_BACKFILL_MS, 0L)
-                if (nowMs - lastMs >= WATCHDOG_BACKFILL_INTERVAL_MS && !TuyaCloudClient.isQuotaExhaustedNow()) {
+                val allowBackfill = TuyaQuotaEconomyPolicy.shouldRunAutoCloudBackfill(
+                    offlineDurationMs = 0L,
+                    pulsarConnected = TuyaPulsarClient.isConnected(),
+                    nowMs = nowMs,
+                    lastBackfillMs = lastMs,
+                    tier = TuyaQuotaTracker.currentTier(nowMs)
+                )
+                if (allowBackfill && !TuyaCloudClient.isQuotaExhaustedNow()) {
                     val creds = SecureCredentialsStore.load(ctx)
                     if (creds.isConfigured()) {
                         sp.edit().putLong(KEY_LAST_WATCHDOG_BACKFILL_MS, nowMs).apply()
@@ -77,7 +85,6 @@ class MonitorWatchdogWorker(
         private const val UNIQUE_WORK_NAME = "smartdoorcam_monitor_watchdog_v1"
         private const val WATCHDOG_PREFS = "sdc_watchdog_state"
         private const val KEY_LAST_WATCHDOG_BACKFILL_MS = "last_watchdog_backfill_ms"
-        private const val WATCHDOG_BACKFILL_INTERVAL_MS = 60L * 60L * 1_000L
 
         fun schedule(ctx: Context) {
             runCatching {

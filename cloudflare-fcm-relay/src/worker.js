@@ -52,10 +52,13 @@ const DEVICES_CACHE_TTL_MS = 60_000;
 const PHOTO_LATEST_MAX_AGE_MS = 95_000;
 const TUYA_QUOTA_ERROR_CODES = new Set([28841004, 28841002, 28841006]);
 const TUYA_QUOTA_BACKOFF_MS = 60 * 60 * 1000;
-const TUYA_CRON_TRIGGER_WINDOW_MS = 12 * 60 * 1000;
+const TUYA_CRON_TRIGGER_WINDOW_MS = 20 * 60 * 1000;
+const TUYA_LIVE_RING_MAX_AGE_MS = 55_000;
+const PRIMARY_PULSAR_FRESH_MS = 35 * 60 * 1000;
+const PRIMARY_HEARTBEAT_PERSIST_INTERVAL_MS = 10 * 60 * 1000;
 const CAM_STATUS_PERSIST_INTERVAL_MS = 90_000;
 
-const ALLOWED_WAKE_EVENTS = new Set(["ring", "motion", "door", "alert", "sync_faces", "cam_stream", "cam_alert", "cam_reset"]);
+const ALLOWED_WAKE_EVENTS = new Set(["ring", "missed_ring", "motion", "door", "alert", "sync_faces", "cam_stream", "cam_alert", "cam_reset"]);
 const ALLOWED_WAKE_SOURCES = new Set(["relay", "home_server", "test", "fcm", "camnode"]);
 const ALLOWED_WAKE_REQUEST_KEYS = new Set(["sdcm", "exclude_token", "target_role"]);
 const ALLOWED_TARGET_ROLES = new Set(["all", "viewers", "camera_node"]);
@@ -999,7 +1002,7 @@ export function extractLatestTuyaShadowTrigger(shadowJson) {
   return best;
 }
 
-async function fetchTuyaAccessToken(endpoint, accessId, accessSecret, forceRefresh, fetchFn) {
+async function fetchTuyaAccessToken(endpoint, accessId, accessSecret, forceRefresh, fetchFn, env = null) {
   const nowMs = Date.now();
   const cacheKey = `${endpoint}:${accessId}`;
   if (
@@ -1009,6 +1012,23 @@ async function fetchTuyaAccessToken(endpoint, accessId, accessSecret, forceRefre
     nowMs < cachedTuyaToken.expiresAtMs - 60_000
   ) {
     return cachedTuyaToken.token;
+  }
+  // Reuse RAM-only DO token across Worker isolate cold starts (never persisted to SQLite/KV disk!)
+  if (!forceRefresh && env) {
+    const hubTok = await callCamHub(env, "tuya_token_get", { cacheKey }).catch(() => null);
+    if (
+      hubTok?.status === 200 &&
+      typeof hubTok.data?.token === "string" &&
+      hubTok.data.token &&
+      Number(hubTok.data.expiresAtMs || 0) > nowMs + 60_000
+    ) {
+      cachedTuyaToken = {
+        token: hubTok.data.token,
+        cacheKey,
+        expiresAtMs: Number(hubTok.data.expiresAtMs),
+      };
+      return cachedTuyaToken.token;
+    }
   }
   const tokResp = await tuyaSignedGet(
     endpoint,
@@ -1029,6 +1049,9 @@ async function fetchTuyaAccessToken(endpoint, accessId, accessSecret, forceRefre
     cacheKey,
     expiresAtMs: nowMs + expireSec * 1000,
   };
+  if (env) {
+    await callCamHub(env, "tuya_token_put", cachedTuyaToken).catch(() => null);
+  }
   return token;
 }
 
@@ -1036,12 +1059,17 @@ async function loadTuyaCronState(env) {
   const hubRes = await callCamHub(env, "cron_state_get").catch(() => null);
   if (hubRes?.status === 200 && hubRes.data?.state) {
     const st = hubRes.data.state;
-    if (Number(st.lastTsMs || 0) > 0 || Number(st.quotaBackoffUntilMs || 0) > 0) {
+    if (
+      Number(st.lastTsMs || 0) > 0 ||
+      Number(st.quotaBackoffUntilMs || 0) > 0 ||
+      Number(st.primaryPulsarSeenAtMs || 0) > 0
+    ) {
       return {
         lastTsMs: Number(st.lastTsMs || 0) || 0,
         quotaBackoffUntilMs: Number(st.quotaBackoffUntilMs || 0) || 0,
         lastErrCode: Number(st.lastErrCode || 0) || 0,
         lastErrAtMs: Number(st.lastErrAtMs || 0) || 0,
+        primaryPulsarSeenAtMs: Number(st.primaryPulsarSeenAtMs || 0) || 0,
         viaHub: true,
       };
     }
@@ -1055,13 +1083,14 @@ async function loadTuyaCronState(env) {
           quotaBackoffUntilMs: Number(parsed?.quotaBackoffUntilMs || 0) || 0,
           lastErrCode: Number(parsed?.lastErrCode || 0) || 0,
           lastErrAtMs: Number(parsed?.lastErrAtMs || 0) || 0,
+          primaryPulsarSeenAtMs: Number(parsed?.primaryPulsarSeenAtMs || 0) || 0,
           viaHub: true,
         };
       }
     } catch {
       // ignore
     }
-    return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, viaHub: true };
+    return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, primaryPulsarSeenAtMs: 0, viaHub: true };
   }
   try {
     const raw = await env?.FCM_KV?.get(KV_TUYA_WATERMARK_KEY);
@@ -1072,13 +1101,14 @@ async function loadTuyaCronState(env) {
         quotaBackoffUntilMs: Number(parsed?.quotaBackoffUntilMs || 0) || 0,
         lastErrCode: Number(parsed?.lastErrCode || 0) || 0,
         lastErrAtMs: Number(parsed?.lastErrAtMs || 0) || 0,
+        primaryPulsarSeenAtMs: Number(parsed?.primaryPulsarSeenAtMs || 0) || 0,
         viaHub: false,
       };
     }
   } catch {
     // ignore
   }
-  return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, viaHub: false };
+  return { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, primaryPulsarSeenAtMs: 0, viaHub: false };
 }
 
 async function saveTuyaCronState(env, state) {
@@ -1087,6 +1117,7 @@ async function saveTuyaCronState(env, state) {
     quotaBackoffUntilMs: Number(state.quotaBackoffUntilMs || 0) || 0,
     lastErrCode: Number(state.lastErrCode || 0) || 0,
     lastErrAtMs: Number(state.lastErrAtMs || 0) || 0,
+    primaryPulsarSeenAtMs: Number(state.primaryPulsarSeenAtMs || 0) || 0,
   };
   if (state.viaHub || getCamHubStub(env)) {
     const hubRes = await callCamHub(env, "cron_state_put", payload).catch(() => null);
@@ -1122,7 +1153,7 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
   }
 
   try {
-    // Store ONLY non-sensitive watermark/backoff state (never store Tuya accessToken!)
+    // Store ONLY non-sensitive watermark/backoff/heartbeat state (never persist Tuya accessToken on disk!)
     const cronState = await loadTuyaCronState(env);
     const nowStartMs = Date.now();
     if (cronState.quotaBackoffUntilMs > nowStartMs) {
@@ -1133,9 +1164,20 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
         code: cronState.lastErrCode,
       };
     }
+    // Economy Mode: skip Tuya REST cron completely (0 API calls/day!) while PRIMARY phone's Pulsar WSS is alive!
+    if (
+      cronState.primaryPulsarSeenAtMs > 0 &&
+      nowStartMs - cronState.primaryPulsarSeenAtMs <= PRIMARY_PULSAR_FRESH_MS
+    ) {
+      return {
+        ran: false,
+        triggered: false,
+        reason: "primary_pulsar_online",
+      };
+    }
     const lastTsMs = cronState.lastTsMs;
 
-    let token = await fetchTuyaAccessToken(endpoint, accessId, accessSecret, false, fetchFn);
+    let token = await fetchTuyaAccessToken(endpoint, accessId, accessSecret, false, fetchFn, env);
     if (!token) {
       return { ran: true, triggered: false, reason: "tuya_token_failed" };
     }
@@ -1145,7 +1187,7 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
 
     // Handle Tuya HTTP-200 token expiration/revocation (code 1010) immediately instead of stalling 2 hours!
     if (shadowResp?.success === false && Number(shadowResp?.code) === 1010) {
-      token = await fetchTuyaAccessToken(endpoint, accessId, accessSecret, true, fetchFn);
+      token = await fetchTuyaAccessToken(endpoint, accessId, accessSecret, true, fetchFn, env);
       if (!token) {
         return { ran: true, triggered: false, reason: "tuya_token_refresh_failed" };
       }
@@ -1177,12 +1219,23 @@ export async function runOptionalTuyaShadowCron(env, fetchFn = fetch) {
       nextLastTs = trigger.tsMs;
     } else if (trigger && trigger.tsMs > lastTsMs && nowMs - trigger.tsMs <= TUYA_CRON_TRIGGER_WINDOW_MS) {
       nextLastTs = trigger.tsMs;
-      // Preserve true trigger timestamp so phones dedup accurately against Mode A Pulsar wakes
-      const wakeTs = Math.abs(nowMs - trigger.tsMs) <= 85_000 ? trigger.tsMs : nowMs;
+      const ageMs = Math.max(0, nowMs - trigger.tsMs);
+      // NEVER disguise an older (>55s) doorbell ring as a live incoming call!
+      // Emit "missed_ring" carrying the true original trigger timestamp inside eventId (`cf_mr_<tsMs>`).
+      let wakeEv = trigger.ev;
+      let wakeTs = trigger.tsMs;
+      let wakeId = `cf_${trigger.tsMs}`;
+      if (trigger.ev === "ring" && ageMs > TUYA_LIVE_RING_MAX_AGE_MS) {
+        wakeEv = "missed_ring";
+        wakeTs = nowMs;
+        wakeId = `cf_mr_${trigger.tsMs}`;
+      } else if (Math.abs(nowMs - trigger.tsMs) > 85_000) {
+        wakeTs = nowMs;
+      }
       const wire = await encryptWakePayload(
-        trigger.ev,
+        wakeEv,
         wakeTs,
-        `cf_${trigger.tsMs}`,
+        wakeId,
         "relay",
         key32
       );
@@ -1346,9 +1399,13 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       }
     }
     const cronState = await loadTuyaCronState(env);
+    const nowStatusMs = Date.now();
     const tuyaQuotaExhausted =
-      cronState.quotaBackoffUntilMs > Date.now() &&
+      cronState.quotaBackoffUntilMs > nowStatusMs &&
       TUYA_QUOTA_ERROR_CODES.has(cronState.lastErrCode);
+    const primaryPulsarOnline =
+      cronState.primaryPulsarSeenAtMs > 0 &&
+      nowStatusMs - cronState.primaryPulsarSeenAtMs <= PRIMARY_PULSAR_FRESH_MS;
     return jsonResponse(200, {
       ok: true,
       configured: account !== null,
@@ -1361,10 +1418,34 @@ export async function handleRequest(request, env, fetchFn = fetch) {
       tuya_quota_exhausted: tuyaQuotaExhausted,
       tuya_last_error_code: cronState.lastErrCode,
       tuya_quota_backoff_until_ms: cronState.quotaBackoffUntilMs,
+      primary_pulsar_online: primaryPulsarOnline,
+      primary_pulsar_seen_at_ms: cronState.primaryPulsarSeenAtMs,
       faces_vault_ready: facesVaultReady,
       faces_vault_updated_at: facesVaultUpdatedAt,
       relay_only: true,
       provider: "cloudflare_worker",
+    });
+  }
+
+  if (method === "POST" && path === "/api/fcm/primary-heartbeat") {
+    if (!checkRateLimit(clientIp, "fcm_heartbeat", 30, 60_000)) {
+      return jsonResponse(429, { ok: false, error: "عدد الطلبات كثير — حاول بعد دقيقة" });
+    }
+    const bodyRes = await readJsonBodyBounded(request, 1024);
+    if (!bodyRes.ok) {
+      return jsonResponse(bodyRes.status, { ok: false, error: bodyRes.error });
+    }
+    const pulsarConnected = bodyRes.data?.pulsar_connected !== false;
+    const hubRes = await callCamHub(env, "primary_heartbeat", {
+      pulsar_connected: pulsarConnected,
+    }).catch(() => null);
+    if (hubRes?.status === 200) {
+      return jsonResponse(200, hubRes.data);
+    }
+    return jsonResponse(200, {
+      ok: true,
+      primary_pulsar_online: pulsarConnected,
+      primary_pulsar_seen_at_ms: pulsarConnected ? Date.now() : 0,
     });
   }
 
@@ -1889,8 +1970,10 @@ export class CamNodeHub {
     this.latestCamPhoto = null;
     this.pending = null; // { session_id, ts, offer_sdcsig? }
     this.status = null; // { sdcsig, updated_at }
-    this.cronState = { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0 };
+    this.tuyaToken = null; // RAM-only { token, cacheKey, expiresAtMs } — NEVER persisted to storage!
+    this.cronState = { lastTsMs: 0, quotaBackoffUntilMs: 0, lastErrCode: 0, lastErrAtMs: 0, primaryPulsarSeenAtMs: 0 };
     this.lastStatusPersistAt = 0;
+    this.lastHeartbeatPersistAt = 0;
     this.loadPromise = null;
     if (typeof ctx?.blockConcurrencyWhile === "function") {
       this.loadPromise = ctx.blockConcurrencyWhile(() => this.loadFromStorage());
@@ -1925,7 +2008,9 @@ export class CamNodeHub {
           quotaBackoffUntilMs: Number(c.quotaBackoffUntilMs || 0) || 0,
           lastErrCode: Number(c.lastErrCode || 0) || 0,
           lastErrAtMs: Number(c.lastErrAtMs || 0) || 0,
+          primaryPulsarSeenAtMs: Number(c.primaryPulsarSeenAtMs || 0) || 0,
         };
+        this.lastHeartbeatPersistAt = this.cronState.primaryPulsarSeenAtMs;
       }
     } catch {
       // Storage unavailable — continue purely in memory
@@ -2020,6 +2105,49 @@ export class CamNodeHub {
       return this.reply(200, { ok: true, id: entry.id, sdcp: entry.sdcp, ts: entry.ts });
     }
 
+    if (op === "tuya_token_get") {
+      const ck = typeof body.cacheKey === "string" ? body.cacheKey : "";
+      const t = this.tuyaToken;
+      if (t && t.cacheKey === ck && t.expiresAtMs > now + 60_000) {
+        return this.reply(200, { ok: true, token: t.token, expiresAtMs: t.expiresAtMs });
+      }
+      return this.reply(404, { ok: false, error: "not_found" });
+    }
+
+    if (op === "tuya_token_put") {
+      const tok = typeof body.token === "string" ? body.token.trim() : "";
+      const ck = typeof body.cacheKey === "string" ? body.cacheKey : "";
+      const exp = Number(body.expiresAtMs || 0);
+      if (tok && ck && exp > now) {
+        this.tuyaToken = { token: tok, cacheKey: ck, expiresAtMs: exp };
+      }
+      return this.reply(200, { ok: true });
+    }
+
+    if (op === "primary_heartbeat") {
+      const online = body.pulsar_connected !== false;
+      const nextSeen = online ? now : 0;
+      const prevSeen = Number(this.cronState.primaryPulsarSeenAtMs || 0);
+      this.cronState = { ...this.cronState, primaryPulsarSeenAtMs: nextSeen };
+      const shouldPersist =
+        !online ||
+        prevSeen === 0 ||
+        now - this.lastHeartbeatPersistAt >= PRIMARY_HEARTBEAT_PERSIST_INTERVAL_MS;
+      if (shouldPersist) {
+        this.lastHeartbeatPersistAt = nextSeen;
+        try {
+          await this.ctx.storage.put("cron_state", this.cronState);
+        } catch {
+          // non-fatal
+        }
+      }
+      return this.reply(200, {
+        ok: true,
+        primary_pulsar_online: online,
+        primary_pulsar_seen_at_ms: nextSeen,
+      });
+    }
+
     if (op === "cron_state_get") {
       return this.reply(200, { ok: true, state: this.cronState });
     }
@@ -2030,6 +2158,10 @@ export class CamNodeHub {
         quotaBackoffUntilMs: Number(body.quotaBackoffUntilMs || 0) || 0,
         lastErrCode: Number(body.lastErrCode || 0) || 0,
         lastErrAtMs: Number(body.lastErrAtMs || 0) || 0,
+        primaryPulsarSeenAtMs:
+          body.primaryPulsarSeenAtMs !== undefined
+            ? Number(body.primaryPulsarSeenAtMs || 0) || 0
+            : Number(this.cronState.primaryPulsarSeenAtMs || 0) || 0,
       };
       try {
         await this.ctx.storage.put("cron_state", this.cronState);

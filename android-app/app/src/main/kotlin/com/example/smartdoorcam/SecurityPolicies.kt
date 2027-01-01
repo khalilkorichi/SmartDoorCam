@@ -60,6 +60,21 @@ object IntentSecurityPolicy {
         "UPDATES"
     )
 
+    val ALLOWED_EVENTS_CATEGORIES: Set<String> = setOf(
+        "all",
+        "missed",
+        "suspicious",
+        "face_unknown",
+        "face_known",
+        "door",
+        "media"
+    )
+
+    fun sanitizeNotificationEventsCategory(raw: String?): String? {
+        val clean = raw?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        return clean.takeIf { it in ALLOWED_EVENTS_CATEGORIES }
+    }
+
     fun hasForbiddenUriGrantFlags(flags: Int): Boolean = (flags and URI_GRANT_FLAGS_MASK) != 0
 
     fun isLaunchedFromHistory(flags: Int): Boolean = (flags and FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0

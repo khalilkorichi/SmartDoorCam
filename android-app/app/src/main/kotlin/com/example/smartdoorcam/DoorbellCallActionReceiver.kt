@@ -43,23 +43,18 @@ class DoorbellCallActionReceiver : BroadcastReceiver() {
         val validCallId = if (IntentSecurityPolicy.isValidCallId(rawCallId)) rawCallId else ""
         val appCtx = context.applicationContext
 
+        val handler = DoorbellCallActionBridge.handler ?: DoorbellCallCoordinator
         when (action) {
             ACTION_DECLINE -> {
                 SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
-                DoorbellCallActionBridge.handler?.onDeclineFromNotification(appCtx, validCallId)
+                handler.onDeclineFromNotification(appCtx, validCallId)
             }
             ACTION_MUTE -> {
-                val activeHandler = DoorbellCallActionBridge.handler
-                if (activeHandler != null) {
-                    activeHandler.onMuteFromNotification(appCtx, validCallId)
-                } else {
-                    // Process was recreated while notification was ringing: cancel immediately so FLAG_INSISTENT audio stops!
-                    SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
-                }
+                handler.onMuteFromNotification(appCtx, validCallId)
             }
             ACTION_DISMISS -> {
                 SmartNotificationCenter.cancelIncomingDoorbellCallNotification(appCtx)
-                DoorbellCallActionBridge.handler?.onDismissedFromNotification(appCtx, validCallId)
+                handler.onDismissedFromNotification(appCtx, validCallId)
             }
         }
     }

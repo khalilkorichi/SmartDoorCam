@@ -146,7 +146,7 @@ binding = "FCM_KV"
 id = "$kvId"
 
 [triggers]
-crons = ["*/10 * * * *"]
+crons = ["*/15 * * * *"]
 
 [[durable_objects.bindings]]
 name = "CAMNODE_HUB"

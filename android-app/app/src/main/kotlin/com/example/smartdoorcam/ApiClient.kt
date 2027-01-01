@@ -804,6 +804,22 @@ object DoorApiClient {
         else false to res.optString("error", "تعذر مسح النسخة السحابية")
     }
 
+    fun sendPrimaryPulsarHeartbeatSync(
+        cfg: ServerConfig,
+        pulsarConnected: Boolean,
+        relayTokenOverride: String = ""
+    ): Boolean {
+        val (targetUrl, authToken) = resolveRelayTarget(cfg, relayTokenOverride)
+        if (targetUrl.isBlank() || authToken.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) {
+            return false
+        }
+        val targetCfg = cfg.copy(serverUrl = targetUrl, apiToken = authToken)
+        val payload = JSONObject().put("pulsar_connected", pulsarConnected)
+        return runCatching {
+            requestJsonSync(targetCfg, "/api/fcm/primary-heartbeat", "POST", payload).optBoolean("ok", false)
+        }.getOrDefault(false)
+    }
+
     fun triggerServerFcmTestWakeSync(
         cfg: ServerConfig,
         relayTokenOverride: String = ""

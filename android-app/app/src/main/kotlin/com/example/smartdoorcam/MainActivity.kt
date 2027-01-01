@@ -193,6 +193,7 @@ data class MobilePlayerState(
 class MainActivity : ComponentActivity() {
     private val externalConfirmDoorReason = MutableStateFlow<String?>(null)
     private val externalNavTarget = MutableStateFlow<Triple<AppPage, SecurityHubTab?, SettingsTab?>?>(null)
+    private val externalEventsCategory = MutableStateFlow<String?>(null)
     private val externalAnswerCallId = MutableStateFlow<String?>(null)
     @Volatile
     private var latestServerCfgForDestroy: ServerConfig? = null
@@ -236,7 +237,10 @@ class MainActivity : ComponentActivity() {
         val fastUiCfg = AppPrefs.loadFastUiOnly(this)
         AppLockManager.init(applicationContext)
         val startupAppCtx = applicationContext
-        prefsSaveExecutor.execute { runCatching { BatteryOptimizationHelper.refresh(startupAppCtx) } }
+        prefsSaveExecutor.execute {
+            runCatching { TuyaQuotaTracker.init(startupAppCtx) }
+            runCatching { BatteryOptimizationHelper.refresh(startupAppCtx) }
+        }
         latestServerCfgForDestroy = fastUiCfg
         window.setBackgroundDrawable(
             ColorDrawable(if (fastUiCfg.darkMode) 0xFF0B0E14.toInt() else 0xFFF4F5F7.toInt())
@@ -251,6 +255,7 @@ class MainActivity : ComponentActivity() {
             var playerTemplate by remember { mutableStateOf<String?>(null) }
             val extConfirmReason by externalConfirmDoorReason.collectAsState()
             val extNavTarget by externalNavTarget.collectAsState()
+            val extEventsCategory by externalEventsCategory.collectAsState()
             val extAnswerCallId by externalAnswerCallId.collectAsState()
             val appLockCfg by AppLockManager.settings.collectAsState()
             val appIsLocked by AppLockManager.isLocked.collectAsState()
@@ -372,6 +377,8 @@ class MainActivity : ComponentActivity() {
                                 onClearExternalConfirmDoor = { externalConfirmDoorReason.value = null },
                                 externalNavTarget = extNavTarget,
                                 onClearExternalNavTarget = { externalNavTarget.value = null },
+                                externalEventsCategory = extEventsCategory,
+                                onClearExternalEventsCategory = { externalEventsCategory.value = null },
                                 externalAnswerCallId = extAnswerCallId,
                                 onClearExternalAnswerCallId = { externalAnswerCallId.value = null },
                                 appIsLocked = appIsLocked,
@@ -519,6 +526,9 @@ class MainActivity : ComponentActivity() {
         val rawSetTab = runCatching {
             intent.getStringExtra(NotificationChannelIds.EXTRA_NAV_SETTINGS_TAB)
         }.getOrNull()
+        val rawEvCat = runCatching {
+            intent.getStringExtra(NotificationChannelIds.EXTRA_NAV_EVENTS_CATEGORY)
+        }.getOrNull()
         val validated = IntentSecurityPolicy.validateNotificationNavPayload(
             action = intent.action,
             page = rawPage,
@@ -530,11 +540,16 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(NotificationChannelIds.EXTRA_NAV_PAGE)
             intent.removeExtra(NotificationChannelIds.EXTRA_NAV_SECURITY_TAB)
             intent.removeExtra(NotificationChannelIds.EXTRA_NAV_SETTINGS_TAB)
+            intent.removeExtra(NotificationChannelIds.EXTRA_NAV_EVENTS_CATEGORY)
         }
         if (validated != null) {
             val targetPage = AppPage.entries.firstOrNull { it.name == validated.first } ?: return
             val secTab = validated.second?.let { n -> SecurityHubTab.entries.firstOrNull { it.name == n } }
             val setTab = validated.third?.let { n -> SettingsTab.entries.firstOrNull { it.name == n } }
+            val evCat = IntentSecurityPolicy.sanitizeNotificationEventsCategory(rawEvCat)
+            if (evCat != null && targetPage == AppPage.EVENTS) {
+                externalEventsCategory.value = evCat
+            }
             externalNavTarget.value = Triple(targetPage, secTab, setTab)
         }
     }
@@ -649,6 +664,8 @@ fun SmartDoorCamRoot(
     onClearExternalConfirmDoor: () -> Unit = {},
     externalNavTarget: Triple<AppPage, SecurityHubTab?, SettingsTab?>? = null,
     onClearExternalNavTarget: () -> Unit = {},
+    externalEventsCategory: String? = null,
+    onClearExternalEventsCategory: () -> Unit = {},
     externalAnswerCallId: String? = null,
     onClearExternalAnswerCallId: () -> Unit = {},
     appIsLocked: Boolean = false,
@@ -678,6 +695,7 @@ fun SmartDoorCamRoot(
     var lastSeenLocalDataVersion by remember { mutableStateOf(0L) }
     var activeSecurityTab by remember { mutableStateOf(SecurityHubTab.FACES) }
     var requestedSettingsTab by remember { mutableStateOf<SettingsTab?>(null) }
+    var requestedEventsCategory by remember { mutableStateOf<String?>(null) }
     var requestedRecordingsFilter by remember { mutableStateOf<String?>(null) }
     var keepSessionAlive by remember { mutableStateOf(false) }
     var sessionTerminatedByUser by remember { mutableStateOf(false) }
@@ -1048,20 +1066,26 @@ fun SmartDoorCamRoot(
                     }
                 } else if (allowCloudBackfill && didInitialCloudBackfill.compareAndSet(false, true)) {
                     scope.launch {
-                        val syncedAdded = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val creds = SecureCredentialsStore.load(context)
-                                if (creds.isConfigured()) {
-                                    TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
-                                        ctx = context,
-                                        creds = creds,
-                                        cfg = currentCfg,
-                                        lookbackHours = 24,
-                                        force = false
-                                    )
-                                } else 0
-                            }.getOrDefault(0)
-                        }
+                        // Economy Mode: skip blind cold-start cloud log call on PRIMARY while Pulsar is already live
+                        // (missed rings on offline->online reconnect are caught automatically by NetworkStateMonitor!)
+                        val shouldCatchUpOnLaunch = !(curRole == DeviceRole.PRIMARY && TuyaPulsarClient.isConnected()) &&
+                            TuyaQuotaEconomyPolicy.shouldAllowApiCall(TuyaApiCategory.LOGS, TuyaQuotaTracker.currentTier())
+                        val syncedAdded = if (shouldCatchUpOnLaunch) {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val creds = SecureCredentialsStore.load(context)
+                                    if (creds.isConfigured()) {
+                                        TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                            ctx = context,
+                                            creds = creds,
+                                            cfg = currentCfg,
+                                            lookbackHours = 24,
+                                            force = false
+                                        )
+                                    } else 0
+                                }.getOrDefault(0)
+                            }
+                        } else 0
                         if (syncedAdded > 0) {
                             events = DoorRepository.getEvents(context, currentCfg)
                             recordings = DoorRepository.getRecordings(context, currentCfg)
@@ -1220,10 +1244,53 @@ fun SmartDoorCamRoot(
         }
     }
 
+    // Reconnect catch-up while app is open: after >= 45s offline, fetch any missed doorbell rings & visitors once!
+    val latestServerCfg by rememberUpdatedState(serverCfg)
+    DisposableEffect(runtimeReady) {
+        if (!runtimeReady) {
+            onDispose {}
+        } else {
+            val listener: (Long, NetworkKind) -> Unit = { offlineMs, _ ->
+                if (offlineMs >= TuyaQuotaEconomyPolicy.OFFLINE_RECONNECT_MIN_GAP_MS) {
+                    val cfgNow = latestServerCfg
+                    val r = cfgNow.resolvedDeviceRole()
+                    if (DoorRepository.usesDirectCloud(cfgNow) && r != DeviceRole.CAMERA_NODE && r != DeviceRole.HOME_SERVER_CLIENT) {
+                        scope.launch {
+                            val synced = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val creds = SecureCredentialsStore.load(context)
+                                    if (creds.isConfigured() && !TuyaCloudClient.isQuotaExhaustedNow(creds)) {
+                                        TuyaAlarmSnapshotClient.syncMissedCloudEventsSync(
+                                            ctx = context,
+                                            creds = creds,
+                                            cfg = cfgNow,
+                                            lookbackHours = 12,
+                                            force = false
+                                        )
+                                    } else 0
+                                }.getOrDefault(0)
+                            }
+                            if (synced > 0) {
+                                refreshLocalOnly(force = true)
+                            }
+                        }
+                    }
+                }
+            }
+            NetworkStateMonitor.addReconnectListener(listener)
+            onDispose { NetworkStateMonitor.removeReconnectListener(listener) }
+        }
+    }
+
     // Consume notification deep-link target (opens exact tab + security/settings sub-tab cleanly)
-    LaunchedEffect(externalNavTarget, runtimeReady) {
-        val (targetPage, secTab, setTab) = externalNavTarget ?: return@LaunchedEffect
+    LaunchedEffect(externalNavTarget, externalEventsCategory, runtimeReady) {
         if (!runtimeReady) return@LaunchedEffect
+        val pendingEvCat = externalEventsCategory
+        if (pendingEvCat != null) {
+            requestedEventsCategory = pendingEvCat
+            onClearExternalEventsCategory()
+        }
+        val (targetPage, secTab, setTab) = externalNavTarget ?: return@LaunchedEffect
         if (secTab != null) activeSecurityTab = secTab
         if (setTab != null) requestedSettingsTab = setTab
         if (targetPage != activePage) {
@@ -1256,7 +1323,6 @@ fun SmartDoorCamRoot(
 
     // Pause live WebRTC video decode cleanly if user lingers off Live tab > 30s (ONLY if camera was genuinely active!)
     var pausedByOffTab by remember { mutableStateOf(false) }
-    val latestServerCfg by rememberUpdatedState(serverCfg)
     val latestWebViewRef by rememberUpdatedState(webViewRef)
     var credsCheckTick by remember { mutableStateOf(0) }
     var webViewRecoveryTick by remember { mutableStateOf(0) }
@@ -3061,12 +3127,18 @@ fun SmartDoorCamRoot(
                                         pendingDoorReAuth = true
                                     } else if (!openingDoor && DoorSecurityGate.tryAcquireDoorCommand()) {
                                         openingDoor = true
+                                        val wasDoorbellCall = doorbellAnsweredSession
                                         scope.launch {
                                             try {
-                                                val (_, msg) = DoorRepository.openDoor(context, serverCfg)
-                                                toast(msg)
-                                                delay(1000)
-                                                refreshAll()
+                                                val (ok, msg) = DoorRepository.openDoor(context, serverCfg)
+                                                if (ok && wasDoorbellCall) {
+                                                    terminateSessionImmediately()
+                                                    toast("تم فتح الباب وإنهاء المكالمة")
+                                                } else {
+                                                    toast(msg)
+                                                }
+                                                delay(400)
+                                                refreshLocalOnly(force = true)
                                             } finally {
                                                 openingDoor = false
                                                 DoorSecurityGate.releaseDoorCommand()
@@ -4500,6 +4572,8 @@ fun SmartDoorCamRoot(
                                 bottomPad = pageBottomClearance,
                                 dockPromptClearance = sessionPromptClearance,
                                 navOnTop = navOnTop,
+                                requestedCategoryFilter = requestedEventsCategory,
+                                onConsumeRequestedCategoryFilter = { requestedEventsCategory = null },
                                 onRefresh = { scope.launch { refreshLocalOnly(force = true) } },
                                 onPreview = { mediaPreviewState.value = it },
                                 onOpenPersonProfile = { fid -> selectedProfileFaceIdState.value = fid },
@@ -5059,12 +5133,18 @@ fun SmartDoorCamRoot(
                     pendingDoorReAuth = true
                 } else if (!openingDoor && DoorSecurityGate.tryAcquireDoorCommand()) {
                     openingDoor = true
+                    val wasDoorbellCall = doorbellAnsweredSession
                     scope.launch {
                         try {
-                            val (_, msg) = DoorRepository.openDoor(context, serverCfg)
-                            toast(msg)
-                            delay(1000)
-                            refreshAll()
+                            val (ok, msg) = DoorRepository.openDoor(context, serverCfg)
+                            if (ok && wasDoorbellCall) {
+                                terminateSessionImmediately()
+                                toast("تم فتح الباب وإنهاء المكالمة")
+                            } else {
+                                toast(msg)
+                            }
+                            delay(400)
+                            refreshLocalOnly(force = true)
                         } finally {
                             openingDoor = false
                             DoorSecurityGate.releaseDoorCommand()
@@ -5084,12 +5164,18 @@ fun SmartDoorCamRoot(
                 pendingDoorReAuth = false
                 if (!openingDoor && DoorSecurityGate.tryAcquireDoorCommand()) {
                     openingDoor = true
+                    val wasDoorbellCall = doorbellAnsweredSession
                     scope.launch {
                         try {
-                            val (_, msg) = DoorRepository.openDoor(context, serverCfg)
-                            toast(msg)
-                            delay(1000)
-                            refreshAll()
+                            val (ok, msg) = DoorRepository.openDoor(context, serverCfg)
+                            if (ok && wasDoorbellCall) {
+                                terminateSessionImmediately()
+                                toast("تم فتح الباب وإنهاء المكالمة")
+                            } else {
+                                toast(msg)
+                            }
+                            delay(400)
+                            refreshLocalOnly(force = true)
                         } finally {
                             openingDoor = false
                             DoorSecurityGate.releaseDoorCommand()
@@ -5329,11 +5415,13 @@ private fun TopHeaderHost(
     val eventsHeaderStats = remember(events) {
         var media = 0
         var sus = 0
+        var missed = 0
         for (ev in events) {
             if (EventsEngine.hasMedia(ev)) media++
             if (EventsEngine.matchesCategory(ev, "suspicious")) sus++
+            if (EventsEngine.isMissedDoorbellEvent(ev)) missed++
         }
-        Triple(events.size, media, sus)
+        intArrayOf(events.size, media, sus, missed)
     }
     val recordingsHeaderStats = remember(recordings) {
         var photos = 0
@@ -5373,10 +5461,11 @@ private fun TopHeaderHost(
                 page = AppPage.EVENTS,
                 title = "الأحداث والتنبيهات",
                 subtitle = HeaderContextPolicy.buildEventsSubtitle(
-                    totalCount = eventsHeaderStats.first,
-                    mediaCount = eventsHeaderStats.second,
-                    suspiciousCount = eventsHeaderStats.third,
-                    isLoading = evLoading
+                    totalCount = eventsHeaderStats[0],
+                    mediaCount = eventsHeaderStats[1],
+                    suspiciousCount = eventsHeaderStats[2],
+                    isLoading = evLoading,
+                    missedCount = eventsHeaderStats[3]
                 ),
                 icon = AppIcons.Bell,
                 accent = if (susNowHeader) p.dangerRed else p.accentEmerald,

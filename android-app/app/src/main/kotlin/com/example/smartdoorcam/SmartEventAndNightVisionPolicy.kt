@@ -39,6 +39,7 @@ object VisitEventCoalescer {
             kind == "door_open" ||
             kind == "door_close" ||
             kind == "doorbell_ring" ||
+            kind == "doorbell_missed" ||
             kind.startsWith("suspicious")
 
     fun isSilentShadowMotion(kind: String, title: String): Boolean {
@@ -48,7 +49,7 @@ object VisitEventCoalescer {
 
     fun eventTier(kind: String, title: String): Int = when {
         kind.startsWith("suspicious") -> 4
-        kind == "face_known" || kind == "face_unknown" || kind == "door_open" || kind == "door_close" || kind == "doorbell_ring" -> 3
+        kind == "face_known" || kind == "face_unknown" || kind == "door_open" || kind == "door_close" || kind == "doorbell_ring" || kind == "doorbell_missed" -> 3
         kind == "person_detected" || kind == "vehicle" -> 2
         isSilentShadowMotion(kind, title) -> 0
         kind == "motion" -> 1
@@ -73,7 +74,7 @@ object VisitEventCoalescer {
             if (ts <= 0L) continue
             val age = nowEpochSec - ts
             if (age in -5L..windowSec) {
-                if (ev.kind in setOf("face_known", "face_unknown", "person_detected", "motion", "doorbell_ring", "vehicle") ||
+                if (ev.kind in setOf("face_known", "face_unknown", "person_detected", "motion", "doorbell_ring", "doorbell_missed", "vehicle") ||
                     ev.kind.startsWith("suspicious")
                 ) {
                     return snap

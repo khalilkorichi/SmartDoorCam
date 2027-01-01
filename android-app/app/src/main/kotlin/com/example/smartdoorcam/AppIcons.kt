@@ -267,6 +267,35 @@ object AppIcons {
         }
     }
 
+    val PhoneMissed: ImageVector by lazy {
+        svgIcon("PhoneMissed") {
+            strokePath(strokeWidth = 1.9f) {
+                moveTo(22f, 16.92f)
+                verticalLineTo(19.92f)
+                arcTo(2f, 2f, 0f, false, true, 19.82f, 21.92f)
+                arcTo(19.79f, 19.79f, 0f, false, true, 11.19f, 18.85f)
+                arcTo(19.5f, 19.5f, 0f, false, true, 5.19f, 12.85f)
+                arcTo(19.79f, 19.79f, 0f, false, true, 2.12f, 4.18f)
+                arcTo(2f, 2f, 0f, false, true, 4.11f, 2f)
+                horizontalLineTo(7.11f)
+                arcTo(2f, 2f, 0f, false, true, 9.11f, 3.72f)
+                curveTo(9.24f, 4.68f, 9.47f, 5.62f, 9.81f, 6.53f)
+                arcTo(2f, 2f, 0f, false, true, 9.36f, 8.64f)
+                lineTo(8.09f, 9.91f)
+                arcTo(16f, 16f, 0f, false, false, 14.09f, 15.91f)
+                lineTo(15.36f, 14.64f)
+                arcTo(2f, 2f, 0f, false, true, 17.47f, 14.19f)
+                curveTo(18.38f, 14.53f, 19.32f, 14.76f, 20.28f, 14.89f)
+                arcTo(2f, 2f, 0f, false, true, 22f, 16.92f)
+                close()
+            }
+            strokePath(strokeWidth = 2.0f) {
+                moveTo(22f, 3f); lineTo(16f, 9f); lineTo(12f, 5f)
+                moveTo(12f, 9f); verticalLineTo(5f); horizontalLineTo(16f)
+            }
+        }
+    }
+
     val Video: ImageVector by lazy {
         svgIcon("Video") {
             strokePath {

@@ -30,6 +30,7 @@ enum class DeviceRole(val wireValue: String, val labelAr: String) {
 /** Strict allowlist of wake event types permitted inside Zero-Knowledge `SDCM1:` FCM payloads. */
 enum class FcmWakeEventKind(val wireValue: String) {
     RING("ring"),
+    MISSED_RING("missed_ring"),
     MOTION("motion"),
     DOOR("door"),
     ALERT("alert"),
@@ -41,6 +42,7 @@ enum class FcmWakeEventKind(val wireValue: String) {
     companion object {
         fun fromWire(raw: String?): FcmWakeEventKind? = when (raw?.trim()?.lowercase(Locale.US)) {
             "ring" -> RING
+            "missed_ring" -> MISSED_RING
             "motion" -> MOTION
             "door" -> DOOR
             "alert" -> ALERT

@@ -995,10 +995,10 @@ object TuyaAlarmSnapshotClient {
             val photolessRecent = if (canFetchEncryptedPics) {
                 existing.mapNotNull { ev ->
                     if (!ev.snapshotUrl.isNullOrBlank()) return@mapNotNull null
-                    if (ev.kind != "motion" && ev.kind != "doorbell_ring") return@mapNotNull null
+                    if (ev.kind != "motion" && ev.kind != "doorbell_ring" && ev.kind != "doorbell_missed") return@mapNotNull null
                     val sec = TimeFormatters.resolveEpochSec(0L, ev.timestamp)
                     if (sec < enrichCutoffSec) return@mapNotNull null
-                    ev.id to (sec to (ev.kind == "doorbell_ring"))
+                    ev.id to (sec to (ev.kind == "doorbell_ring" || ev.kind == "doorbell_missed"))
                 }
             } else emptyList()
 
@@ -1052,7 +1052,7 @@ object TuyaAlarmSnapshotClient {
                 .filter { VisitEventCoalescer.isVisitLifecycleKind(it.kind) }
                 .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } } + handledMutedSecs
             val existingDoorbellSecs = existing
-                .filter { it.kind == "doorbell_ring" }
+                .filter { it.kind == "doorbell_ring" || it.kind == "doorbell_missed" }
                 .mapNotNull { ev -> TimeFormatters.resolveEpochSec(0L, ev.timestamp).takeIf { it > 0L } }
 
             val toImport = TuyaAlarmSnapshotProtocol.collapseAndFilterBackfill(
@@ -1164,24 +1164,46 @@ object TuyaAlarmSnapshotClient {
             }
 
             val canFetchImportPics = !isFeatureCachedUnsupported(creds, "movement_configs", nowMs)
+            val quotaTier = TuyaQuotaTracker.currentTier(nowMs)
+            val snapCapPerSync = if (quotaTier == QuotaEconomyTier.NORMAL) MAX_BACKFILL_SNAPSHOTS_PER_SYNC else 4
             var attemptedSnaps = 0
             val prepared = ArrayList<Pair<Long, DoorEventItem>>(toImport.size)
 
             for (entry in toImport) {
                 var snapUrl: String? = null
-                var kind = if (entry.isDoorbell) "doorbell_ring" else "motion"
-                var severity = "info"
-                var title = if (entry.isDoorbell) "رنين جرس الباب" else "حركة أمام الباب"
-                var details = if (entry.isDoorbell) "ضغط على جرس الباب" else "حركة قرب الباب"
+                val isMissedOfflineDoorbell = entry.isDoorbell &&
+                    DoorbellCallEngine.classifyDoorbellFreshness(
+                        entry.eventTimeMs,
+                        nowMs,
+                        DoorbellTriggerSource.CLOUD_POLL
+                    ) == DoorbellFreshness.STALE_MISSED
+                var kind = when {
+                    isMissedOfflineDoorbell -> "doorbell_missed"
+                    entry.isDoorbell -> "doorbell_ring"
+                    else -> "motion"
+                }
+                var severity = if (isMissedOfflineDoorbell) "warning" else "info"
+                var title = when {
+                    isMissedOfflineDoorbell -> "رنة جرس فائتة"
+                    entry.isDoorbell -> "رنين جرس الباب"
+                    else -> "حركة أمام الباب"
+                }
+                var details = when {
+                    isMissedOfflineDoorbell -> MissedDoorbellReason.OFFLINE_OR_DELAYED.detailsAr
+                    entry.isDoorbell -> "ضغط على جرس الباب"
+                    else -> "حركة قرب الباب"
+                }
                 var faceId: String? = null
                 var personName: String? = null
                 var personRole: String? = null
 
                 val payload = entry.alarmPayload
+                val allowSnapForEntry = entry.isDoorbell || TuyaQuotaEconomyPolicy.shouldAllowApiCall(TuyaApiCategory.SNAPSHOT, quotaTier)
                 val canTrySnap = payload != null &&
+                    allowSnapForEntry &&
                     !TuyaCloudClient.isQuotaExhaustedNow(creds) &&
                     (payload.directHttpsUrl != null || (canFetchImportPics && payload.encryptedRef != null))
-                if (canTrySnap && attemptedSnaps < MAX_BACKFILL_SNAPSHOTS_PER_SYNC) {
+                if (canTrySnap && attemptedSnaps < snapCapPerSync) {
                     attemptedSnaps++
                     val snap = runCatching {
                         fetchAlarmSnapshotSync(
@@ -1213,7 +1235,10 @@ object TuyaAlarmSnapshotClient {
                                 faceId = analysis.knownFaceId
                                 personName = knownName
                                 personRole = role
-                                if (entry.isDoorbell) {
+                                if (isMissedOfflineDoorbell) {
+                                    title = "رنة جرس فائتة — $knownName"
+                                    details = MissedDoorbellReason.OFFLINE_OR_DELAYED.detailsAr
+                                } else if (entry.isDoorbell) {
                                     details = "ضغط على الجرس • $knownName"
                                 } else {
                                     kind = "face_known"
@@ -1255,12 +1280,17 @@ object TuyaAlarmSnapshotClient {
                 )
             }
 
-            val inserted = LocalMediaStore.insertBackfilledCloudEvents(appCtx, prepared)
+            val newlyInserted = LocalMediaStore.insertBackfilledCloudEventsDetailed(appCtx, prepared)
             // Advance backfill cursor strictly AFTER atomic persistence completes so process kills never lose events!
             if (newestSeenMs > prevCursorMs) {
                 sp.edit().putLong(cursorKey, newestSeenMs).apply()
             }
-            return inserted + enrichedCount
+            // Post ONE calm, non-ringing missed-doorbell summary notification whenever offline missed rings arrive!
+            val newlyMissedRings = newlyInserted.filter { it.kind == "doorbell_missed" }
+            if (newlyMissedRings.isNotEmpty() && cfg.alertsEnabled) {
+                SmartNotificationCenter.postOfflineMissedDoorbellSummaryNotification(appCtx, cfg, newlyMissedRings)
+            }
+            return newlyInserted.size + enrichedCount
         }
     }
 

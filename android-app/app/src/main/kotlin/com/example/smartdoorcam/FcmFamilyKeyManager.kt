@@ -437,9 +437,57 @@ object FcmFamilyKeyManager {
         }
     }
 
+    @Volatile
+    private var lastPrimaryHeartbeatSentMs: Long = 0L
+
+    @Volatile
+    private var lastPrimaryHeartbeatState: Boolean? = null
+
     /**
-     * Fire-and-forget Zero-Knowledge wake broadcast initiated from the PRIMARY phone when it receives
-     * a real doorway event directly from Tuya (100% independent of Rust & PC):
+     * Notifies the standalone Cloudflare Worker whether the PRIMARY phone's instant Pulsar WSS
+     * connection is healthy so the Worker skips its fallback Tuya cron (0 Tuya API calls/day while online!).
+     */
+    fun sendPrimaryPulsarHeartbeatAsync(
+        context: Context,
+        cfg: ServerConfig,
+        pulsarConnected: Boolean,
+        force: Boolean = false
+    ) {
+        if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return
+        val targetUrl = cfg.effectiveFcmRelayUrl()
+        if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return
+        val nowMs = System.currentTimeMillis()
+        if (!force &&
+            lastPrimaryHeartbeatState == pulsarConnected &&
+            pulsarConnected &&
+            (nowMs - lastPrimaryHeartbeatSentMs) < TuyaQuotaEconomyPolicy.PRIMARY_PULSAR_HEARTBEAT_INTERVAL_MS
+        ) {
+            return
+        }
+        lastPrimaryHeartbeatState = pulsarConnected
+        lastPrimaryHeartbeatSentMs = nowMs
+        val appCtx = context.applicationContext
+        runCatching {
+            fanoutExecutor.execute {
+                val relayTok = SecureCredentialsStore.loadFcmRelayToken(appCtx)
+                val (_, authTok) = DoorApiClient.resolveRelayTarget(cfg, relayTok)
+                if (authTok.isBlank()) return@execute
+                val ok = DoorApiClient.sendPrimaryPulsarHeartbeatSync(
+                    cfg = cfg,
+                    pulsarConnected = pulsarConnected,
+                    relayTokenOverride = relayTok
+                )
+                if (!ok) {
+                    // Allow prompt retry on next cycle if network blipped
+                    lastPrimaryHeartbeatSentMs = 0L
+                }
+            }
+        }
+    }
+
+    /**
+     * Fire-and-forget Zero-Knowledge wake broadcast initiated from the PRIMARY phone (or any viewer phone
+     * when [allowAnyViewerRole] is true, e.g., dismissing sibling doorbell calls on remote Door Open):
      * - When [jpegBytes] is provided, first encrypts & uploads an opaque 120s-TTL `SDCP1:` blob to the
      *   standalone relay (`/api/fcm/photo`) so family phones immediately show the real doorway photo!
      * - Encrypts ONLY `{v,ev,ts,id,src}` locally inside Keystore into `SDCM1:...` (ZERO PII/names/photos/URLs in FCM!).
@@ -451,9 +499,12 @@ object FcmFamilyKeyManager {
         eventKind: FcmWakeEventKind,
         eventId: String,
         timestampMs: Long,
-        jpegBytes: ByteArray? = null
+        jpegBytes: ByteArray? = null,
+        allowAnyViewerRole: Boolean = false
     ) {
-        if (!cfg.fcmEnabled || cfg.resolvedDeviceRole() != DeviceRole.PRIMARY) return
+        val role = cfg.resolvedDeviceRole()
+        if (!cfg.fcmEnabled || role == DeviceRole.CAMERA_NODE) return
+        if (!allowAnyViewerRole && role != DeviceRole.PRIMARY) return
         val targetUrl = cfg.effectiveFcmRelayUrl()
         if (targetUrl.isBlank() || ServerConfig.isLoopbackUrl(targetUrl)) return
         val appCtx = context.applicationContext
